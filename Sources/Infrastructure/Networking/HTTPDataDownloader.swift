@@ -769,7 +769,11 @@ public final class URLSessionHTTPClient: HTTPClient {
 enum InstallationRequestRedirectPolicy {
     static func allowsRedirect(for request: URLRequest) -> Bool {
         guard request.httpMethod == "POST", let path = request.url?.path else { return true }
-        return !["/v2/devices/", "/api/v2/devices/", "/v3/devices/", "/api/v3/devices/"].contains { path.hasPrefix($0) }
+        return ![
+            "/v2/devices/", "/api/v2/devices/",
+            "/v3/devices/", "/api/v3/devices/",
+            "/v4/devices/", "/api/v4/devices/"
+        ].contains { path.hasPrefix($0) }
     }
 }
 
