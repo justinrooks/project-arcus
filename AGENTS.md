@@ -56,7 +56,7 @@ The skill is framework guidance, not authority to redesign SkyAware. Preserve ca
 
 ## GitHub and Delivery
 
-Use the applicable shared workflows and skills in Prompt_Fu, including its [GitHub workflow guidance](https://github.com/justinrooks/Prompt_Fu/blob/main/codex/context/github-workflows.md). Use short imperative commit summaries and the repository's [PR template](.github/pull_request_template.md). Include screenshots for UI changes when the workflow calls for them, and report material risks, rollback considerations, and actual validation evidence.
+Use applicable [shared workflows and skills in Prompt_Fu](https://github.com/justinrooks/Prompt_Fu/blob/main/docs/README.md), including the [PR Squash Writer](https://github.com/justinrooks/Prompt_Fu/blob/main/skills/pr-squash-writer/SKILL.md) for PR publication. Follow the active execution environment's GitHub tool policy and authorization safeguards. Use short imperative commit summaries and the repository's [PR template](.github/pull_request_template.md). Include screenshots for UI changes when the workflow calls for them, and report material risks, rollback considerations, and actual validation evidence.
 
 <!-- trail:start -->
 ## Trail — repo context graph

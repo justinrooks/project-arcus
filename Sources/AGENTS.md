@@ -23,7 +23,7 @@ Consult the [knowledge index](../docs/README.md) for product meaning, brand and 
 
 Prefer deterministic behavioral tests at provider, repository, and feature seams. Follow the repository's test-lane, network isolation, accessibility identifier, and Xcode Cloud requirements.
 
-Consult [shared SwiftData persistence guidance](https://github.com/justinrooks/Prompt_Fu/blob/main/codex/context/swiftdata-persistence.md) for framework practices. The following requirements remain explicit for SkyAware.
+Consult [shared SwiftData persistence guidance](https://github.com/justinrooks/Prompt_Fu/blob/main/docs/swiftdata-persistence.md) for framework practices. The following requirements remain explicit for SkyAware.
 
 ## SwiftData Persistence Guardrails
 - Do not persist associated-value enums or arbitrary custom `Codable` domain types
