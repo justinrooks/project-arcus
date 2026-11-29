@@ -1,5 +1,7 @@
 # Ingestion Reactive Consumers Progress
 
+**Historical record.** Retired from active implementation guidance; consult [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## Overview
 
 Tracks accepted-generation invalidation, bounded Home observation, cache retention, detail reconciliation, and final cache-consumer evidence.

@@ -1,5 +1,7 @@
 # Resolve-Forward UI Polish Progress
 
+**Historical record.** Retired from active implementation guidance; consult [Today Design](../design/today.md) and [States and Accessibility](../design/states-accessibility.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 This is the durable handoff ledger for GitHub issues #195 through #201.
 
 Update this file after each issue is implemented. Keep entries factual: what changed, what was validated, what was deliberately left alone, and what the next session should know.

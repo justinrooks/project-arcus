@@ -1,5 +1,7 @@
 # Risk Profile Change Notifications Progress
 
+**Historical record.** Retired from active implementation guidance; consult [Notifications](../architecture/notifications.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## Overview
 
 This ledger tracks the local SkyAware risk-profile change notification campaign. It is the durable handoff record for

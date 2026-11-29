@@ -1,5 +1,7 @@
 # Physical-Device Release Validation Progress
 
+**Retired validation campaign.** [Issue #346](https://github.com/justinrooks/project-arcus/issues/346) was closed as not planned. Retain this record for the original evidence, limitations and incomplete device work, not as a current universal release gate. Use [CI procedures](../../tools/ci/README.md) and targeted validation appropriate to the change. Retirement does not establish completion of outstanding device measurements.
+
 ## Overview
 
 This ledger tracks the deferred physical-device Release validation from issue #345 as a separate, ordered campaign.

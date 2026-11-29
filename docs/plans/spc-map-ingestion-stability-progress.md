@@ -1,5 +1,7 @@
 # SPC Map Ingestion Stability Progress
 
+**Historical record.** Retired from active implementation guidance; consult [Ingestion and State](../architecture/ingestion-and-state.md) and [Feature Data Contracts](../architecture/feature-data-contracts.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 This is the durable handoff ledger for the SPC map-ingestion stability issue set.
 
 Update this file after each issue is implemented. Keep entries factual: what changed, what was validated, what was deliberately left alone, and what the next session should know.

@@ -1,5 +1,7 @@
 # Apple-Native UI Alignment Runbook
 
+**Historical record.** Retired from active implementation guidance; consult [Design System](../design/README.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 Use this runbook to execute the Apple-native UI alignment epic derived from
 `docs/audits/apple-native-ui-audit.md`.
 

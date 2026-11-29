@@ -1,5 +1,7 @@
 # Resolve-Forward UI Polish Playbook
 
+**Historical record.** Retired from active implementation guidance; consult [Today Design](../design/today.md) and [States and Accessibility](../design/states-accessibility.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 Use this playbook when implementing GitHub issues #195 through #201.
 
 The work is visual polish for the existing cached-first, resolve-forward Summary experience. It is not a loading architecture project. Do not change what loads, when it loads, how providers refresh, how data is persisted, or how alerts/risk/weather are resolved.

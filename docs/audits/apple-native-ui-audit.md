@@ -1,5 +1,7 @@
 # Apple-Native UI Audit
 
+**Historical record.** Retired from active implementation guidance; consult [Design System](../design/README.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 Date: 2026-06-10
 
 Scope: audit and planning only. No implementation changes are included.

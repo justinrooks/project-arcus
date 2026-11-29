@@ -1,5 +1,7 @@
 # Ingestion Durable Scheduling Runbook
 
+**Historical record.** Retired from active implementation guidance; consult [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 **Status:** Planned
 **Applies to:** Location-scoped durable refresh admission and feed-specific HTTP fallback policy
 **Project:** `SkyAware.xcodeproj`

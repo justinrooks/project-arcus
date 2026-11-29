@@ -1,5 +1,7 @@
 # Codebase Simplification Runbook
 
+**Historical record.** Retired from active implementation guidance; consult [Architecture overview](../architecture/README.md) and [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 **Status:** Planned
 
 **Applies to:** SkyAware iOS architecture simplification findings F-01 through F-10

@@ -1,5 +1,7 @@
 # Codebase Organization Maintenance Progress
 
+**Historical record.** Retired from active implementation guidance; consult [repository guidance](../../AGENTS.md) and [source guidance](../../Sources/AGENTS.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 This is the durable, token-conscious handoff ledger for the codebase organization maintenance campaign.
 
 ## Overview

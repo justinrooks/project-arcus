@@ -1,5 +1,7 @@
 # Location Upload Hardening Plan
 
+**Historical record.** Retired from active implementation guidance; consult [Location and Lifecycle](../architecture/location-and-lifecycle.md) and [Installation security](../security/installation-enrollment.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## Purpose
 
 SkyAware depends on fresh server-side location registration for accurate, timely Arcus Signal notifications. The current pipeline usually works, but it mixes context resolution, upload side effects, preference synchronization, and ingestion orchestration in ways that make reliability hard to reason about and hard to test.

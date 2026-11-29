@@ -1,5 +1,7 @@
 # Notification Preference And Authorization Implementation Plan
 
+**Historical record.** Retired from active implementation guidance; consult [Notifications](../../architecture/notifications.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Separate stored notification preferences from iOS notification authorization in Settings without changing delivery or sync contracts.

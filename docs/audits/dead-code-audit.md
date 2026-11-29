@@ -1,5 +1,7 @@
 # Dead / Commented Code Audit
 
+**Historical record.** Retired from active implementation guidance; consult [Architecture overview](../architecture/README.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## Summary
 - Total findings: 10
 - High-confidence cleanup candidates: 5

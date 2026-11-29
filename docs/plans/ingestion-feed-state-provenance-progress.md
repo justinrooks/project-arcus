@@ -1,5 +1,7 @@
 # Ingestion Feed-State and Provenance Progress
 
+**Historical record.** Retired from active implementation guidance; consult [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## Overview
 
 Tracks the metadata-only durable feed sidecar and end-to-end transport provenance.

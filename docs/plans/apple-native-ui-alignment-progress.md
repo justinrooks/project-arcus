@@ -1,5 +1,7 @@
 # Apple-Native UI Alignment Progress
 
+**Historical record.** Retired from active implementation guidance; consult [Design System](../design/README.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 This is the durable handoff ledger for the Apple-native UI alignment epic.
 
 Update it after every issue. Keep entries factual and concise so the next agent can resume without reconstructing

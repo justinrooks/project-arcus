@@ -1,5 +1,7 @@
 # Ingestion Reactive Consumers Runbook
 
+**Historical record.** Retired from active implementation guidance; consult [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 **Status:** Planned
 **Applies to:** Map invalidation, keyed Home projection observation, projection retention, cached detail reconciliation, and end-to-end evidence
 **Project:** `SkyAware.xcodeproj`

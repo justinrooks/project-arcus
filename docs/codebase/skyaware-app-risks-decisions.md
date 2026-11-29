@@ -1,5 +1,7 @@
 # SkyAware Architectural Risks, Undocumented Decisions, and Simplification Targets
 
+**Historical record.** Retired from active implementation guidance; consult [Architecture overview](../architecture/README.md) and [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 This note builds on [SkyAware App Codebase Summary](./skyaware-app-summary.md) and focuses on the areas that matter most for future architecture work: where the design is at risk, which decisions clearly exist but are not yet written down, and where simplification would buy the most leverage.
 
 Reviewed against the app codebase on 2026-03-30.

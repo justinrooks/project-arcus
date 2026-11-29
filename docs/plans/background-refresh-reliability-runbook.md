@@ -1,5 +1,7 @@
 # Background Refresh Reliability Runbook
 
+**Historical record.** Retired from active implementation guidance; consult [Location and Lifecycle](../architecture/location-and-lifecycle.md) and [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 **Status:** Implementation complete; physical-device validation outstanding
 
 **Applies to:** SkyAware scheduled background app refresh, shared ingestion cancellation, location-context reuse,

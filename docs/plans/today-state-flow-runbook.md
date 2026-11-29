@@ -1,5 +1,7 @@
 # Today State Flow Runbook
 
+**Historical record.** Retired from active implementation guidance; consult [Ingestion and State](../architecture/ingestion-and-state.md) and [Today Design](../design/today.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 Use this runbook when implementing the Today state-flow issue set derived from GitHub issue #248.
 
 **Campaign status:** Complete. The baseline and target sections below are retained as June 2026 planning evidence;
