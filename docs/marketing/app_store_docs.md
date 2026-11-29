@@ -1,5 +1,7 @@
 # Documentation
 
+**Historical record.** Use [retained App Store listing](app-store-listing.md), [Brand and Voice](../brand/brand-and-voice.md), [North Star](../product/north-star.md), [repository README](../../README.md) and [legal documents](../../legal/) for their respective current authority. The original combined marketing, README and disclaimer copy below is historical.
+
 ## AppStore
 
 ### Promotional Text

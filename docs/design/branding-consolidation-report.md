@@ -1,5 +1,7 @@
 # SkyAware Design Documentation Consolidation Audit
 
+**Historical record.** The [Design System](README.md), [North Star](../product/north-star.md) and [Brand and Voice](../brand/brand-and-voice.md) are current authorities. The original migration findings and adoption checklist below describe the audited snapshot; they are not a new implementation backlog or current visual acceptance result.
+
 - **Audit date:** 2026-10-08
 - **Repository HEAD examined:** `791c94b`
 - **Scope:** Three historical source documents and nine replacement canonical documents, using the current branch and working tree.

@@ -1,5 +1,7 @@
 # Summary Performance Improvements
 
+**Historical record.** Retired from active implementation guidance; consult [Architecture overview](architecture/README.md) and [Ingestion and State](architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## 1. Executive Summary
 
 The rough startup experience is likely caused by a small set of state and identity boundaries rather than by a need for redesign.

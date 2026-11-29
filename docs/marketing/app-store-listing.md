@@ -1,4 +1,6 @@
-# Current App Store Listing
+# Retained App Store Listing
+
+This is the latest listing copy retained in the repository; verify actual App Store publication and version separately.
 
 ## Version
 

@@ -1,5 +1,7 @@
 # Ingestion Cache Acceptance Progress
 
+**Historical record.** Retired from active implementation guidance; consult [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## Overview
 
 Tracks truthful provider acceptance and persistence-gated Home/AQI publication.

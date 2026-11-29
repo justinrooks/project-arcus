@@ -1,5 +1,7 @@
 # Storm Setup Contract Migration Progress
 
+**Historical record.** Retired from active implementation guidance; consult [Feature Data Contracts](../architecture/feature-data-contracts.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## Overview
 
 This ledger tracks Project Arcus migration to ArcusCore `StormSetupCurrentResponse` and removal of the app's direct

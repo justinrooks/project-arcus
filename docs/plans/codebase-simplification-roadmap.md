@@ -1,5 +1,7 @@
 # Codebase Simplification Roadmap
 
+**Historical record.** Retired from active implementation guidance; consult [Architecture overview](../architecture/README.md) and [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## Objective and sequencing rule
 
 This roadmap removes ambiguity and obsolete pathways from the recovered G5 architecture. It does not introduce a

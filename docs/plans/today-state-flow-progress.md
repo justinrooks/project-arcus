@@ -1,5 +1,7 @@
 # Today State Flow Progress
 
+**Historical record.** Retired from active implementation guidance; consult [Ingestion and State](../architecture/ingestion-and-state.md) and [Today Design](../design/today.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 This is the durable handoff ledger for the Today state-flow issue set.
 
 Update this file after each issue is implemented. Keep entries factual: what changed, what was validated, what was

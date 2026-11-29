@@ -1,5 +1,7 @@
 # SkyAware Release Readiness Punchlist
 
+**Historical record.** Current release operations are in [Release](../release/README.md); consult [installation security](security/installation-enrollment.md) for protocol-specific prerequisites. The launch checklist below records historical decisions and checks, not current release approval, deployment proof or a recurring gate.
+
 This punchlist turns the current review into concrete launch work.
 
 The goal is not perfection. The goal is to make SkyAware feel reliable, trustworthy, and understandable to a public audience.

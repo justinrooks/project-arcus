@@ -1,5 +1,7 @@
 # SPC Map Ingestion Stability Playbook
 
+**Historical record.** Retired from active implementation guidance; consult [Ingestion and State](../architecture/ingestion-and-state.md) and [Feature Data Contracts](../architecture/feature-data-contracts.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 Use this playbook when implementing the SPC map-ingestion stability issue set.
 
 The work fixes a production-class correctness bug: transient SPC Day 1 GeoJSON publication states can be interpreted as authoritative all-clear risk and then persisted into the app and widgets. The goal is seamless risk continuity. SkyAware should keep the last coherent active risk profile until a validated newer SPC map-product batch replaces it.

@@ -1,5 +1,7 @@
 # Dead Code Audit Review
 
+**Historical record.** Retired from active implementation guidance; consult [Architecture overview](../architecture/README.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## Review Summary
 - Original audit reviewed: `docs/audits/dead-code-audit.md`
 - Total findings reviewed: 10 numbered findings, plus the supporting inventory/symbol tables

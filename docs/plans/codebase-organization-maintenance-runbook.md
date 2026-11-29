@@ -1,5 +1,7 @@
 # Codebase Organization Maintenance Runbook
 
+**Historical record.** Retired from active implementation guidance; consult [repository guidance](../../AGENTS.md) and [source guidance](../../Sources/AGENTS.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 **Status:** Complete
 
 **Applies to:** Project Arcus / SkyAware iOS app, widgets, and tests

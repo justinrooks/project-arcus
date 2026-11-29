@@ -1,5 +1,7 @@
 # Today Refresh Performance Runbook
 
+**Historical record.** Retired from active implementation guidance; consult [Ingestion and State](../architecture/ingestion-and-state.md) and [Today Design](../design/today.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 **Status:** Implementation complete; physical-device evidence pending
 **Applies to:** SkyAware iOS Today foreground refresh and Summary rendering
 **Project:** `SkyAware.xcodeproj`

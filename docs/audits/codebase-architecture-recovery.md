@@ -1,5 +1,7 @@
 # Codebase Architecture Recovery
 
+**Historical record.** Retired from active implementation guidance; consult [Architecture overview](../architecture/README.md) and [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## 1. Executive assessment
 
 SkyAware's current architecture is coherent and substantially intentional. It has evolved through six recognizable

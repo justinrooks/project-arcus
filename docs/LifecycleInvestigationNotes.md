@@ -1,5 +1,7 @@
 # 1. Executive Summary
 
+**Historical record.** Retired from active implementation guidance; consult [Architecture overview](architecture/README.md) and [Ingestion and State](architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 The most likely cause is not bad alert data. It is presentation sequencing.
 
 `HomeView` and `SummaryView` currently have several overlapping state machines: bootstrap loading, readiness, section resolving, cached projection availability, and local alert emptiness. During launch, Local Alerts can move through:

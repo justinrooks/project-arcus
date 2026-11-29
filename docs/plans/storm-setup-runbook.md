@@ -1,5 +1,7 @@
 # Storm Setup Implementation Runbook
 
+**Historical record.** Retired from active implementation guidance; consult [Feature Data Contracts](../architecture/feature-data-contracts.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 **Status:** Investigation complete; implemented and in review
 
 **Feature surface:** Today / Summary with drill-in detail

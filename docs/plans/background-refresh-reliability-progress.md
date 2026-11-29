@@ -1,5 +1,7 @@
 # Background Refresh Reliability Progress
 
+**Historical record.** Retired from active implementation guidance; consult [Location and Lifecycle](../architecture/location-and-lifecycle.md) and [Ingestion and State](../architecture/ingestion-and-state.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 ## Overview
 
 This ledger tracks the ordered campaign to make SkyAware background refresh recurring, bounded,

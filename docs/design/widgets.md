@@ -973,6 +973,8 @@ This is a non-negotiable visual correctness rule.
 
 ## 16.1 Distinct Layout Regions
 
+When retaining a bounded alert-stack footprint, top-align shorter collections without stretching individual rows. Preserve intrinsic inner-stack height independently of the outer reserved space. The overflow label owns its clearance before a following divider; verify short, full and overflow cases at actual WidgetKit bounds. Do not use arbitrary offsets or footer-owned spacing to conceal a collision.
+
 The following must occupy separate layout regions:
 
 - Alert rows.

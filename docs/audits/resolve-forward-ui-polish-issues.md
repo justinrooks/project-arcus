@@ -1,5 +1,7 @@
 # Resolve-Forward UI Polish Issue Drafts
 
+**Historical record.** Retired from active implementation guidance; consult [Design System](../design/README.md) for current authority and linked GitHub issues for work status. Original findings, instructions, statuses and validation evidence below are preserved as recorded, not current work instructions.
+
 GitHub CLI was available locally, but the active token was invalid, so these are draft issues ready to paste into GitHub.
 
 Suggested labels, where available: `design`, `ui-polish`, `summary`, `tech-debt`, `codex-ready`.

@@ -857,6 +857,8 @@ Detailed family-specific rules belong in [Widgets](widgets.md).
 
 # 17. Motion and State Transitions
 
+The first render of changed input must already represent a coherent transition. Do not rely solely on a later onChange callback to establish the initial phase; derive it from the prior stable phase and new input, then advance view-local transition state. Preserve accepted content and location identity.
+
 Motion should support comprehension and preserve visual continuity.
 
 It should not manufacture urgency.
