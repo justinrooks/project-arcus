@@ -449,7 +449,10 @@ extension InstallationEnrollmentTests {
 
     @Test("installation redirects are refused by the URLSession delegate", arguments: [307, 308])
     func redirectConfinement(status: Int) throws {
-        for path in ["/v2/devices/enroll", "/v3/devices/preferences", "/api/v2/devices/location-snapshots", "/v3/devices/foreground-activity"] {
+        for path in [
+            "/v2/devices/enroll", "/v3/devices/preferences", "/api/v2/devices/location-snapshots",
+            "/v3/devices/foreground-activity", "/v4/devices/location-snapshots", "/api/v4/devices/location-snapshots"
+        ] {
             for destination in ["https://outside.example.com/leak", "https://arcus.example.com/v1/mesos", "http://arcus.example.com/leak"] {
                 var original = URLRequest(url: baseURL.appendingPathComponent(path))
                 original.httpMethod = "POST"
