@@ -1,5 +1,7 @@
 # Code Review Guidelines (Swift / SwiftUI / SwiftData — iOS 18+, Swift 6)
 
+**Historical record.** Superseded as review authority by the [shared SkyAware reviewer](https://github.com/justinrooks/Prompt_Fu/blob/main/agents/skyaware-reviewer.toml), [repository guidance](../AGENTS.md) and [source guidance](../Sources/AGENTS.md). The original checklist and output format below are historical; do not require patches or style-only findings from the read-only defect reviewer.
+
 ## Scope
 - Review the provided change(s) with a bias toward **correctness**, **clarity**, **performance**, **architecture**, and **testability**.
 - Assume **Swift 6 strict concurrency** is enabled (Sendable, actor isolation, MainActor correctness).

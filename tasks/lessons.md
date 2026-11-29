@@ -1,5 +1,7 @@
 # Lessons
 
+**Historical record.** Consult [source guidance](../Sources/AGENTS.md), [CI procedures](../tools/ci/README.md), [architecture](../docs/architecture/README.md), [design](../docs/design/README.md) and [shared engineering](https://github.com/justinrooks/Prompt_Fu/blob/main/docs/engineering.md) for current requirements. The dated lessons below retain historical rationale and troubleshooting context, not a mandatory read list.
+
 ## 2026-04-22
 
 - When the user says `AGENTS.md` changed, re-read the root and the nearest source-level guidance before doing anything else.

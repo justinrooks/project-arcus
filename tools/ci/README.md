@@ -48,3 +48,10 @@ No post-change Xcode Cloud action has run with this coverage contract. Compare i
 For a reproducibility check, rebuild the same commit twice through the unit workflow. Both bundles must have the
 same nonzero counts, no failures, and no crash-log artifacts. Do not disable parallel execution, serialize the target,
 or add retries to make this condition pass.
+
+## Regression evidence and isolation
+
+- Treat isolated success, selected UI smoke, complete unit lane, and physical-device results as distinct evidence. An unfinalized or zero-test result is not validation; do not infer a compiled target from an interrupted build.
+- If a parallel or Cloud run crashes, the named test may be process attribution rather than the root cause. Inspect abandoned tasks/continuations, shared state, injected authorization/preferences, and configuration differences before changing the attributed test. Reproduce the original selector and required full lane; do not weaken coverage or add retries to hide a defect.
+- In gated async tests use structured ownership where practical; release gates on every assertion path and acknowledge completion/cancellation before rethrowing. Match production-required request context and realistic default timeouts; isolate intentional deadline cases. Use deterministic injected clocks and matching authorization/settings fixtures.
+- Do not infer or change Cloud topology from local results. Keep externally selected actions and destinations unless separately authorized; validate the actual configured matrix.

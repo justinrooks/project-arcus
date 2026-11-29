@@ -44,3 +44,9 @@ Consult [shared SwiftData persistence guidance](https://github.com/justinrooks/P
   cache-invalidation decision. Never delete a shared store as a routine workaround.
 - Before accepting a persistence change, run its focused test suite repeatedly and the
   full unit lane at least once, then inspect the resulting `.xcresult` and crash artifacts.
+
+Additional local evidence safeguards:
+
+- Preserve optional nested-value presence independently of its optional fields when mapping persisted domain data; distinguish absent from empty-but-present values.
+- For migration tests, identify whether the prior schema shipped. Use a frozen disk fixture with exact schema provenance or a genuinely isolated test process; do not register conflicting same-named versioned SwiftData models in a parallel unit process. An immediate-pre-change fixture does not prove compatibility with the last shipped schema.
+- For new Today feeds, specify cache-forward and persistence behavior, background admission and endpoint latency expectations; test each acceptance/failure boundary. Preserve domain text and confidence semantics rather than collapsing different token families into a generic unknown value.
