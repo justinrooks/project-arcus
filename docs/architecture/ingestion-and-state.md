@@ -74,7 +74,7 @@ Use structured provider-lane concurrency and explicit task ownership. Do not int
 
 [BackgroundRefreshBudget](../../Sources/Features/Background/BackgroundRefreshBudget.swift) uses a monotonic clock for application-owned work and finalization windows, distinct from persisted wall-clock timestamps. Scheduled refresh defaults to 30 seconds total with five seconds reserved for finalization. [BackgroundOrchestrator](../../Sources/Features/Background/BackgroundOrchestrator.swift) includes a quota-one, five-second durable upload pre-drain within cancellation scope and elapsed run time; remaining durable requests survive for later delivery. The cooperative drain deadline does not guarantee termination of a non-cooperative network operation.
 
-[RemoteNotificationReceipt](../../Sources/App/RemoteHotAlertHandler.swift) owns a separate 25-second total application budget with two seconds reserved for completion, its own watchdog, and exactly-once completion. Accepted product evidence can survive subsequent failure or timeout of discretionary work; receiving a payload is not by itself canonical acceptance. Receipt-specific results and navigation require separate notification-contract review.
+[RemoteNotificationReceipt](../../Sources/App/RemoteHotAlertHandler.swift) owns a separate 25-second total application budget with two seconds reserved for completion, its own watchdog, and exactly-once completion. Accepted product evidence can survive subsequent failure or timeout of discretionary work; receiving a payload is not by itself canonical acceptance. See [Notifications](notifications.md) for receipt-specific results and navigation.
 
 These are application policies, not execution guarantees from iOS. Expiration, cancellation, or insufficient remaining budget must stop discretionary background work. Preserve hot-alert priority, foreground-only AQI, and bounded admission of optional Storm Setup enrichment; their detailed acquisition and acceptance rules are in [Feature Data Contracts](feature-data-contracts.md). WSSI background assessment reads accepted local data rather than starting background acquisition.
 
@@ -94,7 +94,7 @@ Only the dedicated scheduled-refresh intent can admit the scheduled durable-cont
 
 [ForegroundDurableContextReusePolicy](../../Sources/Infrastructure/Location/ForegroundDurableContextReusePolicy.swift) is a characterized future fast-path policy, not an established runtime integration. Existing durable v1 records cannot establish capture authorization or trusted current grid identity. The policy requires a complete context at most 15 seconds old, matching authorization, trusted matching H3 and NWS grid cell, and no movement/invalidation evidence. Eligible reuse has no upload side effect and requires independent refresh-behind. Fresh observations retain their original capture time. Do not treat this policy's existence or its tests as proof that foreground durable reuse is active.
 
-Detailed context validation, privacy, storage, and NWS enrichment semantics remain for the location/lifecycle review.
+See [Location and Lifecycle](location-and-lifecycle.md) and [installation security](../security/installation-enrollment.md) for context validation, privacy, storage and NWS enrichment.
 
 ## Canonical acceptance
 

@@ -23,13 +23,13 @@ Product meaning belongs to North Star, communication to Brand, and visual and in
 | Location observations, context, presence and background lifecycle | [Location and Lifecycle](architecture/location-and-lifecycle.md) |
 | Local notification evaluation, delivery ownership and remote navigation | [Notifications](architecture/notifications.md) |
 | Installation credentials, consent, and protocol safeguards | [Installation enrollment](security/installation-enrollment.md) |
-| Local review expectations | [Code review guidance](code_review.md) |
+| Independent defect review | [Shared SkyAware reviewer](https://github.com/justinrooks/Prompt_Fu/blob/main/agents/skyaware-reviewer.toml) |
 | Shared principles and reusable capabilities | [Prompt_Fu knowledge index](https://github.com/justinrooks/Prompt_Fu/blob/main/docs/README.md) |
 | Cross-system ownership and backend evolution | [Arcus ecosystem](https://github.com/justinrooks/Prompt_Fu/blob/main/docs/arcus/README.md) |
 
 The client architecture overview describes current composition and ownership. The installation document owns current client credentials, consent revisions, transfer admission and known security gaps. Verify current behavior against source, tests, contracts, and accepted decisions. Do not interpret a repository's configured integration as proof of live deployment.
 
-## Build, Validation, and Evidence
+## Operations, Validation, and Evidence
 
 | Knowledge | Starting point |
 | --- | --- |
@@ -39,26 +39,32 @@ The client architecture overview describes current composition and ownership. Th
 | WSSI persistence and retention | [Local retention](validation/wssi-local-retention.md) |
 | WSSI physical-device observations | [Integrated device run](validation/wssi-integrated-device-run.md) |
 | Logging categories | [Logger extension](../Sources/Utilities/Extensions/Logger+Extension.swift) |
-| Investigation and audit evidence | [Audits](audits/) |
+| Recurring audits | [Bug scan](audits/weekly-bug-scan.md), [contract drift](audits/weekly-contract-drift-audit.md), [performance](audits/weekly-performance-audit.md), [test gaps](audits/weekly-test-gap-audit.md) |
+| Measured evidence and historical investigations | [Audits](audits/) |
 
 Keep deterministic, simulator UI, physical-device, and measurement evidence distinct. An investigation describes the source and conditions it examined, not necessarily current behavior.
 
 ## Release, Marketing, and Legal
 
+- [Release operations](../release/README.md): local distribution and public-release boundaries.
+
 - [Changelog](../release/CHANGELOG.md): canonical user-impacting release history.
 - [Release notes](../release/RELEASE_NOTES.md): derived public-facing release notes.
 - [TestFlight](../TestFlight/): current tester instructions and related artifacts.
-- [App Store listing](marketing/app-store-listing.md) and [listing history](marketing/app-store-history.md): marketing copy and historical context; verify actual publication state separately.
+- [Retained App Store listing](marketing/app-store-listing.md) and [listing history](marketing/app-store-history.md): marketing copy and historical context; verify actual publication state separately.
 - [Legal documents](../legal/): terms, privacy policy, and EULA.
 - [Release preparation skill](https://github.com/justinrooks/Prompt_Fu/blob/main/skills/skyaware-release/SKILL.md): shared release workflow. Preparing release artifacts is distinct from publishing or initiating a build.
 
 ## Historical and Campaign Material
 
-[Plans and progress records](plans/), [archived runbooks](runbooks/archive/), [audits](audits/), and other investigation notes preserve prior decisions, implementation rationale, and evidence. They are not blanket instructions for new work. Some remain unreconciled with later implementation or closed GitHub issues.
+Retired documents retain their original paths, evidence and rationale. They are not active implementation instructions, current status ledgers or blanket release gates. Follow the notice in each record to current authority; use GitHub issues and PRs for work status and change-specific evidence.
 
-Additional historical inputs include the [original app summary](codebase/skyaware-app-summary.md), [earlier architectural risks and decisions](codebase/skyaware-app-risks-decisions.md), [architecture recovery audit](audits/codebase-architecture-recovery.md), [historical Signal notification investigation](architecture/timely-notifications-strategy.md), [release readiness punchlist](release-readiness-punchlist.md), and [lessons](../tasks/lessons.md). Reconcile their current authority before applying them.
+- [Campaign plans and progress](plans/) and [archived runbooks](runbooks/archive/).
+- [Original app summary](codebase/skyaware-app-summary.md), [earlier risks and decisions](codebase/skyaware-app-risks-decisions.md), and [architecture recovery audit](audits/codebase-architecture-recovery.md).
+- [Historical Signal notification investigation](architecture/timely-notifications-strategy.md): pending reconciliation in Signal, not current backend authority.
+- [Design consolidation audit](design/branding-consolidation-report.md), [retired review checklist](code_review.md), [historical lessons](../tasks/lessons.md), [launch punchlist](release-readiness-punchlist.md), and [superseded marketing copy](marketing/app_store_docs.md).
 
-Consult historical material when the task requires it. Resolve contradictions against current authoritative evidence before reusing decisions; use GitHub issues and pull requests for implementation scope, status, and change-specific evidence.
+Consult only when relevant to a specific historical decision or evidence question. Resolve earlier claims against current source and accepted decisions; old incomplete measurements remain incomplete.
 
 ## Knowledge Ownership
 
