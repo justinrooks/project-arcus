@@ -222,7 +222,7 @@ The store atomically replaces the sidecar and bounds records by most recent atte
 
 ### Interruption and restart
 
-Applicable hot, map, outlook and WeatherKit attempts record provisional cancellation/failure metadata before acquisition. This marker means successful acceptance has not yet been established, not that cancellation has already occurred. Only the appropriate acknowledgement finalizes accepted freshness. WeatherKit can successfully return authoritative nil; it still requires an acknowledged projection save. Failed, rejected, interrupted or fallback-only attempts remain eligible for retry under their applicable admission policies, including after restart.
+Applicable hot, map, outlook and WeatherKit attempts try to record provisional cancellation/failure metadata before acquisition. This marker means successful acceptance has not yet been established, not that cancellation has already occurred. Only the appropriate acknowledgement finalizes accepted freshness. WeatherKit can successfully return authoritative nil; it still requires an acknowledged projection save. When the provisional or final failure metadata is successfully persisted, failed, rejected, interrupted or fallback-only attempts remain eligible for retry under their applicable admission policies, including after restart. If the provisional write fails, an older fresh record may survive; an interrupted attempt is not guaranteed to make the feed eligible after restart.
 
 Sidecar and canonical repository saves are separate transactions. A canonical save may succeed while its metadata write fails; do not claim a distributed transaction. The conservative policy is to prefer redundant acquisition over unsupported freshness. Sidecar failure must not erase accepted weather data.
 
