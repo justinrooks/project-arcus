@@ -2077,7 +2077,8 @@ func makeConvectiveMovementProviders(
     container: ModelContainer,
     now: Date,
     feedStateStore: FeedStateStore,
-    coherentUpcoming: Bool
+    coherentUpcoming: Bool,
+    effectiveTransport: HTTPResponse.Source = .live
 ) -> (effective: SpcProvider, futureOnly: SpcProvider, valid: Date?) {
     let issued = spcTimestamp(now.addingTimeInterval(-7200))
     let expires = spcTimestamp(now.addingTimeInterval(7200))
@@ -2100,7 +2101,8 @@ func makeConvectiveMovementProviders(
     ]
     return (
         makeSpcProviderForMapSyncTests(
-            container: container, client: ScriptedMapSyncClient(geoJsonByProduct: effective),
+            container: container,
+            client: ScriptedMapSyncClient(geoJsonByProduct: effective, transportSource: effectiveTransport),
             feedStateStore: feedStateStore
         ),
         makeSpcProviderForMapSyncTests(

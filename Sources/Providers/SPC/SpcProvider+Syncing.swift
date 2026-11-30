@@ -31,21 +31,37 @@ extension SpcProvider: SpcSyncing {
         await syncMapProductsOutcome(now: Date.init)
     }
 
-    func syncMapProductsOutcome(now: @escaping @Sendable () -> Date) async -> SpcMapSyncOutcome {
+    func revalidateMapProductsForFireProjection() async -> SpcMapSyncOutcome {
+        await syncMapProductsOutcome(now: Date.init, revalidatingFire: true)
+    }
+
+    func syncMapProductsOutcome(
+        now: @escaping @Sendable () -> Date,
+        revalidatingFire: Bool = false
+    ) async -> SpcMapSyncOutcome {
+        if revalidatingFire && Task.isCancelled { return .failed }
         if let inFlight = mapSyncTask {
             logger.debug("SPC map sync already in-flight; joining existing task")
-            return await inFlight.value
+            let outcome = await inFlight.value
+            if revalidatingFire,
+               outcome.fire == .skipped || (outcome.fire == .accepted && outcome.fireTransportSource == .localCache) {
+                return await syncMapProductsOutcome(now: now, revalidatingFire: true)
+            }
+            return outcome
         }
 
         logger.info("SPC map sync started")
         let task = Task { [self] in
-            await runMapProductsSync(now: now)
+            await runMapProductsSync(now: now, revalidatingFire: revalidatingFire)
         }
         mapSyncTask = task
         return await task.value
     }
 
-    private func runMapProductsSync(now: @Sendable () -> Date) async -> SpcMapSyncOutcome {
+    private func runMapProductsSync(
+        now: @Sendable () -> Date,
+        revalidatingFire: Bool
+    ) async -> SpcMapSyncOutcome {
         let runInterval = signposter.beginInterval("Spc Sync Map Products")
         var mapSyncOutcome: SpcMapSyncOutcome = .failed
         defer {
@@ -53,6 +69,8 @@ extension SpcProvider: SpcSyncing {
             mapSyncTask = nil
             if !Task.isCancelled && mapSyncOutcome.isFullyAccepted {
                 lastMapSyncFinishedAt = now()
+            } else if revalidatingFire {
+                lastMapSyncFinishedAt = nil
             }
             logger.info(
                 "SPC map sync finished outcome=\(Self.mapSyncOutcomeLogName(mapSyncOutcome), privacy: .public)"
@@ -60,14 +78,14 @@ extension SpcProvider: SpcSyncing {
         }
 
         if Task.isCancelled { return .failed }
-        if shouldSkipMapSync(now: now()) {
+        if !revalidatingFire && shouldSkipMapSync(now: now()) {
             mapSyncOutcome = .skipped
         } else {
             let attemptedAt = now()
             await record(failure: .cancelled, feedID: "spc.map.convective", now: attemptedAt)
             await record(failure: .cancelled, feedID: "spc.map.fire", now: attemptedAt)
             let stagedBatch = await stageMapProducts(now: now)
-            mapSyncOutcome = await persistStagedMapProducts(stagedBatch, now: now)
+            mapSyncOutcome = await persistStagedMapProducts(stagedBatch, now: now, revalidatingFire: revalidatingFire)
         }
         // Retry each failed future day without fetching or republishing accepted current domains.
         _ = await syncFutureCategoricalForecast(for: .day2)
@@ -589,7 +607,9 @@ extension SpcProvider: SpcSyncing {
     }
 
     private func persistStagedMapProducts(
-        _ batch: StagedSpcMapProductBatch, now: @Sendable () -> Date
+        _ batch: StagedSpcMapProductBatch,
+        now: @Sendable () -> Date,
+        revalidatingFire: Bool
     ) async -> SpcMapSyncOutcome {
         let convectiveTransport = Self.transportSource(
             in: batch.products,
@@ -668,6 +688,10 @@ extension SpcProvider: SpcSyncing {
         let fireSource: SpcMapSourceIdentity?
         if fireTransport == .cacheFallback {
             logger.notice("spc_map_fire_persistence result=skipped reason=transport_fallback committed=false")
+            fireOutcome = .rejected
+            fireSource = nil
+        } else if revalidatingFire && fireTransport?.isNetworkBacked != true {
+            logger.notice("spc_map_fire_persistence result=skipped reason=revalidation_required committed=false")
             fireOutcome = .rejected
             fireSource = nil
         } else {

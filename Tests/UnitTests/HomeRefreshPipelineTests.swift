@@ -2977,7 +2977,14 @@ struct HomeRefreshPipelineTests {
         let meso = MD.sampleDiscussionDTOs[1]
         let alert = Watch.sampleWatchRows[1]
         let locationSession = FakeLocationSession(currentContext: context, preparedContext: context)
-        let spc = FakeSpcProvider(activeMesos: [meso], outlooks: sampleOutlooks())
+        let spc = FakeSpcProvider(
+            activeMesos: [meso], outlooks: sampleOutlooks(),
+            mapSyncOutcome: .init(
+                convective: .accepted, fire: .accepted,
+                fireSource: .forecast(issued: .now, valid: .now, expires: Date().addingTimeInterval(3600)),
+                fireTransportSource: .live
+            )
+        )
         let alerts = FakeAlertProvider(activeAlerts: [alert])
         let weather = FakeWeatherClient(weather: weatherValue)
         let pipeline = HomeRefreshPipeline()
@@ -3654,6 +3661,135 @@ struct HomeRefreshPipelineTests {
         #expect(projection.lastSlowProductsLoadAt == previousTimestamp)
         #expect(widgetRecorder.refreshCallCount() == 0)
         #expect(await spc.syncMapProductsCount() == 2)
+    }
+
+    @Test("foreground activation assesses missing Fire with fresh SPC feeds",
+          arguments: [(HTTPResponse.Source.live, false), (.cacheRevalidated304, false),
+                      (.localCache, false), (.cacheFallback, false), (.live, true)])
+    func foregroundActivationAssessesFireAtNewScope(scenario: (HTTPResponse.Source, Bool)) async throws {
+        let (transport, defersDay1) = scenario
+        let container = try TestStore.container(
+            for: [HomeProjection.self, ConvectiveOutlook.self, MD.self, Watch.self,
+                  StormRisk.self, SevereRisk.self, FireRisk.self, SPCAcceptedDay1Convective.self]
+        )
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let feed = FeedStateStore(directoryURL: directory)
+        let providers = makeConvectiveMovementProviders(
+            container: container, now: .now, feedStateStore: feed, coherentUpcoming: true
+        )
+        let provider = if defersDay1 {
+            providers.futureOnly
+        } else if transport == .live {
+            providers.effective
+        } else {
+            makeConvectiveMovementProviders(
+                container: container, now: .now, feedStateStore: feed, coherentUpcoming: true,
+                effectiveTransport: transport
+            ).effective
+        }
+        let store = HomeProjectionStore(modelContainer: container)
+        let alerts = FakeAlertProvider(activeAlerts: [])
+        let origin = makeContext(latitude: 38, longitude: -104.5)
+        let destination = makeContext(latitude: 38.02, longitude: -104.5, h3Cell: 654_321)
+        let locationGate = AsyncGate()
+        let location = FakeLocationSession(currentContext: origin, preparedContext: destination, prepareGate: locationGate)
+        let logger = Logger(subsystem: "SkyAwareTests", category: "HomeRefreshPipelineTests")
+        let seed = await providers.effective.syncMapProductsOutcome()
+        try #require(seed.isFullyAccepted)
+        _ = try await store.updateSlowProducts(
+            stormRisk: .allClear, severeRisk: .allClear, fireRisk: .clear,
+            convectiveSource: seed.convectiveSource, fireSource: seed.fireSource, for: origin, loadedAt: .now
+        )
+        let previousVisible: HomeVisibleRevision?
+        if defersDay1 {
+            guard case .available(let risk) = await store.day1Risk(for: destination, newlyAcceptedSource: nil) else {
+                Issue.record("Expected an effective retained Day 1 assessment")
+                return
+            }
+            let partial = try await store.commitCore(
+                .init(slowProducts: (.allClear, .allClear, nil), updatesConvectiveRisk: false,
+                      updatesFireRisk: false, day1Risk: risk),
+                for: destination
+            ).record
+            previousVisible = try #require(HomeVisibleRevision.derive(
+                previous: nil, observed: partial, projectionKey: partial.projectionKey
+            ))
+        } else {
+            previousVisible = nil
+        }
+        let executor = HomeIngestionExecutor(environment: .init(
+            logger: logger,
+            spcSync: provider,
+            arcusAlertSync: alerts,
+            weatherClient: FakeWeatherClient(result: .failure),
+            locationSession: location,
+            snapshotStore: HomeSnapshotStore(
+                spcRisk: provider, spcOutlook: provider, arcusAlerts: alerts, arcusMesos: StubHomeMesoQuery()
+            ),
+            projectionStore: store,
+            feedStateStore: feed,
+            widgetSnapshotRefresher: nil
+        ))
+        try #require(await store.projection(for: origin)?.fireRisk == .clear)
+        let accepted = try #require(await feed.record(for: "spc.map.fire"))
+        let acceptedConvective = try #require(await feed.record(for: "spc.map.convective"))
+        try #require(await store.projection(for: destination)?.fireRisk == nil)
+
+        let pipeline = HomeRefreshPipeline()
+        let environment = HomeRefreshPipeline.Environment(
+            logger: logger, sync: provider, outlooks: provider,
+            coordinator: HomeIngestionCoordinator(executor: executor), locationSession: location
+        )
+        await pipeline.handleScenePhaseChange(.active, environment: environment)
+        let started = await waitUntil { !location.prepareCalls.isEmpty }
+        location.currentContext = destination
+        await pipeline.handleContextRefreshKeyChange(destination.refreshKey, scenePhase: .active, environment: environment)
+        await locationGate.open()
+        try #require(started)
+        await pipeline.waitForIdle()
+        await pipeline.handleScenePhaseChange(.inactive, environment: environment)
+
+        let projection = try #require(await store.projection(for: destination))
+        let visible = HomeVisibleRevision.derive(
+            previous: previousVisible, observed: projection, projectionKey: HomeProjection.projectionKey(for: destination)
+        )
+        #expect(projection.stormRisk == .allClear)
+        #expect(projection.severeRisk == .allClear)
+        #expect(pipeline.lastResolvedLocationScopedRefreshKey == destination.refreshKey)
+        let hero = SummaryAwarenessPrimaryState.resolve(
+            stormRisk: visible?.stormRisk, severeRisk: visible?.severeRisk, fireRisk: visible?.fireRisk,
+            alerts: [], todayContentState: .current, isStormRiskResolving: false,
+            isSevereRiskResolving: false, isFireRiskResolving: false, isOffline: false
+        )
+
+        let after = try #require(await feed.record(for: "spc.map.fire"))
+        if transport.isNetworkBacked {
+            #expect(projection.fireRisk == .clear)
+            #expect(visible?.fireRisk == .clear)
+            #expect(hero == .quiet)
+            #expect(after.generation == accepted.generation + 1)
+            if defersDay1 {
+                let convective = try #require(await feed.record(for: "spc.map.convective"))
+                #expect(convective.lastDeferredUntil != nil)
+                #expect(convective.lastCanonicalAcceptanceAt == acceptedConvective.lastCanonicalAcceptanceAt)
+                #expect(projection.lastSlowProductsLoadAt == previousVisible?.core.lastSlowProductsLoadAt)
+            } else {
+                _ = try await executor.run(
+                    plan: .init(request: .init(trigger: .foregroundActivate, locationContext: destination))
+                )
+                #expect(try await feed.record(for: "spc.map.fire") == after)
+            }
+        } else {
+            #expect(projection.fireRisk == nil)
+            #expect(visible?.fireRisk == nil)
+            #expect(hero == .unavailable)
+            #expect(after.generation == accepted.generation)
+            #expect(after.lastCanonicalAcceptanceAt == accepted.lastCanonicalAcceptanceAt)
+            #expect(after.lastFailure != nil)
+            _ = try await executor.run(plan: .init(request: .init(trigger: .foregroundActivate, locationContext: destination)))
+            #expect(try await store.projection(for: destination)?.fireRisk == nil)
+        }
     }
 
     @Test("movement reprojects effective convective risk for deferred and rejected replacements", arguments: [false, true])

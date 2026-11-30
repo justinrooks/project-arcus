@@ -248,7 +248,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
 
     private struct SlowProductPersistenceDecision: Sendable {
         var updatesConvective: Bool
-        let updatesFire: Bool
+        var updatesFire: Bool
         let convectiveSource: SpcMapSourceIdentity?
         let fireSource: SpcMapSourceIdentity?
         var reconcilesRejectedDomains: Bool
@@ -479,15 +479,27 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         await progress.markHotAlertsCompleted()
 
         var slowFeedSyncOutcome: SlowFeedSyncOutcome?
+        var revalidatingFire = false
         if plan.lanes.contains(.slowProducts) {
             await loadSlowFeedFreshness(now: now)
             let slowFeedAdmission = slowFeedAdmission(plan: plan, now: now)
-            if slowFeedAdmission.maps || slowFeedAdmission.outlooks {
+            if plan.executionClass == .foreground, plan.provenance.contains(.foregroundActivate),
+               !plan.forcedLanes.contains(.slowProducts),
+               let context, let store = environment.projectionStore {
+                do {
+                    // Feed freshness does not certify an assessment for the resolved projection.
+                    revalidatingFire = try await store.projection(for: context)?.fireRisk == nil
+                } catch {
+                    environment.logger.error("Unable to check Fire Risk for the resolved Home projection")
+                }
+            }
+            if slowFeedAdmission.maps || slowFeedAdmission.outlooks || revalidatingFire {
                 await progress.report(.started(.lane(.slowProducts)))
                 environment.logger.info("Running home ingestion slow-product sync mode=\(executionMode.logName, privacy: .public)")
                 slowFeedSyncOutcome = await syncSlowFeeds(
                     maps: slowFeedAdmission.maps,
                     outlooks: slowFeedAdmission.outlooks,
+                    revalidatingFire: revalidatingFire,
                     executionMode: executionMode
                 )
                 try await throwIfBackgroundDeadlineExceeded()
@@ -521,7 +533,9 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             progress: progress
         )
         let weatherRefresh = weatherAttempt.result
-        var slowProductDecision = slowProductPersistenceDecision(plan: plan, mapSyncOutcome: slowFeedSyncOutcome?.map)
+        var slowProductDecision = slowProductPersistenceDecision(
+            plan: plan, mapSyncOutcome: slowFeedSyncOutcome?.map, revalidatingFire: revalidatingFire
+        )
         let day1Query: HomeDay1RiskQuery
         if let context, plan.lanes.contains(.slowProducts), let store = environment.projectionStore {
             day1Query = await store.day1Risk(for: context, newlyAcceptedSource: slowProductDecision.convectiveSource)
@@ -553,6 +567,13 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                 refreshMesos: hotFeedSyncOutcome == .completeLocationScopedAcceptance,
                 readsConvectiveRisk: readsConvectiveRisk
             )
+        }
+        if revalidatingFire, case .forecast(_, _, let expires) = slowProductDecision.fireSource, expires <= .now {
+            // The point query can return clear after the accepted forecast has expired.
+            slowProductDecision.updatesFire = false
+            slowProductDecision.reconcilesRejectedDomains = true
+            slowProductDecision.shouldRefreshRiskWidgets = slowProductDecision.readsConvectiveRisk
+                && slowProductDecision.updatesConvective
         }
         if hotFeedSyncOutcome == .completeLocationScopedAcceptance, snapshot.hasAcceptedMesoCollection == false {
             hotFeedSyncOutcome = .incomplete
@@ -1066,10 +1087,17 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
     private func syncSlowFeeds(
         maps: Bool,
         outlooks: Bool,
+        revalidatingFire: Bool,
         executionMode: HTTPExecutionMode
     ) async -> SlowFeedSyncOutcome {
         await HTTPExecutionMode.$current.withValue(executionMode) {
-            async let mapOutcome = maps ? environment.spcSync.syncMapProductsOutcome() : nil
+            async let mapOutcome: SpcMapSyncOutcome? = if revalidatingFire {
+                await environment.spcSync.revalidateMapProductsForFireProjection()
+            } else if maps {
+                await environment.spcSync.syncMapProductsOutcome()
+            } else {
+                nil
+            }
             async let outlookOutcome = outlooks ? environment.spcSync.syncConvectiveOutlooks() : nil
             return await .init(map: mapOutcome, outlook: outlookOutcome)
         }
@@ -1392,7 +1420,8 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
 
     private func slowProductPersistenceDecision(
         plan: HomeIngestionPlan,
-        mapSyncOutcome: SpcMapSyncOutcome?
+        mapSyncOutcome: SpcMapSyncOutcome?,
+        revalidatingFire: Bool
     ) -> SlowProductPersistenceDecision {
         let shouldUpdateSlowProjection = plan.lanes.contains(.slowProducts)
         guard shouldUpdateSlowProjection else {
@@ -1431,7 +1460,12 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         }
 
         let updatesConvective = mapSyncOutcome.convective.authorizesProjection
-        let updatesFire = mapSyncOutcome.fire.authorizesProjection
+        let updatesFire = if revalidatingFire {
+            mapSyncOutcome.fire == .accepted && mapSyncOutcome.fireSource != nil
+                && (mapSyncOutcome.fireTransportSource == .live || mapSyncOutcome.fireTransportSource == .revalidated)
+        } else {
+            mapSyncOutcome.fire.authorizesProjection
+        }
         let decision = SlowProductPersistenceDecision(
             updatesConvective: updatesConvective,
             updatesFire: updatesFire,
