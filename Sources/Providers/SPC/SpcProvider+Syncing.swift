@@ -35,32 +35,46 @@ extension SpcProvider: SpcSyncing {
         await syncMapProductsOutcome(now: Date.init, revalidatingFire: true)
     }
 
+    func syncMapProductsWithoutFire() async -> SpcMapSyncOutcome {
+        await syncMapProductsOutcome(now: Date.init, includingFire: false)
+    }
+
     func syncMapProductsOutcome(
         now: @escaping @Sendable () -> Date,
-        revalidatingFire: Bool = false
+        revalidatingFire: Bool = false,
+        includingFire: Bool = true
     ) async -> SpcMapSyncOutcome {
         if revalidatingFire && Task.isCancelled { return .failed }
         if let inFlight = mapSyncTask {
             logger.debug("SPC map sync already in-flight; joining existing task")
+            let joinedFire = mapSyncIncludesFire
             let outcome = await inFlight.value
-            if revalidatingFire,
-               outcome.fire == .skipped || outcome.fireTransportSource == .localCache {
+            if (includingFire && !joinedFire)
+                || (revalidatingFire && (outcome.fire == .skipped || outcome.fireTransportSource == .localCache)) {
                 return await syncMapProductsOutcome(now: now, revalidatingFire: true)
+            }
+            if !includingFire {
+                return .init(
+                    convective: outcome.convective, fire: .skipped, convectiveSource: outcome.convectiveSource,
+                    convectiveTransportSource: outcome.convectiveTransportSource
+                )
             }
             return outcome
         }
 
         logger.info("SPC map sync started")
         let task = Task { [self] in
-            await runMapProductsSync(now: now, revalidatingFire: revalidatingFire)
+            await runMapProductsSync(now: now, revalidatingFire: revalidatingFire, includingFire: includingFire)
         }
+        mapSyncIncludesFire = includingFire
         mapSyncTask = task
         return await task.value
     }
 
     private func runMapProductsSync(
         now: @Sendable () -> Date,
-        revalidatingFire: Bool
+        revalidatingFire: Bool,
+        includingFire: Bool
     ) async -> SpcMapSyncOutcome {
         let runInterval = signposter.beginInterval("Spc Sync Map Products")
         var mapSyncOutcome: SpcMapSyncOutcome = .failed
@@ -83,9 +97,15 @@ extension SpcProvider: SpcSyncing {
         } else {
             let attemptedAt = now()
             await record(failure: .cancelled, feedID: "spc.map.convective", now: attemptedAt)
-            await record(failure: .cancelled, feedID: "spc.map.fire", now: attemptedAt)
-            let stagedBatch = await stageMapProducts(now: now, revalidatingFire: revalidatingFire)
-            mapSyncOutcome = await persistStagedMapProducts(stagedBatch, now: now, revalidatingFire: revalidatingFire)
+            if includingFire {
+                await record(failure: .cancelled, feedID: "spc.map.fire", now: attemptedAt)
+            }
+            let stagedBatch = await stageMapProducts(
+                now: now, revalidatingFire: revalidatingFire, includingFire: includingFire
+            )
+            mapSyncOutcome = await persistStagedMapProducts(
+                stagedBatch, now: now, revalidatingFire: revalidatingFire, includingFire: includingFire
+            )
         }
         // Retry each failed future day without fetching or republishing accepted current domains.
         _ = await syncFutureCategoricalForecast(for: .day2)
@@ -518,7 +538,9 @@ extension SpcProvider: SpcSyncing {
         }
     }
 
-    private func stageMapProducts(now: @Sendable () -> Date, revalidatingFire: Bool) async -> StagedSpcMapProductBatch {
+    private func stageMapProducts(
+        now: @Sendable () -> Date, revalidatingFire: Bool, includingFire: Bool
+    ) async -> StagedSpcMapProductBatch {
         let logger = self.logger
         let client = self.client
 
@@ -526,7 +548,7 @@ extension SpcProvider: SpcSyncing {
             of: (GeoJSONProduct, StagedSpcMapProduct).self,
             returning: [GeoJSONProduct: StagedSpcMapProduct].self
         ) { group in
-            var pending = Self.mapProducts[...]
+            var pending = Self.mapProducts.filter { includingFire || $0 != .fireRH }[...]
             var active = 0
             var results: [GeoJSONProduct: StagedSpcMapProduct] = [:]
 
@@ -542,7 +564,7 @@ extension SpcProvider: SpcSyncing {
                 }
             }
 
-            for _ in 0..<min(Self.mapSyncMaxConcurrentProducts, Self.mapProducts.count) {
+            for _ in 0..<min(Self.mapSyncMaxConcurrentProducts, pending.count) {
                 enqueueNext()
             }
 
@@ -590,7 +612,8 @@ extension SpcProvider: SpcSyncing {
     private func persistStagedMapProducts(
         _ batch: StagedSpcMapProductBatch,
         now: @Sendable () -> Date,
-        revalidatingFire: Bool
+        revalidatingFire: Bool,
+        includingFire: Bool
     ) async -> SpcMapSyncOutcome {
         let convectiveTransport = Self.transportSource(
             in: batch.products,
@@ -665,7 +688,13 @@ extension SpcProvider: SpcSyncing {
             now: now()
         )
 
-        let (fireOutcome, fireSource) = await persistFire(
+        guard includingFire else {
+            return .init(
+                convective: convectiveOutcome, fire: .skipped, convectiveSource: convectiveSource,
+                convectiveTransportSource: convectiveTransport.map(Self.mapTransportSource(for:))
+            )
+        }
+        let (fireOutcome, fireAcceptance) = await persistFire(
             batch.products[.fireRH], now: now, revalidatingFire: revalidatingFire
         )
         await recordMapDomain(
@@ -679,24 +708,25 @@ extension SpcProvider: SpcSyncing {
             convective: convectiveOutcome,
             fire: fireOutcome,
             convectiveSource: convectiveSource,
-            fireSource: fireSource,
+            fireSource: fireAcceptance?.source,
             convectiveTransportSource: convectiveTransport.map(Self.mapTransportSource(for:)),
-            fireTransportSource: fireTransport.map(Self.mapTransportSource(for:))
+            fireTransportSource: fireTransport.map(Self.mapTransportSource(for:)),
+            fireAcceptingRevision: fireAcceptance?.acceptingRevision
         )
     }
 
     private func persistFire(
         _ staged: StagedSpcMapProduct?, now: @Sendable () -> Date, revalidatingFire: Bool
-    ) async -> (SpcMapSyncDomainOutcome, SpcMapSourceIdentity?) {
+    ) async -> (SpcMapSyncDomainOutcome, SpcFireAcceptance?) {
         guard let staged, let data = staged.data, case .accepted = staged.status,
               let transport = staged.transportSource, !revalidatingFire || transport.isNetworkBacked else {
             return (.rejected, nil)
         }
         do {
-            let source = try await spcMapBatchPersistenceRepo.commitAcceptedFireBatch(
+            let acceptance = try await spcMapBatchPersistenceRepo.commitAcceptedFireBatch(
                 data: data, transport: transport, now: now, failureInjection: mapBatchPersistenceFailureInjection
             )
-            return (.accepted, source)
+            return (.accepted, acceptance)
         } catch SpcFireSourceRejection.futureValidity(let valid) {
             return (.deferred(until: valid), nil)
         } catch let rejection as SpcFireSourceRejection {

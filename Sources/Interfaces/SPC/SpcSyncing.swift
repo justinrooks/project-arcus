@@ -44,6 +44,11 @@ enum SpcMapTransportSource: Sendable, Equatable {
     case errorFallback
 }
 
+struct SpcFireAcceptance: Sendable {
+    let source: SpcMapSourceIdentity
+    let acceptingRevision: UUID?
+}
+
 struct SpcMapSyncOutcome: Sendable, Equatable {
     let convective: SpcMapSyncDomainOutcome
     let fire: SpcMapSyncDomainOutcome
@@ -51,6 +56,7 @@ struct SpcMapSyncOutcome: Sendable, Equatable {
     let fireSource: SpcMapSourceIdentity?
     let convectiveTransportSource: SpcMapTransportSource?
     let fireTransportSource: SpcMapTransportSource?
+    let fireAcceptingRevision: UUID?
 
     init(
         convective: SpcMapSyncDomainOutcome,
@@ -58,7 +64,8 @@ struct SpcMapSyncOutcome: Sendable, Equatable {
         convectiveSource: SpcMapSourceIdentity? = nil,
         fireSource: SpcMapSourceIdentity? = nil,
         convectiveTransportSource: SpcMapTransportSource? = nil,
-        fireTransportSource: SpcMapTransportSource? = nil
+        fireTransportSource: SpcMapTransportSource? = nil,
+        fireAcceptingRevision: UUID? = nil
     ) {
         self.convective = convective
         self.fire = fire
@@ -66,6 +73,7 @@ struct SpcMapSyncOutcome: Sendable, Equatable {
         self.fireSource = fireSource
         self.convectiveTransportSource = convectiveTransportSource
         self.fireTransportSource = fireTransportSource
+        self.fireAcceptingRevision = fireAcceptingRevision
     }
 
     static let accepted = SpcMapSyncOutcome(convective: .accepted, fire: .accepted)
@@ -122,11 +130,14 @@ protocol SpcSyncing: Sendable {//where Self: Actor {
     func syncMapProducts() async -> Void
     func syncMapProductsOutcome() async -> SpcMapSyncOutcome
     func revalidateMapProductsForFireProjection() async -> SpcMapSyncOutcome
+    func syncMapProductsWithoutFire() async -> SpcMapSyncOutcome
     func syncTextProducts() async -> Void
     func syncConvectiveOutlooks() async -> SpcOutlookSyncOutcome
 }
 
 extension SpcSyncing {
+    func syncMapProductsWithoutFire() async -> SpcMapSyncOutcome { .skipped }
+
     func revalidateMapProductsForFireProjection() async -> SpcMapSyncOutcome {
         await syncMapProductsOutcome()
     }

@@ -62,8 +62,8 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
         let continuation: CheckedContinuation<HomeSnapshot, Error>
         var earliestRunNumber = 0
 
-        var isCancelableBackgroundOwner: Bool {
-            requestedPlan.provenance == .background
+        var cancelsUnownedRun: Bool {
+            requestedPlan.lanes.isEmpty || requestedPlan.provenance == .background
                 || requestedPlan.provenance == [.background, .remoteHotAlertReceived]
         }
     }
@@ -158,7 +158,7 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
     private func submit(_ requestedPlan: HomeIngestionPlan, waiter: Waiter?) {
         let submittedExecutionContext = BackgroundRefreshExecutionContext.current
         let hasFireAndForgetOwner = waiter == nil
-        if let activePlan,
+        if let activePlan, activeTask?.isCancelled == false,
            activePlan.satisfies(requestedPlan),
            activePlanCanSatisfy(requestedPlan),
            !(activeExecutionContext != nil && (requestedPlan.executionClass == .foreground
@@ -200,9 +200,15 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
                     waiter.earliestRunNumber > activeRunNumber && !mergedPlan.satisfies(waiter.requestedPlan)
                         ? waiter.id : nil
                 }
+                if mergedPlan.satisfies(requestedPlan) {
+                    store(waiter, earliestRunNumber: activeRunNumber + 1)
+                } else {
+                    waiter?.continuation.resume(throwing: CancellationError())
+                }
                 for waiterID in supersededWaiterIDs {
                     cancelWaiter(withID: waiterID)
                 }
+                return
             } else {
                 logger.debug(
                     "Home ingestion request queued as follow-up requested={\(requestedPlan.logDescription)}"
@@ -267,13 +273,13 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
         guard let waiter = waiters.removeValue(forKey: waiterID) else { return }
         waiter.continuation.resume(throwing: CancellationError())
         if waiter.earliestRunNumber == activeRunNumber,
-           waiter.isCancelableBackgroundOwner,
+           waiter.cancelsUnownedRun,
            activeRunHasNoOwners {
             activeTask?.cancel()
         }
-        // A queued receipt has no fire-and-forget ownership. Retire its orphaned follow-up.
-        if waiter.requestedPlan.provenance == [.background, .remoteHotAlertReceived],
-           let pendingRun, !pendingRun.hasFireAndForgetOwner,
+        // Receipt and point-only waiters can retire an orphaned follow-up.
+        if let pendingRun, !pendingRun.hasFireAndForgetOwner,
+           waiter.requestedPlan.provenance == [.background, .remoteHotAlertReceived] || pendingRun.plan.lanes.isEmpty,
            !waiters.values.contains(where: { $0.earliestRunNumber > activeRunNumber }) {
             self.pendingRun = nil
         }

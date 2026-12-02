@@ -34,6 +34,7 @@ actor SpcProvider {
     var latestConvective: Date?
     var convectiveContinuations: [UUID: AsyncStream<Date>.Continuation] = [:]
     var mapSyncTask: Task<SpcMapSyncOutcome, Never>?
+    var mapSyncIncludesFire = false
     var mesoSyncTask: Task<SpcMesoSyncOutcome, Never>?
     var outlookSyncTask: Task<SpcOutlookSyncOutcome, Never>?
     var outlookSyncRunID: UUID?

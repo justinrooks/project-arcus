@@ -41,6 +41,11 @@ struct SkyAwareApp: App {
         ProcessInfo.processInfo.environment["UI_TESTS_STATIC_HOME"] == "1"
     }
 
+    private var foregroundFireObservation: LocationSnapshot? {
+        guard !isUITestStaticHome else { return nil }
+        return deps?.locationSession.foregroundFireObservation(in: scenePhase, at: .now)
+    }
+
     private var isUITestNoCacheResolving: Bool {
         isUITestStaticHome && ProcessInfo.processInfo.environment["UI_TESTS_NO_CACHE_RESOLVING"] == "1"
     }
@@ -186,6 +191,14 @@ struct SkyAwareApp: App {
                     _ = await lifecycle.run(budget: budget)
                 }
             )
+        }
+        .onChange(of: foregroundFireObservation, initial: true) { _, current in
+            guard let deps, let current else { return }
+            Task {
+                _ = try? await deps.homeIngestionCoordinator.enqueueAndWait(
+                    .init(trigger: .foregroundFireObservation, fireObservation: current)
+                )
+            }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             guard isUITestStaticHome == false else { return }

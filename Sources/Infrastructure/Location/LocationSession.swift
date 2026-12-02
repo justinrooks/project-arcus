@@ -152,12 +152,34 @@ final class LocationSession: Sendable {
         return acceptedPoint(currentSnapshot, at: time)
     }
 
+    func foregroundFireObservation(in scenePhase: ScenePhase, at time: Date) -> LocationSnapshot? {
+        guard scenePhase == .active, var observation = acceptedCurrentPoint(at: time) else { return nil }
+        observation.placemarkSummary = nil
+        return observation
+    }
+
     private func acceptedPoint(_ snapshot: LocationSnapshot?, at time: Date) -> LocationSnapshot? {
         guard let snapshot, authorizationStatus.isLocationAuthorized, acceptsPrecisionEvidence(snapshot),
               snapshot.h3Cell != nil,
               max(0, time.timeIntervalSince(snapshot.timestamp)) <= Self.foregroundMaximumAcceptedLocationAge
         else { return nil }
         return snapshot
+    }
+
+    func fireObservation(
+        fallback: LocationSnapshot?, allowsScheduledReuse: Bool, requiresAlwaysAuthorization: Bool
+    ) async -> LocationSnapshot? {
+        let latest = await locationClient.snapshot()
+        guard !requiresAlwaysAuthorization || authorizationStatus == .authorizedAlways else { return nil }
+        let observation = [latest, currentSnapshot, fallback].compactMap { $0 }.max { $0.timestamp < $1.timestamp }
+        let now = presenceNow()
+        if let accepted = acceptedPoint(observation, at: now) { return accepted }
+        // Scheduled refresh can explicitly admit an older durable context. A newer fix still takes precedence.
+        guard allowsScheduledReuse, let fallback, observation?.hasSameObservation(as: fallback) == true,
+              authorizationStatus.isLocationAuthorized, acceptsPrecisionEvidence(fallback), fallback.h3Cell != nil,
+              (0...BackgroundLocationContextReusePolicy.maximumReuseAge).contains(now.timeIntervalSince(fallback.timestamp))
+        else { return nil }
+        return fallback
     }
 
     var acceptedPointExpiresAt: Date? {

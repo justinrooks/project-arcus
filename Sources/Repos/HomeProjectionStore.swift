@@ -254,6 +254,12 @@ struct HomeProjectionCoreCommit: Sendable {
     }
 }
 
+#if DEBUG
+enum HomeFireAssessmentDelivery {
+    @TaskLocal static var observer: (@Sendable (FirePointAssessment) async -> Void)?
+}
+#endif
+
 protocol HomeProjectionPersisting: Sendable {
     func projection(for context: LocationContext) async throws -> HomeProjectionRecord?
     func widgetPublication(for context: LocationContext) async throws -> WidgetSnapshotPublication?
@@ -294,6 +300,8 @@ protocol HomeProjectionPersisting: Sendable {
         loadedAt: Date
     ) async throws -> HomeProjectionRecord
 
+    func commitCore(fireAssessment: FirePointAssessment) async
+
     func commitCore(
         _ commit: HomeProjectionCoreCommit,
         for context: LocationContext,
@@ -302,6 +310,8 @@ protocol HomeProjectionPersisting: Sendable {
 }
 
 extension HomeProjectionPersisting {
+    func commitCore(fireAssessment: FirePointAssessment) async {}
+
     func day1Risk(for context: LocationContext, newlyAcceptedSource: SpcMapSourceIdentity?) async -> HomeDay1RiskQuery {
         .unsupported
     }
@@ -737,6 +747,13 @@ actor HomeProjectionStore {
         awarenessProjectionKey = record.projectionKey
         await publishAcceptedAwareness()
         return record
+    }
+
+    func commitCore(fireAssessment: FirePointAssessment) async {
+        // #978 will fence and persist this candidate. Compatibility writes still use the existing core commit.
+        #if DEBUG
+        await HomeFireAssessmentDelivery.observer?(fireAssessment)
+        #endif
     }
 
     func commitCore(

@@ -333,7 +333,7 @@ actor SpcMapBatchPersistenceRepo {
         data: Data, transport: HTTPResponse.Source,
         now: @Sendable () -> Date,
         failureInjection: SpcMapBatchPersistenceFailureInjection = .none
-    ) throws -> SpcMapSourceIdentity {
+    ) throws -> SpcFireAcceptance {
         guard transport != .cacheFallback else { throw SpcFireSourceRejection.unqualifiedTransport }
         guard let decoded: GeoJSONFeatureCollection = JsonParser.decode(from: data) else {
             throw SpcFireSourceRejection.invalidCandidate
@@ -359,7 +359,7 @@ actor SpcMapBatchPersistenceRepo {
                    previous.payloadDigest == digest, previous.issued == window.issued,
                    previous.valid == window.valid, previous.expires == window.expires,
                    previous.geometryRowIDs == Set(replacedRows.map(\.id)), let source = previous.source {
-                    return source
+                    return .init(source: source, acceptingRevision: nil)
                 }
                 guard transport.isNetworkBacked else { throw SpcFireSourceRejection.unqualifiedTransport }
 
@@ -377,7 +377,7 @@ actor SpcMapBatchPersistenceRepo {
                 try Self.validateFireWindow(window, at: now())
                 try Task.checkCancellation()
                 try modelContext.save()
-                return source
+                return .init(source: source, acceptingRevision: window == nil ? revision.id : nil)
             } catch {
                 modelContext.rollback()
                 throw error

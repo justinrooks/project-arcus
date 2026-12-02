@@ -14,6 +14,8 @@ enum HomeRefreshTrigger: String, Sendable, Equatable {
     case manualRefresh
     case sessionTick
     case foregroundLocationChange
+    case foregroundFireObservation
+    case backgroundFireObservation
     case backgroundRefresh
     case backgroundLocationChange
     case remoteHotAlertReceived
@@ -34,15 +36,18 @@ struct HomeIngestionRequest: Sendable, Equatable {
     let trigger: HomeRefreshTrigger
     let locationContext: LocationContext?
     let remoteAlertContext: HomeRemoteAlertContext?
+    let fireObservation: LocationSnapshot?
 
     init(
         trigger: HomeRefreshTrigger,
         locationContext: LocationContext? = nil,
-        remoteAlertContext: HomeRemoteAlertContext? = nil
+        remoteAlertContext: HomeRemoteAlertContext? = nil,
+        fireObservation: LocationSnapshot? = nil
     ) {
         self.trigger = trigger
         self.locationContext = locationContext
         self.remoteAlertContext = remoteAlertContext
+        self.fireObservation = fireObservation
     }
 }
 
@@ -146,14 +151,21 @@ struct HomeIngestionPlan: Sendable, Equatable {
     var executionClass: HomeIngestionExecutionClass
     var remoteAlertContext: HomeRemoteAlertContext?
     var isLocationBearing: Bool
+    var fireObservation: LocationSnapshot?
+    var independentlyOffersFireAcquisition: Bool
     /// Only a standalone scheduled app refresh may apply durable-context reuse.
     /// Merges intentionally clear this intent so stronger foreground semantics win.
     var isScheduledBackgroundRefresh: Bool
 
     init(request: HomeIngestionRequest) {
+        fireObservation = request.fireObservation
+        independentlyOffersFireAcquisition = switch request.trigger {
+        case .bootstrap, .foregroundActivate, .manualRefresh, .backgroundRefresh: true
+        default: false
+        }
         isScheduledBackgroundRefresh = request.trigger == .backgroundRefresh
         executionClass = switch request.trigger {
-        case .backgroundRefresh, .backgroundLocationChange, .remoteHotAlertReceived:
+        case .backgroundRefresh, .backgroundLocationChange, .backgroundFireObservation, .remoteHotAlertReceived:
             .background
         default:
             .foreground
@@ -189,6 +201,13 @@ struct HomeIngestionPlan: Sendable, Equatable {
             locationRequest = .currentPrepared
             provenance = .sessionTick
             isLocationBearing = false
+        case .foregroundFireObservation, .backgroundFireObservation:
+            lanes = []
+            forcedLanes = []
+            locationRequest = .currentPrepared
+            provenance = executionClass == .background ? .background : []
+            isLocationBearing = false
+            return
         case .foregroundLocationChange:
             lanes = .all
             forcedLanes = [.hotAlerts, .weather]
@@ -233,6 +252,21 @@ struct HomeIngestionPlan: Sendable, Equatable {
     }
 
     mutating func merge(with newer: Self) {
+        if let observation = newer.fireObservation,
+           fireObservation.map({ $0.timestamp <= observation.timestamp }) ?? true {
+            fireObservation = observation
+        }
+        if newer.lanes.isEmpty {
+            if lanes.isEmpty { executionClass = executionClass.merged(with: newer.executionClass) }
+            return
+        }
+        if lanes.isEmpty {
+            let observation = fireObservation
+            self = newer
+            fireObservation = observation
+            return
+        }
+        independentlyOffersFireAcquisition = independentlyOffersFireAcquisition || newer.independentlyOffersFireAcquisition
         isScheduledBackgroundRefresh = isScheduledBackgroundRefresh && newer.isScheduledBackgroundRefresh
         executionClass = executionClass.merged(with: newer.executionClass)
         lanes.formUnion(newer.lanes)
@@ -260,6 +294,7 @@ struct HomeIngestionPlan: Sendable, Equatable {
     }
 
     func satisfies(_ request: Self) -> Bool {
+        (request.fireObservation.map { fireObservation?.hasSameObservation(as: $0) == true } ?? true) &&
         covers(lanes, request.lanes) &&
         covers(forcedLanes, request.forcedLanes) &&
         locationRequest.satisfies(request.locationRequest)
