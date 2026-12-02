@@ -7,12 +7,14 @@
 
 import Foundation
 import CoreLocation
+import CryptoKit
 import SwiftData
 
 enum SpcMapBatchPersistenceFailureInjection: Sendable {
     case none
     case afterCategoricalMutation
     case afterHailMutation
+    case afterFireMutation
 }
 
 enum SpcDay1SourceRejection: String, Error {
@@ -69,10 +71,68 @@ struct SPCDay1LocalRisk: Sendable, Equatable {
     let longitude: Double
 }
 
+enum SpcFireSourceRejection: Error {
+    case invalidCandidate
+    case outsideValidity
+    case futureValidity(Date)
+    case olderForecast
+    case unqualifiedTransport
+}
+
+@Model
+final class SPCAcceptedFire {
+    var id: UUID
+    var issued: Date?
+    var valid: Date?
+    var expires: Date?
+    var acceptedAt: Date
+    var transportSource: String
+    var payloadDigest: Data
+    private var geometryIDs: String
+    // An undated empty has no source ordering, so retain the most recent dated ordering floor.
+    var latestDatedIssue: Date?
+    var latestDatedValidityStart: Date?
+
+    init(
+        issued: Date?, valid: Date?, expires: Date?, acceptedAt: Date, transportSource: String,
+        payloadDigest: Data, geometryRowIDs: [UUID], previous: SPCAcceptedFire?
+    ) {
+        id = UUID()
+        self.issued = issued
+        self.valid = valid
+        self.expires = expires
+        self.acceptedAt = acceptedAt
+        self.transportSource = transportSource
+        self.payloadDigest = payloadDigest
+        self.geometryIDs = geometryRowIDs.map(\.uuidString).sorted().joined(separator: ",")
+        self.latestDatedIssue = issued ?? previous?.latestDatedIssue
+        self.latestDatedValidityStart = valid ?? previous?.latestDatedValidityStart
+    }
+
+    var geometryRowIDs: Set<UUID> {
+        Set(geometryIDs.split(separator: ",").compactMap { UUID(uuidString: String($0)) })
+    }
+
+    var source: SpcMapSourceIdentity? {
+        if geometryIDs.isEmpty { return .acceptedAllClear(at: acceptedAt) }
+        guard let issued, let valid, let expires else { return nil }
+        return .forecast(issued: issued, valid: valid, expires: expires)
+    }
+
+    func isEffective(at now: Date, acceptingRevision: UUID? = nil) -> Bool {
+        guard acceptedAt <= now else { return false }
+        if let issued, let valid, let expires {
+            return issued <= now && valid <= now && now < expires
+        }
+        return geometryIDs.isEmpty && acceptingRevision == id
+    }
+}
+
 @ModelActor
 actor SpcMapBatchPersistenceRepo {
     // The Home store validates this revision and saves its projection without suspending under the same lock.
     static let day1CommitLock = NSLock()
+    private static let fireCommitLock = NSLock()
 
     static func acceptedDay1Revision(in context: ModelContext) throws -> SPCAcceptedDay1Convective? {
         var descriptor = FetchDescriptor<SPCAcceptedDay1Convective>()
@@ -261,30 +321,76 @@ actor SpcMapBatchPersistenceRepo {
         }
     }
 
+    static func acceptedFireRevision(in context: ModelContext) throws -> SPCAcceptedFire? {
+        var descriptor = FetchDescriptor<SPCAcceptedFire>()
+        descriptor.fetchLimit = 2
+        let revisions = try context.fetch(descriptor)
+        guard revisions.count <= 1 else { throw SpcFireSourceRejection.invalidCandidate }
+        return revisions.first
+    }
+
     func commitAcceptedFireBatch(
-        using client: any SpcClient,
-        anchorIssued: Date,
-        anchorValid: Date,
-        anchorExpires: Date
-    ) async throws {
-        let fireData = try await client.fetchGeoJsonData(for: .fireRH)
-        let backup = try makeFireBackup(valid: anchorValid, expires: anchorExpires)
-
-        do {
-            if Task.isCancelled { throw CancellationError() }
-
-            let fireRows = try parseFireRisks(from: fireData)
-            try replaceFireRows(
-                inWindowIssued: anchorIssued,
-                valid: anchorValid,
-                expires: anchorExpires,
-                with: fireRows
-            )
-            try modelContext.save()
-        } catch {
-            try restoreFireBackup(backup, valid: anchorValid, expires: anchorExpires)
-            throw error
+        data: Data, transport: HTTPResponse.Source,
+        now: @Sendable () -> Date,
+        failureInjection: SpcMapBatchPersistenceFailureInjection = .none
+    ) throws -> SpcMapSourceIdentity {
+        guard transport != .cacheFallback else { throw SpcFireSourceRejection.unqualifiedTransport }
+        guard let decoded: GeoJSONFeatureCollection = JsonParser.decode(from: data) else {
+            throw SpcFireSourceRejection.invalidCandidate
         }
+        let (window, rows) = try Self.parseFireCandidate(decoded)
+        let digest = Data(SHA256.hash(data: data))
+
+        return try Self.fireCommitLock.withLock {
+            do {
+                try Task.checkCancellation()
+                let acceptedAt = now()
+                let previous = try Self.acceptedFireRevision(in: modelContext)
+                if let window, let previousIssue = previous?.latestDatedIssue,
+                   let previousValid = previous?.latestDatedValidityStart,
+                   window.issued < previousIssue || window.valid < previousValid {
+                    throw SpcFireSourceRejection.olderForecast
+                }
+
+                if transport.isNetworkBacked { try Self.validateFireWindow(window, at: acceptedAt) }
+                let replacedRows = try window.map { try fetchFireRows(valid: $0.valid, expires: $0.expires) }
+                    ?? fetchActiveFireRows(asOf: acceptedAt)
+                if let window, let previous, previous.isEffective(at: acceptedAt),
+                   previous.payloadDigest == digest, previous.issued == window.issued,
+                   previous.valid == window.valid, previous.expires == window.expires,
+                   previous.geometryRowIDs == Set(replacedRows.map(\.id)), let source = previous.source {
+                    return source
+                }
+                guard transport.isNetworkBacked else { throw SpcFireSourceRejection.unqualifiedTransport }
+
+                let revision = SPCAcceptedFire(
+                    issued: window?.issued, valid: window?.valid, expires: window?.expires, acceptedAt: acceptedAt,
+                    transportSource: transport.description, payloadDigest: digest, geometryRowIDs: rows.map(\.id),
+                    previous: previous
+                )
+                guard let source = revision.source else { throw SpcFireSourceRejection.invalidCandidate }
+                for row in replacedRows { modelContext.delete(row) }
+                for row in rows { modelContext.insert(row) }
+                if let previous { modelContext.delete(previous) }
+                modelContext.insert(revision)
+                if failureInjection == .afterFireMutation { throw CancellationError() }
+                try Self.validateFireWindow(window, at: now())
+                try Task.checkCancellation()
+                try modelContext.save()
+                return source
+            } catch {
+                modelContext.rollback()
+                throw error
+            }
+        }
+    }
+
+    private typealias FireWindow = (issued: Date, valid: Date, expires: Date)
+
+    private static func validateFireWindow(_ window: FireWindow?, at now: Date) throws {
+        guard let window else { return }
+        guard window.issued <= now, now < window.expires else { throw SpcFireSourceRejection.outsideValidity }
+        if window.valid > now { throw SpcFireSourceRejection.futureValidity(window.valid) }
     }
 
     func commitAcceptedAllClearConvectiveBatch(
@@ -304,48 +410,6 @@ actor SpcMapBatchPersistenceRepo {
             try clearActiveSevereRows(asOf: syncTime, type: .wind)
             try clearActiveSevereRows(asOf: syncTime, type: .tornado)
         }
-    }
-
-    func commitAcceptedAllClearFireBatch(syncTime: Date) async throws {
-        let backup = try makeActiveFireBackup(asOf: syncTime)
-
-        do {
-            if Task.isCancelled { throw CancellationError() }
-            try clearActiveFireRows(asOf: syncTime)
-            try modelContext.save()
-        } catch {
-            try restoreActiveFireBackup(backup, asOf: syncTime)
-            throw error
-        }
-    }
-
-    private func makeFireBackup(valid: Date, expires: Date) throws -> [FireRisk] {
-        try fetchFireRows(valid: valid, expires: expires).map(copyFireRisk)
-    }
-
-    private func restoreFireBackup(_ backup: [FireRisk], valid: Date, expires: Date) throws {
-        let predicate = #Predicate<FireRisk> {
-            $0.valid <= expires &&
-            $0.expires >= valid
-        }
-        let existing = try modelContext.fetch(FetchDescriptor<FireRisk>(predicate: predicate))
-        for row in existing {
-            modelContext.delete(row)
-        }
-        for row in backup {
-            modelContext.insert(copyFireRisk(row))
-        }
-        try modelContext.save()
-    }
-
-    private func makeActiveFireBackup(asOf now: Date) throws -> [FireRisk] {
-        try fetchActiveFireRows(asOf: now).map(copyFireRisk)
-    }
-
-    private func restoreActiveFireBackup(_ backup: [FireRisk], asOf now: Date) throws {
-        try clearActiveFireRows(asOf: now)
-        for row in backup { modelContext.insert(copyFireRisk(row)) }
-        try modelContext.save()
     }
 
     private func replaceStormRows(
@@ -389,26 +453,6 @@ actor SpcMapBatchPersistenceRepo {
         }
     }
 
-    private func replaceFireRows(
-        inWindowIssued issued: Date,
-        valid: Date,
-        expires: Date,
-        with items: [FireRisk]
-    ) throws {
-        let predicate = #Predicate<FireRisk> {
-            $0.valid <= expires &&
-            $0.expires >= valid
-        }
-        let existing = try modelContext.fetch(FetchDescriptor<FireRisk>(predicate: predicate))
-        for item in existing {
-            modelContext.delete(item)
-        }
-
-        for item in items where item.issued == issued && item.valid == valid && item.expires == expires {
-            modelContext.insert(item)
-        }
-    }
-
     private func fetchFireRows(valid: Date, expires: Date) throws -> [FireRisk] {
         let predicate = #Predicate<FireRisk> {
             $0.valid <= expires &&
@@ -423,20 +467,6 @@ actor SpcMapBatchPersistenceRepo {
             $0.expires >= now
         }
         return try modelContext.fetch(FetchDescriptor<FireRisk>(predicate: predicate))
-    }
-
-    private func copyFireRisk(_ item: FireRisk) -> FireRisk {
-        FireRisk(
-            product: item.product,
-            issued: item.issued,
-            expires: item.expires,
-            valid: item.valid,
-            riskLevel: item.riskLevel,
-            label: item.label,
-            stroke: item.stroke,
-            fill: item.fill,
-            polygons: item.polygons
-        )
     }
 
     private func parseStormRiskRows(from data: Data) throws -> [StormRisk] {
@@ -489,17 +519,6 @@ actor SpcMapBatchPersistenceRepo {
         }
     }
 
-    private func clearActiveFireRows(asOf now: Date) throws {
-        let predicate = #Predicate<FireRisk> {
-            $0.valid <= now &&
-            $0.expires >= now
-        }
-        let existing = try modelContext.fetch(FetchDescriptor<FireRisk>(predicate: predicate))
-        for row in existing {
-            modelContext.delete(row)
-        }
-    }
-
     private func parseSevereRisks(from data: Data, threat: ThreatType) throws -> [SevereRisk] {
         guard let decoded: GeoJSONFeatureCollection = JsonParser.decode(from: data) else {
             throw SpcError.parsingError
@@ -532,33 +551,51 @@ actor SpcMapBatchPersistenceRepo {
         }
     }
 
-    private func parseFireRisks(from data: Data) throws -> [FireRisk] {
-        guard let decoded: GeoJSONFeatureCollection = JsonParser.decode(from: data) else {
-            throw SpcError.parsingError
-        }
+    private static func parseFireCandidate(_ decoded: GeoJSONFeatureCollection) throws -> (FireWindow?, [FireRisk]) {
+        guard decoded.type == "FeatureCollection" else { throw SpcFireSourceRejection.invalidCandidate }
+        var window: FireWindow?
+        var rows: [FireRisk] = []
+        var levels: Set<Int> = []
 
-        return try decoded.features.map {
-            let props = $0.properties
-            guard
-                let issued = props.ISSUE.asUTCDate(),
-                let expires = props.EXPIRE.asUTCDate(),
-                let valid = props.VALID.asUTCDate()
-            else {
-                throw SpcError.parsingError
+        for feature in decoded.features {
+            let props = feature.properties
+            let geometry = feature.geometry
+            guard feature.type == "Feature", geometry.geometries.isEmpty,
+                  let issued = props.ISSUE.asUTCDate(), let valid = props.VALID.asUTCDate(),
+                  let expires = props.EXPIRE.asUTCDate(), issued < expires, valid < expires,
+                  window.map({ $0 == (issued, valid, expires) }) ?? true else {
+                throw SpcFireSourceRejection.invalidCandidate
+            }
+            window = (issued, valid, expires)
+            if geometry.type == "GeometryCollection", geometry.hasExplicitGeometries,
+               geometry.coordinates.isEmpty, props.DN == 0,
+               props.LABEL.caseInsensitiveCompare("No Areas") == .orderedSame, decoded.features.count == 1 {
+                continue
+            }
+            guard geometry.type == "MultiPolygon", !geometry.coordinates.isEmpty,
+                  [5, 8, 10].contains(props.DN), levels.insert(props.DN).inserted,
+                  geometry.coordinates.allSatisfy({ !$0.isEmpty && $0.allSatisfy(Self.isValidFireRing) }) else {
+                throw SpcFireSourceRejection.invalidCandidate
             }
 
-            return FireRisk(
-                product: "WindRH",
-                issued: issued,
-                expires: expires,
-                valid: valid,
-                riskLevel: props.DN,
-                label: props.LABEL2,
-                stroke: props.stroke,
-                fill: props.fill,
-                polygons: $0.createPolygonEntities(polyTitle: props.LABEL2)
-            )
+            rows.append(FireRisk(
+                product: "WindRH", issued: issued, expires: expires, valid: valid,
+                riskLevel: props.DN, label: props.LABEL2, stroke: props.stroke, fill: props.fill,
+                polygons: feature.createPolygonEntities(polyTitle: props.LABEL2)
+            ))
         }
+        return (window, rows)
+    }
+
+    private static func isValidFireRing(_ positions: [[Double]]) -> Bool {
+        guard positions.count >= 4, positions.first == positions.last,
+              positions.allSatisfy({ position in
+                  position.count >= 2 && (-180...180).contains(position[0]) && (-90...90).contains(position[1])
+              }) else { return false }
+        let twiceArea = zip(positions, positions.dropFirst()).reduce(0.0) { area, edge in
+            area + (edge.0[0] * edge.1[1] - edge.1[0] * edge.0[1])
+        }
+        return twiceArea != 0
     }
 
     private func parseProbability(from properties: GeoJSONProperties) -> ThreatProbability {

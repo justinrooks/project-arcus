@@ -121,7 +121,7 @@ The [point-assessment contract](location-and-lifecycle.md#point-assessment-contr
 
 Fire is the first pilot for reassessing retained forecast geometry on accepted movement, forecast changes and relaunch. Its independent acceptance lets Fire update while Day 1 convective risk retains its own revision. This preserves usable data when one domain fails and requires each domain to carry its own applicability proof through local evaluation, commit and publication. Existing ingestion continues to coordinate acquisition.
 
-Today’s Fire recovery in [#972](https://github.com/justinrooks/project-arcus/pull/972) requests network-backed revalidation on automatic foreground refresh when the resolved Today projection lacks Fire. Newly accepted Fire can update Today while an effective Day 1 revision is retained. The [current Fire point query](../../Sources/Repos/FireRiskRepo.swift) returns a risk level from active rows. The pilot adds durable revision and coverage evidence so a retained Fire assessment can distinguish confirmed clear from unavailable evidence. The planned commit and publication checks bind the result to the latest accepted observation, applicable Fire revision and evaluation time. Movement within a single Home projection key can then update Fire from retained geometry without acquiring a new forecast.
+Today’s Fire recovery in [#972](https://github.com/justinrooks/project-arcus/pull/972) requests network-backed revalidation on automatic foreground refresh when the resolved Today projection lacks Fire. Newly accepted Fire can update Today while an effective Day 1 revision is retained. The [current Fire point query](../../Sources/Repos/FireRiskRepo.swift) returns a risk level from active rows. The [accepted Fire revision](#accepted-fire-revision) carries the durable coverage evidence for the planned retained point assessment. The planned commit and publication checks bind the result to the latest accepted observation, applicable Fire revision and evaluation time. Movement within a single Home projection key can then update Fire from retained geometry without acquiring a new forecast.
 
 ## Domain persistence
 
@@ -133,9 +133,9 @@ Convective and fire are independent acceptance domains. Categorical geometry anc
 
 - Missing, malformed, inconsistent, expired or otherwise invalid candidate data rejects the affected domain. Transport fallback cannot authorize map replacement.
 - Valid empty severe layers and recognized no-area geometry are legitimate when supported by coherent accepted evidence. Empty categorical with material non-categorical geometry is not a coherent all-clear. A coherent all-empty batch can clear active risk; do not store synthetic all-clear polygons.
-- Verified future-valid convective products are deferred until applicable; future issuance and expired convective windows are rejected. Deferral is not acceptance of current risk.
+- Verified future-valid Day 1 and Fire products are deferred until applicable. Future issuance and expired windows reject current acceptance. Deferral records the next validity boundary in the existing feed sidecar.
 - Stage before mutation; replace accepted windows without deleting unrelated future windows. Clear only the affected scope when a coherent batch proves absence.
-- Commit accepted geometry through [SpcMapBatchPersistenceRepo](../../Sources/Repos/SpcMapBatchPersistenceRepo.swift). Convective geometry and acceptance evidence save together with rollback on failure or cancellation before commit. Fire uses its own window/active-row backup and restoration path. Do not describe these as a single transaction across all products.
+- Commit accepted geometry through [SpcMapBatchPersistenceRepo](../../Sources/Repos/SpcMapBatchPersistenceRepo.swift). Day 1 and Fire each save their evidence and geometry in a separate transaction with rollback on failure or cancellation before commit.
 
 The original [SPC stability playbook](../plans/spc-map-ingestion-stability-playbook.md) documents why transient ingestion must not clear real threats. Its broad rejection of empty/future-only categorical candidates predates the current no-area, accepted-all-clear and deferred-validity rules.
 
@@ -150,6 +150,18 @@ A local Day 1 assessment requires a unique effective accepted revision, a valid 
 An effective retained revision may support a new local assessment when acquisition fails or is skipped. Reprojection retains the original source acceptance time and does not imply a new forecast acceptance or notification transition. If revision proof becomes unavailable, preserve eligible prior projection state rather than replacing it with a fabricated quiet value.
 
 See [Day 1 acceptance implementation](../../Sources/Repos/SpcMapBatchPersistenceRepo.swift) and [projection revalidation](../../Sources/Repos/HomeProjectionStore.swift). Future-day categorical and hazard forecast contracts have separate source and acceptance rules.
+
+### Accepted Fire revision
+
+`SPCAcceptedFire` records the revision UUID, source issuance and validity when present, acceptance time, transport provenance, payload digest and exact geometry-row IDs. Fire checks the entire candidate and evaluates the source window after fetch and again before save. A dated candidate is effective from VALID inclusive to EXPIRE exclusive, with issuance at or before evaluation. The revision and its matching Map rows replace prior state in one SwiftData save.
+
+Fire rejects an issuance or validity start that precedes the last accepted dated revision. A live or network-revalidated response can correct the same window. An identical dated response can reuse an effective revision when its rows still match. A local HTTP cache hit can only reuse that dated revision. Error fallback provides no acceptance authority. The feed sidecar records scheduling and network-backed acceptance outcomes independently of the SwiftData transaction.
+
+A single dated No Areas sentinel establishes qualified emptiness for its source window. A network-backed empty feature collection has no source dates and is effective only when the caller supplies its accepting revision UUID. An undated empty retains the last dated ordering floor. Neither form writes synthetic polygons. Missing or malformed evidence provides no new coverage.
+
+The additive V9 migration preserves legacy Fire rows and last-assessed Home projections from V7 and V8. It creates no revision from those rows. Map and the existing Home Fire projection path continue reading `FireRisk` through `FireRiskRepo`. Proof-bearing local Fire assessment and projection cutover follow separately.
+
+The [frozen migration fixtures](../../Tests/UnitTests/Fixtures/FirePreviousSchema/) contain synthetic legacy Fire geometry and a matching last-assessed Home projection. V7 uses the schema from SkyAware v1.5.1 at `c151345a6fe82c80c5f28cf408125dab87be0729`. V8 uses the pre-change schema at `7fc879527e687c74de41840d1af7580c9d7f5038`. Both stores were seeded on an iPhone 17 simulator running iOS 26.5 with Xcode 27.2 and copied as single SQLite databases with their WAL contents included.
 
 ### Coherent hot collection
 

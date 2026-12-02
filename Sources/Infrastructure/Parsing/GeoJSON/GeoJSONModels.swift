@@ -26,6 +26,7 @@ struct GeoJSONGeometry: Codable, Sendable {
     let type: String
     let coordinates: [[[[Double]]]]
     let geometries: [GeoJSONNestedGeometry]
+    let hasExplicitGeometries: Bool
 
     init(
         type: String,
@@ -35,6 +36,7 @@ struct GeoJSONGeometry: Codable, Sendable {
         self.type = type
         self.coordinates = coordinates
         self.geometries = geometries
+        hasExplicitGeometries = type == "GeometryCollection" || !geometries.isEmpty
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -47,7 +49,9 @@ struct GeoJSONGeometry: Codable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         type = try container.decode(String.self, forKey: .type)
         coordinates = try container.decodeIfPresent([[[[Double]]]].self, forKey: .coordinates) ?? []
-        geometries = try container.decodeIfPresent([GeoJSONNestedGeometry].self, forKey: .geometries) ?? []
+        let decodedGeometries = try container.decodeIfPresent([GeoJSONNestedGeometry].self, forKey: .geometries)
+        geometries = decodedGeometries ?? []
+        hasExplicitGeometries = decodedGeometries != nil
     }
 
     func encode(to encoder: any Encoder) throws {

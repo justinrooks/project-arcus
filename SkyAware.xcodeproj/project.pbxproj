@@ -21,6 +21,8 @@
 		D58000012F58000100AA1001 /* Tests/UnitTests/BarometricPressureTrendTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D58000022F58000100AA1001 /* Tests/UnitTests/BarometricPressureTrendTests.swift */; };
 		D69500012F695000100A0001 /* Tests/UnitTests/OnboardingSecondaryActionStyleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D69500022F695000100A0001 /* Tests/UnitTests/OnboardingSecondaryActionStyleTests.swift */; };
 		D910000331AA000100A10001 /* Tests/UnitTests/Fixtures/WSSI/overall-1.geojson in Resources */ = {isa = PBXBuildFile; fileRef = D910000431AA000100A10001 /* Tests/UnitTests/Fixtures/WSSI/overall-1.geojson */; };
+		D975000231AA000100A10001 /* Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V7.sqlite in Resources */ = {isa = PBXBuildFile; fileRef = D975000131AA000100A10001 /* Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V7.sqlite */; };
+		D975000431AA000100A10001 /* Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V8.sqlite in Resources */ = {isa = PBXBuildFile; fileRef = D975000331AA000100A10001 /* Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V8.sqlite */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -90,6 +92,8 @@
 		D58000022F58000100AA1001 /* Tests/UnitTests/BarometricPressureTrendTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/UnitTests/BarometricPressureTrendTests.swift; sourceTree = "<group>"; };
 		D69500022F695000100A0001 /* Tests/UnitTests/OnboardingSecondaryActionStyleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/UnitTests/OnboardingSecondaryActionStyleTests.swift; sourceTree = "<group>"; };
 		D910000431AA000100A10001 /* Tests/UnitTests/Fixtures/WSSI/overall-1.geojson */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "Tests/UnitTests/Fixtures/WSSI/overall-1.geojson"; sourceTree = "<group>"; };
+		D975000131AA000100A10001 /* Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V7.sqlite */ = {isa = PBXFileReference; lastKnownFileType = file; path = Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V7.sqlite; sourceTree = "<group>"; };
+		D975000331AA000100A10001 /* Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V8.sqlite */ = {isa = PBXFileReference; lastKnownFileType = file; path = Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V8.sqlite; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -117,6 +121,8 @@
 				UnitTests/ConvectiveOutlookRepoTests.swift,
 				UnitTests/DeviceAlertPayloadTests.swift,
 				UnitTests/FeedStateStoreTests.swift,
+				UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V7.sqlite,
+				UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V8.sqlite,
 				UnitTests/Fixtures/HomeProjectionPreviousProduction/SkyAware_Data_v1_1_0_113.sqlite,
 				UnitTests/Fixtures/HomeProjectionPreviousProduction/SkyAware_Data.sqlite,
 				"UnitTests/Fixtures/WSSI/overall-1.geojson",
@@ -498,6 +504,8 @@
 			isa = PBXGroup;
 			children = (
 				D0F000062F50000100AA1001 /* Sources/AGENTS.md */,
+				D975000131AA000100A10001 /* Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V7.sqlite */,
+				D975000331AA000100A10001 /* Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V8.sqlite */,
 				D2A000022F60000100AA1001 /* Tests/UnitTests/Fixtures/HomeProjectionPreviousProduction/SkyAware_Data.sqlite */,
 				D2A000042F60000100AA1001 /* Tests/UnitTests/Fixtures/HomeProjectionPreviousProduction/SkyAware_Data_v1_1_0_113.sqlite */,
 				D58000022F58000100AA1001 /* Tests/UnitTests/BarometricPressureTrendTests.swift */,
@@ -696,6 +704,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				D910000331AA000100A10001 /* Tests/UnitTests/Fixtures/WSSI/overall-1.geojson in Resources */,
+				D975000231AA000100A10001 /* Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V7.sqlite in Resources */,
+				D975000431AA000100A10001 /* Tests/UnitTests/Fixtures/FirePreviousSchema/SkyAware_Fire_V8.sqlite in Resources */,
 				D2A000032F60000100AA1001 /* Tests/UnitTests/Fixtures/HomeProjectionPreviousProduction/SkyAware_Data.sqlite in Resources */,
 				D2A000052F60000100AA1001 /* Tests/UnitTests/Fixtures/HomeProjectionPreviousProduction/SkyAware_Data_v1_1_0_113.sqlite in Resources */,
 			);

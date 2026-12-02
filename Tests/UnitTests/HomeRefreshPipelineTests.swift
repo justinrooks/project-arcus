@@ -3670,7 +3670,7 @@ struct HomeRefreshPipelineTests {
         let (transport, defersDay1) = scenario
         let container = try TestStore.container(
             for: [HomeProjection.self, ConvectiveOutlook.self, MD.self, Watch.self,
-                  StormRisk.self, SevereRisk.self, FireRisk.self, SPCAcceptedDay1Convective.self]
+                  StormRisk.self, SevereRisk.self, FireRisk.self, SPCAcceptedDay1Convective.self, SPCAcceptedFire.self]
         )
         let directory = try makeFeedStateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -3796,7 +3796,7 @@ struct HomeRefreshPipelineTests {
     func slowProductRefresh_reprojectsEffectiveConvectiveRiskAtNewLocation(coherentUpcoming: Bool) async throws {
         let container = try TestStore.container(
             for: [HomeProjection.self, ConvectiveOutlook.self, MD.self, Watch.self,
-                  StormRisk.self, SevereRisk.self, FireRisk.self, SPCAcceptedDay1Convective.self]
+                  StormRisk.self, SevereRisk.self, FireRisk.self, SPCAcceptedDay1Convective.self, SPCAcceptedFire.self]
         )
         let testDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: testDirectory) }
