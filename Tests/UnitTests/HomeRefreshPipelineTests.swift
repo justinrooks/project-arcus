@@ -7475,7 +7475,7 @@ struct HomeRefreshPipelineTests {
         )
     }
 
-    private func sampleOutlooks() -> [ConvectiveOutlookDTO] {
+    fileprivate func sampleOutlooks() -> [ConvectiveOutlookDTO] {
         [
             ConvectiveOutlookDTO(
                 title: "Day 1 Convective Outlook",
@@ -8438,6 +8438,65 @@ struct StubHomeMesoQuery: ArcusMesoQuerying {
 @MainActor
 struct SignalAlertHeroTests {
     private let fixtureTime = Date.now
+
+    @Test("accepted Signal warning survives a forecast read failure", arguments: [false, true])
+    func signalWarningSurvivesForecastReadFailure(hasForecastCache: Bool) async throws {
+        let container = try TestStore.container(for: [Watch.self, HomeProjection.self])
+        let repo = AlertRepo(modelContainer: container)
+        let store = HomeProjectionStore(modelContainer: container)
+        let helpers = HomeRefreshPipelineTests()
+        let context = helpers.makeContext()
+        let location = FakeLocationSession(currentContext: context, preparedContext: context)
+        let cachedOutlooks = hasForecastCache ? helpers.sampleOutlooks() : []
+        let pipeline = HomeRefreshPipeline()
+
+        func refresh(_ payload: Data, spc: FakeSpcProvider) async {
+            let coordinator = helpers.makeCoordinator(
+                spc: spc, alerts: ArcusAlertProvider(alertRepo: repo, client: HeroSignalClient(payload: payload)),
+                weather: FakeWeatherClient(result: .failure), locationSession: location, homeProjectionStore: store
+            )
+            await pipeline.forceRefreshCurrentContext(showsLoading: true, environment: .init(
+                logger: Logger(subsystem: "SkyAwareTests", category: "SignalAlertHeroTests"),
+                sync: spc, outlooks: spc, coordinator: coordinator, locationSession: location
+            ))
+        }
+
+        if hasForecastCache {
+            await refresh(try signalAlert("Winter Storm Watch"), spc: FakeSpcProvider(outlooks: cachedOutlooks))
+            #expect(pipeline.outlookRefreshStatus == .success(hasContent: true))
+            #expect(pipeline.stormRisk == .enhanced)
+        }
+        let prior = try await store.projection(for: context)
+        let failingSpc = FakeSpcProvider(outlookReadError: TestFailure.failedRead, stormRiskValue: .high)
+        await refresh(try signalAlert("Winter Storm Warning", revisionOffset: 1, messageType: "Update"), spc: failingSpc)
+
+        #expect(await failingSpc.outlookQueryCount() == 1)
+        let canonical = try await repo.active(
+            countyCode: "COC005", fireZone: "COZ214", forecastZone: "COZ038", cell: context.h3Cell
+        )
+        #expect(canonical.map(\.title) == ["Winter Storm Warning"])
+        #expect(pipeline.didManualRefreshFail)
+        #expect(!pipeline.didManualAlertRefreshFail)
+        #expect(pipeline.alertSnapshotRefreshKey == context.refreshKey)
+        #expect(pipeline.alerts.map(\.title) == ["Winter Storm Warning"])
+        #expect(pipeline.outlooks == cachedOutlooks)
+        #expect(pipeline.outlookRefreshStatus == (hasForecastCache ? .stale : .failed))
+        #expect(!pipeline.hasAcceptedEmptyOutlookSnapshot)
+        #expect(pipeline.stormRisk == prior?.stormRisk)
+        let projection = try #require(await store.projection(for: context))
+        #expect(projection.lastHotAlertsLoadAt != nil)
+        #expect(projection.lastWeatherLoadAt == prior?.lastWeatherLoadAt)
+        #expect(projection.lastSlowProductsLoadAt == prior?.lastSlowProductsLoadAt)
+        #expect(projection.stormRisk == prior?.stormRisk)
+        #expect(projection.severeRisk == prior?.severeRisk)
+        #expect(projection.fireRisk == prior?.fireRisk)
+        let revision = try #require(HomeVisibleRevision.derive(
+            previous: nil, observed: projection, projectionKey: projection.projectionKey
+        ))
+        let hero = alertHero(homeAlerts(from: revision, context: context))
+        #expect(hero.title == "Winter Storm Warning")
+        #expect(hero.destination == .alerts)
+    }
 
     @Test("Signal watch and warning events reach Primary Awareness without forecast acceptance", arguments: [
         "Blizzard Warning", "Snow Squall Warning", "Winter Storm Warning", "Winter Storm Watch",

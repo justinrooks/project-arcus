@@ -543,7 +543,7 @@ final class HomeRefreshPipeline {
             )
             return .cancelled
         } catch {
-            if trigger == .manual { didManualAlertRefreshFail = true }
+            if trigger == .manual { didManualAlertRefreshFail = !(error is HomeSnapshotStore.ForecastReadFailure) }
             let durationMs = Int(Date().timeIntervalSince(startedAt) * 1000)
             environment.logger.error(
                 "Foreground refresh finished trigger=\(trigger.logName, privacy: .public) result=failure durationMs=\(durationMs, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
@@ -903,6 +903,8 @@ final class HomeRefreshPipeline {
         switch publication.stage {
         case .core(let core):
             guard acceptedCorePublication?.submissionID != submissionID else { return }
+            if !core.includesOutlookSnapshot,
+               core.refreshKey != environment?.locationSession.currentContext?.refreshKey { return }
             applyCore(core)
             acceptedCorePublication = AcceptedCorePublication(
                 submissionID: submissionID,
@@ -1016,6 +1018,11 @@ final class HomeRefreshPipeline {
             commitAlertSnapshotIfChanged(
                 HomeAlertSnapshot(refreshKey: core.refreshKey, mesos: core.mesos, alerts: core.alerts)
             )
+        }
+
+        guard core.includesOutlookSnapshot else {
+            outlookRefreshStatus = outlooks.isEmpty ? .failed : .stale
+            return
         }
 
         outlookSnapshot = HomeOutlookSnapshot(outlooks: core.outlooks, outlook: core.latestOutlook)

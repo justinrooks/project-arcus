@@ -20,6 +20,13 @@ protocol HomeSnapshotReading: Sendable {
 }
 
 actor HomeSnapshotStore: HomeSnapshotReading {
+    struct ForecastReadFailure: LocalizedError {
+        let underlying: any Error
+        let hotSnapshot: HomeSnapshot
+
+        var errorDescription: String? { underlying.localizedDescription }
+    }
+
     private let spcRisk: any SpcRiskQuerying
     private let spcOutlook: any SpcOutlookQuerying
     private let arcusMesos: any ArcusMesoQuerying
@@ -67,7 +74,32 @@ actor HomeSnapshotStore: HomeSnapshotReading {
         async let alerts = arcusAlerts.getActiveAlerts(context: context)
         async let collection = spcOutlook.getConvectiveOutlookSnapshot()
 
-        let resolvedCollection = try await collection
+        let resolvedCollection: ConvectiveOutlookCollectionSnapshot
+        let resolvedStormRisk: StormRiskLevel?
+        let resolvedSevereRisk: SevereWeatherThreat?
+        let resolvedFireRisk: FireRiskLevel
+        do {
+            (resolvedCollection, resolvedStormRisk, resolvedSevereRisk, resolvedFireRisk) =
+                try await (collection, stormRisk, severeRisk, fireRisk)
+        } catch {
+            try Task.checkCancellation()
+            guard refreshMesos, !(error is CancellationError), (error as? URLError)?.code != .cancelled else {
+                throw error
+            }
+            let (resolvedMesos, resolvedAlerts) = try await (mesoCollection, alerts)
+            guard resolvedMesos.isAccepted else { throw error }
+            throw ForecastReadFailure(
+                underlying: error,
+                hotSnapshot: HomeSnapshot(
+                    locationSnapshot: context.snapshot,
+                    refreshKey: context.refreshKey,
+                    mesos: resolvedMesos.mesos,
+                    hasAcceptedMesoCollection: true,
+                    alerts: resolvedAlerts
+                )
+            )
+        }
+
         let resolvedOutlooks = resolvedCollection.outlooks
         logOutlookCounts(resolvedOutlooks)
         let latestOutlook = resolvedOutlooks.max(by: { $0.published < $1.published })
@@ -77,9 +109,9 @@ actor HomeSnapshotStore: HomeSnapshotReading {
             locationSnapshot: context.snapshot,
             refreshKey: context.refreshKey,
             weather: weather,
-            stormRisk: stormRisk,
-            severeRisk: severeRisk,
-            fireRisk: fireRisk,
+            stormRisk: resolvedStormRisk,
+            severeRisk: resolvedSevereRisk,
+            fireRisk: resolvedFireRisk,
             mesos: resolvedMesos.mesos,
             hasAcceptedMesoCollection: resolvedMesos.isAccepted,
             alerts: alerts,

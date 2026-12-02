@@ -36,6 +36,7 @@ struct HomeIngestionCorePublication: Sendable, Equatable {
     let hasAcceptedAlertSnapshot: Bool
     let outlooks: [ConvectiveOutlookDTO]
     let latestOutlook: ConvectiveOutlookDTO?
+    let includesOutlookSnapshot: Bool
     let hasAcceptedOutlookSnapshot: Bool
     let hasAcceptedOutlookCollection: Bool
 
@@ -52,6 +53,7 @@ struct HomeIngestionCorePublication: Sendable, Equatable {
         hasAcceptedAlertSnapshot = true
         outlooks = snapshot.outlooks
         latestOutlook = snapshot.latestOutlook
+        includesOutlookSnapshot = true
         hasAcceptedOutlookSnapshot = snapshot.freshness.lastOutlookSyncAt != nil
         hasAcceptedOutlookCollection = snapshot.hasAcceptedOutlookCollection
     }
@@ -69,6 +71,7 @@ struct HomeIngestionCorePublication: Sendable, Equatable {
         hasAcceptedAlertSnapshot = retainedProjection.lastHotAlertsLoadAt != nil
         outlooks = snapshot.outlooks
         latestOutlook = snapshot.latestOutlook
+        includesOutlookSnapshot = true
         hasAcceptedOutlookSnapshot = snapshot.freshness.lastOutlookSyncAt != nil
         hasAcceptedOutlookCollection = snapshot.hasAcceptedOutlookCollection
     }
@@ -76,7 +79,8 @@ struct HomeIngestionCorePublication: Sendable, Equatable {
     init(
         snapshot: HomeSnapshot,
         acknowledgedProjection: HomeProjectionRecord,
-        hasAcceptedCoreSnapshot: Bool = true
+        hasAcceptedCoreSnapshot: Bool = true,
+        includesOutlookSnapshot: Bool = true
     ) {
         locationSnapshot = acknowledgedProjection.locationSnapshot
         refreshKey = snapshot.refreshKey
@@ -90,6 +94,7 @@ struct HomeIngestionCorePublication: Sendable, Equatable {
         hasAcceptedAlertSnapshot = acknowledgedProjection.lastHotAlertsLoadAt != nil
         outlooks = snapshot.outlooks
         latestOutlook = snapshot.latestOutlook
+        self.includesOutlookSnapshot = includesOutlookSnapshot
         hasAcceptedOutlookSnapshot = snapshot.freshness.lastOutlookSyncAt != nil
         hasAcceptedOutlookCollection = snapshot.hasAcceptedOutlookCollection
     }
@@ -629,14 +634,49 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         }
         let readsConvectiveRisk = slowProductDecision.readsConvectiveRisk
 
-        var snapshot = try await HTTPExecutionMode.$current.withValue(executionMode) {
-            try await environment.snapshotStore.loadSnapshot(
+        var snapshot: HomeSnapshot
+        do {
+            snapshot = try await environment.snapshotStore.loadSnapshot(
                 for: context,
                 weather: weatherRefresh.weather,
                 freshness: freshness,
                 refreshMesos: hotFeedSyncOutcome == .completeLocationScopedAcceptance,
                 readsConvectiveRisk: readsConvectiveRisk
             )
+        } catch let failure as HomeSnapshotStore.ForecastReadFailure {
+            guard let context, hotFeedSyncOutcome == .completeLocationScopedAcceptance else {
+                throw failure.underlying
+            }
+            try await checkHotOnlyPublicationBudget()
+            let persistenceResult = await persistProjection(
+                for: plan,
+                context: context,
+                snapshot: failure.hotSnapshot,
+                weatherRefreshResult: .skipped,
+                loadedAt: now,
+                slowProductDecision: .init(
+                    updatesConvective: false, updatesFire: false, convectiveSource: nil, fireSource: nil,
+                    reconcilesRejectedDomains: false, shouldRefreshRiskWidgets: false
+                ),
+                day1Risk: nil,
+                committedFire: nil,
+                acceptsHotFeedSnapshot: true
+            )
+            await recordHotFeedAttempt(
+                feedID: hotFeedID, outcome: hotFeedSyncOutcome, persistenceResult: persistenceResult, attemptedAt: now
+            )
+            try await checkHotOnlyPublicationBudget()
+            guard case .committed(let acknowledgement) = persistenceResult else { throw failure.underlying }
+            await progress.publish(HomeIngestionPublication(
+                runID: progress.runID,
+                stage: .core(.init(
+                    snapshot: failure.hotSnapshot,
+                    acknowledgedProjection: acknowledgement.record,
+                    hasAcceptedCoreSnapshot: false,
+                    includesOutlookSnapshot: false
+                ))
+            ))
+            throw failure
         }
         if hotFeedSyncOutcome == .completeLocationScopedAcceptance, snapshot.hasAcceptedMesoCollection == false {
             hotFeedSyncOutcome = .incomplete
@@ -1554,6 +1594,14 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
 
     private func throwIfBackgroundDeadlineExceeded() async throws {
         try await BackgroundRefreshExecutionContext.current?.deadlineState.throwIfExceeded()
+    }
+
+    private func checkHotOnlyPublicationBudget() async throws {
+        try await throwIfBackgroundDeadlineExceeded()
+        try Task.checkCancellation()
+        if let budget = BackgroundRefreshExecutionContext.current?.budget, ContinuousClock().now >= budget.workDeadline {
+            throw CancellationError()
+        }
     }
 
     private func shouldAdmitStormSetupEnrichment(executionMode: HTTPExecutionMode) async throws -> Bool {
