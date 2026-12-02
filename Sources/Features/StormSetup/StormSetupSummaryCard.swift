@@ -55,7 +55,7 @@ struct StormSetupSummaryCard: View {
                 .accessibilityHidden(true)
             Text("Storm Setup")
                 .todaySectionLabel()
-            Spacer(minLength: 8)
+            Spacer(minLength: 20)
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)

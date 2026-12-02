@@ -187,7 +187,7 @@ use a Debug Run and add this launch environment variable in Xcode:
 3. Add `SKYAWARE_DEBUG_SHOW_NO_CACHE_RESOLVING` with value `1`.
 4. Run the app and open Today. Remove the variable or set it to `0` to return to normal presentation.
 
-The override affects only Today presentation in Debug builds. It does not change the app's accepted data or other tabs. The regular no-cache path and `UI_TESTS_NO_CACHE_RESOLVING` UI-test fixture remain separate.
+The override affects only Today presentation in Debug builds. Accepted data and other tabs retain their normal behavior. The simulator UI test combines the override with the empty `UI_TESTS_NO_CACHE_RESOLVING` fixture to hold the resolving surface for inspection. The production state transition is covered by the Today content-state tests.
 
 ---
 

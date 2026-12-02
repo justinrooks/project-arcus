@@ -119,17 +119,31 @@ final class HomeRefreshPipeline {
     private var handledInterruptionRevision: UInt64 = 0
     private var activeRefreshCount = 0
     private var followUpRefreshCount = 0
-    private var didCompleteManualConditionsRefreshSuccessfully = false
+    private struct IngestionObservation {
+        var runID: UUID?
+    }
+
+    @ObservationIgnored private var ingestionObservations: [UUID: IngestionObservation] = [:]
+    @ObservationIgnored private var progressByRun: [UUID: HomeIngestionProgress] = [:]
+    private var activeIngestionScopes: Set<HomeIngestionProgressScope> = []
     private var latestVisibleSubmissionID: UUID?
     private var acceptedCorePublication: AcceptedCorePublication?
     private var suppressedCoreSubmissionID: UUID?
     private var initialCoreResolutionAttempts: [UUID: InitialCoreResolutionAttempt] = [:]
     private var manualRefreshProjectionKey: String?
     private var manualRefreshAttemptID: UUID?
-    private(set) var isStormSetupRefreshInFlight: Bool
+    private struct StormSetupActivity {
+        let id: UUID
+        let refreshKey: LocationContext.RefreshKey
+    }
+
+    private var manualStormSetupActivity: StormSetupActivity?
+    private var automaticStormSetupActivity: StormSetupActivity?
     private(set) var stormSetupAttemptResult: HomeStormSetupRefreshResult?
-    private var manualStormSetupAttemptID: UUID?
-    private var automaticStormSetupRunID: UUID?
+    var stormSetupActivityRefreshKey: LocationContext.RefreshKey? {
+        manualStormSetupActivity?.refreshKey ?? automaticStormSetupActivity?.refreshKey
+    }
+    var isStormSetupRefreshInFlight: Bool { stormSetupActivityRefreshKey != nil }
     private var finishedStormSetupRunID: UUID?
     private(set) var isManualRefreshInFlight = false
     private(set) var didManualRefreshFail = false
@@ -147,7 +161,26 @@ final class HomeRefreshPipeline {
     private(set) var outlookSnapshot: HomeOutlookSnapshot
     private(set) var outlookRefreshStatus: ConvectiveOutlookRefreshStatus
     private(set) var hasAcceptedEmptyOutlookSnapshot = false
-    var resolutionState = SummaryResolutionState()
+    var resolutionState: SummaryResolutionState {
+        let currentKey = environment?.locationSession.currentContext?.refreshKey
+        var state = SummaryResolutionState()
+        for scope in activeIngestionScopes {
+            switch scope {
+            case .location(let lanes):
+                state.resolvingSections.formUnion(summarySections(for: lanes))
+            case .lane(let lane, let refreshKey):
+                guard refreshKey == nil || refreshKey == currentKey else { continue }
+                state.resolvingSections.formUnion(summarySections(for: lane))
+                guard refreshKey != nil else { continue }
+                if lane == .weather { state.activeSections.insert(.conditions) }
+                if lane == .slowProducts { state.activeSections.insert(.stormRisk) }
+                if lane == .hotAlerts { state.activeSections.insert(.alerts) }
+            case .outlook(let refreshKey):
+                if refreshKey == nil || refreshKey == currentKey { state.resolvingSections.insert(.outlook) }
+            }
+        }
+        return state
+    }
 
     var stormRisk: StormRiskLevel? { riskSnapshot.stormRisk }
     var severeRisk: SevereWeatherThreat? { riskSnapshot.severeRisk }
@@ -207,7 +240,9 @@ final class HomeRefreshPipeline {
             outlook: initialOutlook
         )
         self.activeRefreshCount = initialRefreshInFlight ? 1 : 0
-        self.isStormSetupRefreshInFlight = initialStormSetupRefreshInFlight
+        if initialStormSetupRefreshInFlight, let initialStormSetupRefreshKey {
+            automaticStormSetupActivity = StormSetupActivity(id: UUID(), refreshKey: initialStormSetupRefreshKey)
+        }
         self.stormSetupAttemptResult = initialStormSetupAttemptResult
         self.outlookRefreshStatus = initialOutlooks.isEmpty && initialOutlook == nil ? .loading : .success(hasContent: true)
         self.foregroundTimerInterval = foregroundTimerInterval
@@ -304,20 +339,19 @@ final class HomeRefreshPipeline {
             return
         }
 
+        guard stormSetupActivityRefreshKey != context.refreshKey else { return }
         if stormSetupRefreshKey != context.refreshKey {
             resetStormSetupActivity()
             stormSetup = nil
             stormSetupCurrentResponse = nil
             stormSetupRefreshKey = context.refreshKey
         }
-        guard isStormSetupRefreshInFlight == false else { return }
+        guard !isStormSetupRefreshInFlight else { return }
         let attemptID = UUID()
-        manualStormSetupAttemptID = attemptID
-        isStormSetupRefreshInFlight = true
+        manualStormSetupActivity = StormSetupActivity(id: attemptID, refreshKey: context.refreshKey)
         defer {
-            if manualStormSetupAttemptID == attemptID {
-                manualStormSetupAttemptID = nil
-                isStormSetupRefreshInFlight = false
+            if manualStormSetupActivity?.id == attemptID {
+                manualStormSetupActivity = nil
             }
         }
 
@@ -336,7 +370,7 @@ final class HomeRefreshPipeline {
             latestOutlook: outlook
         )
         let decision = await coordinator.refreshStormSetupManually(context: context, snapshot: snapshot)
-        guard manualStormSetupAttemptID == attemptID,
+        guard manualStormSetupActivity?.id == attemptID,
               environment.locationSession.currentContext?.refreshKey == context.refreshKey else {
             environment.logger.debug("Discarding manual Storm Setup refresh reason=context-changed")
             return
@@ -365,7 +399,7 @@ final class HomeRefreshPipeline {
         interruptionRevision: UInt64 = 0
     ) async {
         updateEnvironment(environment)
-        if newKey != stormSetupRefreshKey { resetStormSetupActivity() }
+        if newKey != (stormSetupActivityRefreshKey ?? stormSetupRefreshKey) { resetStormSetupActivity() }
         let projectionKey = environment.locationSession.currentContext.map(HomeProjection.projectionKey(for:))
         if manualRefreshProjectionKey != projectionKey {
             isManualRefreshInFlight = false
@@ -445,7 +479,7 @@ final class HomeRefreshPipeline {
             for: trigger,
             environment: environment
         )
-        beginForegroundRefresh()
+        activeRefreshCount += 1
 
         if waitsForCompletion {
             let outcome = await runRefresh(
@@ -453,11 +487,7 @@ final class HomeRefreshPipeline {
                 environment: environment,
                 coreResolutionAttemptID: coreResolutionAttemptID
             )
-            finishForegroundRefresh(
-                outcome: outcome,
-                trigger: trigger,
-                coreResolutionAttemptID: coreResolutionAttemptID
-            )
+            finishForegroundRefresh(coreResolutionAttemptID: coreResolutionAttemptID)
             if trigger == .manual {
                 completeManualRefresh(
                     outcome: outcome,
@@ -475,11 +505,7 @@ final class HomeRefreshPipeline {
                 environment: environment,
                 coreResolutionAttemptID: coreResolutionAttemptID
             )
-            self.finishForegroundRefresh(
-                outcome: outcome,
-                trigger: trigger,
-                coreResolutionAttemptID: coreResolutionAttemptID
-            )
+            self.finishForegroundRefresh(coreResolutionAttemptID: coreResolutionAttemptID)
             if trigger == .manual {
                 self.completeManualRefresh(
                     outcome: outcome,
@@ -502,8 +528,9 @@ final class HomeRefreshPipeline {
         do {
             let snapshot: HomeSnapshot
             if shouldPrimeSummary(for: trigger) {
-                snapshot = try await environment.coordinator.enqueueAndWait(
-                    makePrimeRequest(for: trigger, using: environment.locationSession)
+                snapshot = try await observeIngestion(
+                    makePrimeRequest(for: trigger, using: environment.locationSession),
+                    environment: environment
                 )
                 updateInitialCoreResolutionAttempt(
                     coreResolutionAttemptID,
@@ -633,25 +660,8 @@ final class HomeRefreshPipeline {
         }
     }
 
-    private func beginForegroundRefresh() {
-        if activeRefreshCount == 0, followUpRefreshCount == 0 {
-            didCompleteManualConditionsRefreshSuccessfully = false
-        }
-        activeRefreshCount += 1
-        if activeRefreshCount == 1 {
-            resolutionState.begin(task: .finalizing, sections: [])
-        }
-    }
-
-    private func finishForegroundRefresh(
-        outcome: RefreshOutcome,
-        trigger: HomeView.RefreshTrigger,
-        coreResolutionAttemptID: UUID?
-    ) {
+    private func finishForegroundRefresh(coreResolutionAttemptID: UUID?) {
         guard activeRefreshCount > 0 else { return }
-        if trigger == .manual, outcome == .completed {
-            didCompleteManualConditionsRefreshSuccessfully = true
-        }
         activeRefreshCount -= 1
         finishInitialCoreResolutionStage(coreResolutionAttemptID)
         finalizeForegroundRefreshIfNeeded()
@@ -695,42 +705,25 @@ final class HomeRefreshPipeline {
         }
     }
 
-    private func handleIngestionProgress(_ event: HomeIngestionProgressEvent) async {
-        let update = summaryResolutionUpdate(for: event)
-        guard update.sections.isEmpty == false else { return }
+    private func handleIngestionProgress(_ progress: HomeIngestionProgress, submissionID: UUID) {
+        guard var observation = ingestionObservations[submissionID],
+              observation.runID == nil || observation.runID == progress.runID else { return }
 
-        switch event {
-        case .started:
-            resolutionState.begin(task: update.task, sections: update.sections)
-        case .completed, .skipped:
-            resolutionState.finish(task: update.task, resolvedSections: update.sections)
-        }
+        observation.runID = progress.runID
+        ingestionObservations[submissionID] = observation
+        guard progress.revision > (progressByRun[progress.runID]?.revision ?? -1) else { return }
+        progressByRun[progress.runID] = progress
+        updateAutomaticStormSetupActivity(
+            runID: progress.runID, refreshKey: progress.stormSetupRefreshKey, hasRunSnapshot: true
+        )
+        updateActiveIngestionScopes()
     }
 
-    private func summaryResolutionUpdate(
-        for event: HomeIngestionProgressEvent
-    ) -> (task: SummaryProviderTask, sections: [SummarySection]) {
-        let scope: HomeIngestionProgressScope
-        switch event {
-        case .started(let eventScope), .completed(let eventScope), .skipped(let eventScope):
-            scope = eventScope
+    private func updateActiveIngestionScopes() {
+        let scopes = progressByRun.values.reduce(into: Set<HomeIngestionProgressScope>()) { scopes, progress in
+            scopes.formUnion(progress.activeScopes)
         }
-
-        switch scope {
-        case .location(let lanes):
-            return (
-                .location,
-                summarySections(for: lanes)
-            )
-        case .lane(.hotAlerts):
-            return (.alerts, [.alerts])
-        case .lane(.slowProducts):
-            return (.stormRisk, [.stormRisk, .severeRisk, .fireRisk, .outlook])
-        case .lane(.weather):
-            return (.weather, [.conditions, .atmosphere])
-        default:
-            return (.finalizing, [])
-        }
+        if scopes != activeIngestionScopes { activeIngestionScopes = scopes }
     }
 
     private func summarySections(for lanes: HomeIngestionLane) -> [SummarySection] {
@@ -739,7 +732,7 @@ final class HomeRefreshPipeline {
             sections.append(contentsOf: [.conditions, .atmosphere])
         }
         if lanes.contains(.slowProducts) {
-            sections.append(contentsOf: [.stormRisk, .severeRisk, .fireRisk])
+            sections.append(contentsOf: [.stormRisk, .severeRisk, .fireRisk, .outlook])
         }
         if lanes.contains(.hotAlerts) {
             sections.append(.alerts)
@@ -830,11 +823,6 @@ final class HomeRefreshPipeline {
             return
         }
 
-        resolutionState.finishAll(
-            completedTask: .finalizing,
-            conditionsUpdated: didCompleteManualConditionsRefreshSuccessfully
-        )
-        didCompleteManualConditionsRefreshSuccessfully = false
         let deferredContextRefreshKey = self.deferredContextRefreshKey
         let deferredContextRecovery = self.deferredContextRecovery
         self.deferredContextRefreshKey = nil
@@ -864,31 +852,17 @@ final class HomeRefreshPipeline {
         let previousResolvedRefreshKey = lastResolvedLocationScopedRefreshKey
         latestVisibleSubmissionID = submissionID
         defer {
-            if latestVisibleSubmissionID == submissionID {
-                latestVisibleSubmissionID = nil
-                if automaticStormSetupRunID != nil, manualStormSetupAttemptID == nil {
-                    isStormSetupRefreshInFlight = false
-                    automaticStormSetupRunID = nil
-                }
-            }
+            if latestVisibleSubmissionID == submissionID { latestVisibleSubmissionID = nil }
         }
 
         do {
-            let snapshot = try await environment.coordinator.enqueueAndWait(
-                request,
-                progress: { [weak self] event in
-                    await self?.handleIngestionProgress(event)
-                },
-                publication: { [weak self] publication in
-                    await self?.handle(publication, submissionID: submissionID)
-                }
-            )
+            let snapshot = try await observeIngestion(request, environment: environment, submissionID: submissionID) {
+                [weak self] publication in
+                await self?.handle(publication, submissionID: submissionID)
+            }
             applyFinalSnapshotIfNeeded(snapshot, submissionID: submissionID)
             return snapshot
         } catch {
-            if latestVisibleSubmissionID == submissionID, automaticStormSetupRunID != nil {
-                stormSetupAttemptResult = .cancelled
-            }
             if latestVisibleSubmissionID == submissionID,
                acceptedCorePublication?.submissionID != submissionID {
                 lastResolvedLocationScopedRefreshKey = previousResolvedRefreshKey
@@ -897,7 +871,57 @@ final class HomeRefreshPipeline {
         }
     }
 
+    private func observeIngestion(
+        _ request: HomeIngestionRequest,
+        environment: Environment,
+        submissionID: UUID = UUID(),
+        publication: HomeIngestionPublicationHandler? = nil
+    ) async throws -> HomeSnapshot {
+        ingestionObservations[submissionID] = IngestionObservation()
+        do {
+            let snapshot = try await environment.coordinator.enqueueAndWait(
+                request,
+                progress: { [weak self] progress in
+                    await self?.handleIngestionProgress(progress, submissionID: submissionID)
+                },
+                publication: publication
+            )
+            endIngestionObservation(submissionID, cancelled: false)
+            return snapshot
+        } catch {
+            endIngestionObservation(submissionID, cancelled: true)
+            throw error
+        }
+    }
+
+    private func endIngestionObservation(_ submissionID: UUID, cancelled: Bool) {
+        let observation = ingestionObservations.removeValue(forKey: submissionID)
+        guard let runID = observation?.runID,
+              !ingestionObservations.values.contains(where: { $0.runID == runID }) else { return }
+        progressByRun.removeValue(forKey: runID)
+        updateActiveIngestionScopes()
+        guard automaticStormSetupActivity?.id == runID else { return }
+        updateAutomaticStormSetupActivity(runID: runID, refreshKey: nil)
+        if cancelled, latestVisibleSubmissionID == submissionID,
+           acceptedCorePublication?.runID == runID { stormSetupAttemptResult = .cancelled }
+    }
+
     private func handle(_ publication: HomeIngestionPublication, submissionID: UUID) {
+        guard var observation = ingestionObservations[submissionID],
+              observation.runID == nil || observation.runID == publication.runID else { return }
+        observation.runID = publication.runID
+        ingestionObservations[submissionID] = observation
+        switch publication.stage {
+        case .stormSetupStarted(let key):
+            updateAutomaticStormSetupActivity(runID: publication.runID, refreshKey: key)
+        case .stormSetupFinished(let key, _):
+            if acceptedCorePublication?.runID == publication.runID, acceptedCorePublication?.refreshKey == key {
+                updateAutomaticStormSetupActivity(runID: publication.runID, refreshKey: nil)
+            }
+        default:
+            break
+        }
+
         guard latestVisibleSubmissionID == submissionID else { return }
 
         switch publication.stage {
@@ -915,15 +939,10 @@ final class HomeRefreshPipeline {
             guard acceptedCorePublication?.submissionID != submissionID else { return }
             suppressedCoreSubmissionID = submissionID
         case .stormSetupStarted(let refreshKey):
-            guard acceptsStormSetupUpdate(refreshKey, runID: publication.runID, submissionID: submissionID),
-                  manualStormSetupAttemptID == nil else { return }
-            automaticStormSetupRunID = publication.runID
-            isStormSetupRefreshInFlight = true
+            _ = acceptsStormSetupUpdate(refreshKey, runID: publication.runID, submissionID: submissionID)
         case .stormSetupFinished(let refreshKey, let decision):
             guard acceptsStormSetupUpdate(refreshKey, runID: publication.runID, submissionID: submissionID),
-                  manualStormSetupAttemptID == nil else { return }
-            automaticStormSetupRunID = nil
-            isStormSetupRefreshInFlight = false
+                  manualStormSetupActivity == nil else { return }
             finishedStormSetupRunID = publication.runID
             recordStormSetupResult(decision.result)
             applyStormSetup(.init(snapshot: HomeSnapshot(
@@ -939,7 +958,7 @@ final class HomeRefreshPipeline {
             ) else {
                 return
             }
-            if finishedStormSetupRunID != publication.runID, manualStormSetupAttemptID == nil,
+            if finishedStormSetupRunID != publication.runID, manualStormSetupActivity == nil,
                environment?.locationSession.currentContext?.refreshKey == enrichment.refreshKey {
                 applyStormSetup(enrichment)
             }
@@ -947,6 +966,20 @@ final class HomeRefreshPipeline {
                 airQuality = response
                 airQualityRefreshKey = enrichment.refreshKey
             }
+        }
+    }
+
+    private func updateAutomaticStormSetupActivity(
+        runID: UUID, refreshKey: LocationContext.RefreshKey?, hasRunSnapshot: Bool = false
+    ) {
+        if let refreshKey {
+            let matchesAcceptedCore = acceptedCorePublication?.runID == runID
+                && acceptedCorePublication?.refreshKey == refreshKey
+            guard environment?.locationSession.currentContext?.refreshKey == refreshKey,
+                  matchesAcceptedCore || (hasRunSnapshot && automaticStormSetupActivity == nil) else { return }
+            automaticStormSetupActivity = StormSetupActivity(id: runID, refreshKey: refreshKey)
+        } else if automaticStormSetupActivity?.id == runID {
+            automaticStormSetupActivity = nil
         }
     }
 
@@ -967,11 +1000,10 @@ final class HomeRefreshPipeline {
     }
 
     private func resetStormSetupActivity() {
-        manualStormSetupAttemptID = nil
-        automaticStormSetupRunID = nil
+        manualStormSetupActivity = nil
+        automaticStormSetupActivity = nil
         finishedStormSetupRunID = nil
         stormSetupAttemptResult = nil
-        isStormSetupRefreshInFlight = false
     }
 
     private func recordStormSetupResult(_ result: HomeStormSetupRefreshResult) {

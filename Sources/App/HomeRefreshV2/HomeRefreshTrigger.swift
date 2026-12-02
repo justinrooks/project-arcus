@@ -51,7 +51,7 @@ struct HomeIngestionRequest: Sendable, Equatable {
     }
 }
 
-struct HomeIngestionLane: OptionSet, Sendable {
+struct HomeIngestionLane: OptionSet, Sendable, Hashable {
     let rawValue: Int
 
     static let hotAlerts = HomeIngestionLane(rawValue: 1 << 0)

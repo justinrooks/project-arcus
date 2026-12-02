@@ -77,6 +77,11 @@ struct PrimaryAwarenessPanel: View {
             Label("Today's Awareness", systemImage: "checkmark.shield").symbolVariant(.fill)
                 .todaySectionLabel()
 
+            TodayActivityDot(
+                isActive: resolutionState.showsActivity(.stormRisk) && !showsOfflineToken,
+                accessibilityLabel: "Refreshing weather risks"
+            )
+
             Spacer(minLength: 12)
 
             if showsOfflineToken {

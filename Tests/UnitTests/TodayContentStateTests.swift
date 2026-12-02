@@ -26,7 +26,6 @@ struct TodayContentStateTests {
 
     @Test("cached manual refresh preserves content while missing risk shows active resolution")
     func cachedRefreshing_preservesContentAndResolvesMissingRisk() {
-        #expect(TodayContentState.cachedRefreshing.showsCalmUpdatingCue == false)
         #expect(TodayContentState.cachedRefreshing.allowsSectionResolvingTreatment == false)
         #expect(TodayContentState.cachedRefreshing.suppressesRoutineRefreshMotion)
         #expect(TodayContentState.noCacheResolving.suppressesRoutineRefreshMotion == false)
@@ -164,7 +163,6 @@ struct TodayContentStateTests {
 
     @Test("stale manual refreshing keeps cached content visible instead of collapsing to unavailable")
     func staleRefreshing_keepsCachedContentVisible() {
-        #expect(TodayContentState.staleRefreshing.showsCalmUpdatingCue == false)
         #expect(TodayContentState.staleRefreshing.showsResolvingSurface == false)
         #expect(
             LocalAlertsDisplayState.from(
@@ -201,7 +199,6 @@ struct TodayContentStateTests {
         )
         #expect(manual == .cachedRefreshing)
         #expect(manual.manualRefreshStatusMessage == nil)
-        #expect(manual.showsCalmUpdatingCue == false)
 
         let offlineManual = TodayContentState.from(
             readinessState: .ready,
@@ -224,7 +221,6 @@ struct TodayContentStateTests {
         )
         #expect(failedManual == .refreshFailedWithCache)
         #expect(failedManual.manualRefreshStatusMessage == "Couldn't update. Showing saved conditions.")
-        #expect(failedManual.showsCalmUpdatingCue)
 
         let offlineAfterFailure = TodayContentState.from(
             readinessState: .ready,
@@ -270,7 +266,6 @@ struct TodaySurfaceStateFlowTests {
 
         #expect(state == .noCacheResolving)
         #expect(state.showsResolvingSurface)
-        #expect(state.showsCalmUpdatingCue == false)
         #expect(state.allowsSectionResolvingTreatment)
     }
 
@@ -286,13 +281,11 @@ struct TodaySurfaceStateFlowTests {
 
         #expect(state == .current)
         #expect(state.showsResolvingSurface == false)
-        #expect(state.showsCalmUpdatingCue == false)
         #expect(state.suppressesRoutineRefreshMotion == false)
     }
 
     @Test("cached refresh keeps the page calm and suppresses full-content transitions")
     func cachedRefresh_keepsThePageCalm() {
-        #expect(TodayContentState.cachedRefreshing.showsCalmUpdatingCue == false)
         #expect(TodayContentState.cachedRefreshing.suppressesRoutineRefreshMotion)
         #expect(TodayContentState.cachedRefreshing.allowsSectionResolvingTreatment == false)
         #expect(TodayContentState.cachedRefreshing.showsResolvingSurface == false)
@@ -311,7 +304,6 @@ struct TodaySurfaceStateFlowTests {
                 isManualRefreshInFlight: true
             ) == .staleRefreshing
         )
-        #expect(TodayContentState.staleRefreshing.showsCalmUpdatingCue == false)
         #expect(TodayContentState.staleRefreshing.showsResolvingSurface == false)
         #expect(
             SummaryContentPresentationState.from(
@@ -346,7 +338,6 @@ struct TodaySurfaceStateFlowTests {
                 isOffline: true
             ) == .degraded
         )
-        #expect(TodayContentState.degraded.showsCalmUpdatingCue == false)
         #expect(TodayContentState.degraded.showsResolvingSurface == false)
         #expect(
             SummaryContentPresentationState.from(
@@ -381,7 +372,6 @@ struct TodaySurfaceStateFlowTests {
                 isOffline: false
             ) == .unavailable
         )
-        #expect(TodayContentState.unavailable.showsCalmUpdatingCue == false)
         #expect(TodayContentState.unavailable.showsResolvingSurface == false)
         #expect(
             SummaryContentPresentationState.from(

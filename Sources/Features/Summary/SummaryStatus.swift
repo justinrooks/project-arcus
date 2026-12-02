@@ -81,7 +81,7 @@ struct SummaryStatus: View {
 
     let statusText: String
     let weather: SummaryWeather?
-    let resolutionState: SummaryResolutionState
+    var isWeatherActive = false
     let todayContentState: TodayContentState
     let showsOfflineToken: Bool
     let isLocationUnavailable: Bool
@@ -114,29 +114,13 @@ struct SummaryStatus: View {
         adaptiveLayout.usesStackedHeroTiles || dynamicTypeSize >= .xxxLarge
     }
 
+    var showsWeatherActivity: Bool {
+        isWeatherActive && weather != nil && !showsOfflineToken && !isLocationUnavailable
+    }
+
     var headerStatusMessage: String? {
         guard showsOfflineToken == false, isLocationUnavailable == false else { return nil }
-        return secondaryStatusMessage
-    }
-
-    var secondaryStatusMessage: String? {
-        let showsNativeManualRefreshProgress = todayContentState == .cachedRefreshing
-            || todayContentState == .staleRefreshing
-
         return todayContentState.manualRefreshStatusMessage
-            ?? (showsNativeManualRefreshProgress ? nil : resolutionState.primaryActiveMessage)
-            ?? resolutionState.conditionsUpdatedMessage
-            ?? (todayContentState.showsCalmUpdatingCue ? resolutionState.recentCompletedMessage : nil)
-    }
-
-    private var secondaryStatusDeadline: Date? {
-        guard todayContentState.manualRefreshStatusMessage == nil,
-              resolutionState.primaryActiveMessage == nil else { return nil }
-        if resolutionState.conditionsUpdatedMessage != nil {
-            return resolutionState.conditionsUpdatedDeadline
-        }
-        guard todayContentState.showsCalmUpdatingCue else { return nil }
-        return resolutionState.recentCompletedDeadline
     }
 
     var body: some View {
@@ -182,12 +166,18 @@ struct SummaryStatus: View {
     }
 
     private var headerTitle: some View {
-        Text("Current Conditions")
-            .font(colorScheme == .dark ? .subheadline.weight(.medium) : .headline.weight(.semibold))
-            .foregroundStyle(
-                TodaySurfaceStyle.sectionHeadingForeground(for: colorScheme, contrast: colorSchemeContrast)
+        HStack(spacing: 8) {
+            Text("Current Conditions")
+                .font(colorScheme == .dark ? .subheadline.weight(.medium) : .headline.weight(.semibold))
+                .foregroundStyle(
+                    TodaySurfaceStyle.sectionHeadingForeground(for: colorScheme, contrast: colorSchemeContrast)
+                )
+                .fixedSize(horizontal: false, vertical: true)
+            TodayActivityDot(
+                isActive: showsWeatherActivity,
+                accessibilityLabel: "Refreshing current conditions"
             )
-            .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     @ViewBuilder
@@ -213,13 +203,13 @@ struct SummaryStatus: View {
             }
             .padding(.top, isTrailing ? 0 : 6)
             .transition(.opacity)
-        } else {
-            SummaryStatusSecondaryLine(
-                message: headerStatusMessage,
-                recentCompletedDeadline: secondaryStatusDeadline,
-                allowsWrapping: usesStackedConditionsLayout,
-                isTrailing: isTrailing
-            )
+        } else if let headerStatusMessage {
+            Text(headerStatusMessage)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(isTrailing ? .trailing : .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, isTrailing ? 0 : 6)
         }
     }
 
@@ -283,10 +273,7 @@ struct SummaryStatus: View {
             .frame(minHeight: 20, alignment: usesStackedConditionsLayout ? .leading : .trailing)
 
             Group {
-                SummarySettledConditionLine(
-                    conditionText: visibleWeather?.conditionText,
-                    isRefreshing: todayContentState.showsCalmUpdatingCue
-                )
+                SummarySettledConditionLine(conditionText: visibleWeather?.conditionText)
             }
             .font(.footnote)
             .multilineTextAlignment(usesStackedConditionsLayout ? .leading : .trailing)
@@ -365,93 +352,10 @@ private struct SummaryOfflineToken: View {
     }
 }
 
-private struct SummaryStatusSecondaryLine: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    let message: String?
-    let recentCompletedDeadline: Date?
-    let allowsWrapping: Bool
-    let isTrailing: Bool
-    @State private var displayedMessage: String?
-
-    private struct TaskIdentity: Equatable {
-        let message: String?
-        let recentCompletedDeadline: Date?
-    }
-
-    private var messageTransition: AnyTransition {
-        if reduceMotion {
-            return .opacity
-        }
-
-        return .asymmetric(
-            insertion: .offset(y: 8).combined(with: .opacity),
-            removal: .offset(y: -8).combined(with: .opacity)
-        )
-    }
-
-    var body: some View {
-        ZStack(alignment: isTrailing ? .trailing : .leading) {
-            if let displayedMessage {
-                Text(displayedMessage)
-                    .id(displayedMessage)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: isTrailing ? .trailing : .leading)
-                    .transition(messageTransition)
-            } else {
-                EmptyView()
-            }
-        }
-        .font(.footnote.weight(.medium))
-        .lineLimit(allowsWrapping ? nil : 1)
-        .frame(maxWidth: .infinity, alignment: isTrailing ? .trailing : .leading)
-        .frame(minHeight: allowsWrapping ? 0 : 18, alignment: .leading)
-        .padding(.top, isTrailing || displayedMessage == nil ? 0 : 6)
-        .animation(SkyAwareMotion.message(reduceMotion), value: displayedMessage)
-        .task(id: taskIdentity) {
-            await setDisplayedMessage(message)
-        }
-    }
-
-    private var taskIdentity: TaskIdentity {
-        TaskIdentity(message: message, recentCompletedDeadline: recentCompletedDeadline)
-    }
-
-    @MainActor
-    private func setDisplayedMessage(_ message: String?) async {
-        withAnimation(SkyAwareMotion.message(reduceMotion)) {
-            displayedMessage = message
-        }
-
-        guard message != nil, let recentCompletedDeadline else { return }
-
-        let remaining = recentCompletedDeadline.timeIntervalSinceNow
-        guard remaining > 0 else {
-            withAnimation(SkyAwareMotion.message(reduceMotion)) {
-                displayedMessage = nil
-            }
-            return
-        }
-
-        do {
-            try await Task.sleep(for: .milliseconds(Int64((remaining * 1_000).rounded(.up))))
-        } catch {
-            return
-        }
-
-        guard Task.isCancelled == false else { return }
-
-        withAnimation(SkyAwareMotion.message(reduceMotion)) {
-            displayedMessage = nil
-        }
-    }
-}
-
 private struct SummarySettledConditionLine: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let conditionText: String?
-    let isRefreshing: Bool
 
     var body: some View {
         Group {
@@ -464,10 +368,8 @@ private struct SummarySettledConditionLine: View {
                     .accessibilityHidden(true)
             }
         }
-        .opacity(isRefreshing ? 0.86 : 1)
         .contentTransition(.opacity)
         .animation(SkyAwareMotion.message(reduceMotion), value: conditionText)
-        .animation(SkyAwareMotion.message(reduceMotion), value: isRefreshing)
     }
 }
 
@@ -511,7 +413,6 @@ private struct SummaryStatusPreviewSet: View {
             SummaryStatus(
                 statusText: "Clinton, IL",
                 weather: weather,
-                resolutionState: SummaryResolutionState(),
                 todayContentState: .current,
                 showsOfflineToken: false,
                 isLocationUnavailable: false
@@ -519,7 +420,6 @@ private struct SummaryStatusPreviewSet: View {
             SummaryStatus(
                 statusText: "Clinton, IL",
                 weather: weather,
-                resolutionState: SummaryResolutionState(),
                 todayContentState: .degraded,
                 showsOfflineToken: true,
                 isLocationUnavailable: false
@@ -527,7 +427,6 @@ private struct SummaryStatusPreviewSet: View {
             SummaryStatus(
                 statusText: "Location not available",
                 weather: nil,
-                resolutionState: SummaryResolutionState(),
                 todayContentState: .noCacheResolving,
                 showsOfflineToken: false,
                 isLocationUnavailable: true
@@ -547,7 +446,6 @@ private struct SummaryStatusPreviewSet: View {
                     pressure: .init(value: 0.25, unit: .inchesOfMercury),
                     pressureTrend: "steady"
                 ),
-                resolutionState: SummaryResolutionState(),
                 todayContentState: .refreshFailedWithCache,
                 showsOfflineToken: false,
                 isLocationUnavailable: false

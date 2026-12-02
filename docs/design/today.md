@@ -1259,13 +1259,11 @@ Communicate offline or stale limitations without overpowering the primary weathe
 
 ## Refresh Activity
 
-Refresh is activity, not a new weather assessment.
+Use Breathe in the section whose admitted work is still running. Anchor WeatherKit at Current Conditions, shared slow risk work at Today's Awareness, hot-feed work at Local Alerts, and independent Storm Setup work at its cached card or existing analyzing status. Atmospheric Conditions shares WeatherKit work and the individual risk rows share the slow risk lane. Each shared lane has a single anchor.
 
-Do not animate entire sections merely because data was checked.
+The indicator uses a neutral dot in a reserved slot. It appears only while the section is onscreen and eligible. Initial no-cache resolution, offline and unavailable states, and manual refresh failures retain their own meaning and presentation. The native pull-to-refresh affordance remains available in both Standard and Detailed Storm Mode.
 
-Avoid unnecessary placeholder re-entry, card disappearance, or badge flicker.
-
-The detailed behavioral contract belongs in [States and Accessibility](states-accessibility.md).
+[States and Accessibility](states-accessibility.md#quiet-refreshing) owns the behavior and accessibility rules.
 
 ---
 

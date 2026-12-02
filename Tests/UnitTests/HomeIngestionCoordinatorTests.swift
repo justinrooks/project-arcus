@@ -968,6 +968,46 @@ struct HomeIngestionCoordinatorTests {
         #expect(await executor.wasCanceled(run: 2) == false)
     }
 
+    @Test("joining a run gets its current work and completion even if the original waiter cancels")
+    func lateJoin_receivesActiveProgressAfterOriginalWaiterCancels() async {
+        let executor = ControlledHomeIngestionExecutor()
+        let coordinator = HomeIngestionCoordinator(executor: executor)
+        let request = HomeIngestionRequest(trigger: .sessionTick)
+        let scope = HomeIngestionProgressScope.lane(.hotAlerts)
+        let firstWaiter = Task { try await coordinator.enqueueAndWait(request) }
+
+        await executor.waitForStartedRun(1)
+        await executor.emitProgress(.started(scope), forRun: 1)
+
+        let updates = AsyncCount()
+        let joiningWaiter = Task {
+            try await coordinator.enqueueAndWait(request, progress: { progress in
+                if progress.latestEvent == nil {
+                    #expect(progress.activeScopes == [scope])
+                    #expect(progress.revision == 1)
+                } else {
+                    #expect(progress.latestEvent == .completed(scope))
+                    #expect(progress.activeScopes.isEmpty)
+                    #expect(progress.revision == 2)
+                }
+                await updates.record()
+            })
+        }
+
+        await coordinator.waitForTestWaiterCount(atLeast: 2)
+        firstWaiter.cancel()
+        await expectCancellation(firstWaiter)
+        let receivedActiveSnapshot = await waitUntil(timeout: .seconds(5)) { await updates.value() == 1 }
+        #expect(receivedActiveSnapshot)
+        await executor.emitProgress(.completed(scope), forRun: 1)
+        #expect(await updates.value() == 2)
+
+        await executor.releaseRun(1)
+        if case .failure(let error) = await joiningWaiter.result {
+            Issue.record("Joining waiter failed: \(error)")
+        }
+    }
+
     @Test("canceling an active waiter suppresses later callbacks while work continues")
     func cancelBeforeFinish_activeWaiterThrowsAndSuppressesCallbacks() async {
         let executor = ControlledHomeIngestionExecutor()
@@ -1364,7 +1404,9 @@ private actor ForwardingHomeIngestionCoordinator: HomeIngestionCoordinating {
                 hasPublication: publication != nil
             )
         )
-        await progress?(.started(.lane(.hotAlerts)))
+        var progressSnapshot = HomeIngestionProgress(runID: UUID())
+        progressSnapshot.record(.started(.lane(.hotAlerts)))
+        await progress?(progressSnapshot)
         await publication?(
             HomeIngestionPublication(
                 runID: UUID(),

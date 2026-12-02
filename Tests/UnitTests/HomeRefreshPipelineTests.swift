@@ -379,6 +379,61 @@ struct HomeRefreshPipelineTests {
         #expect(pipeline.stormSetupAttemptResult != .failure)
     }
 
+    @Test("foreground prime exposes activity before Home accepts a core and settles independently of manual work",
+          arguments: [false, true])
+    func stormSetupActivity_primeWorksWithoutStagedCorePublication(manualFirst: Bool) async {
+        let context = makeContext()
+        let snapshot = HomeSnapshot(locationContext: context, refreshKey: context.refreshKey)
+        let primeStarted = AsyncGate()
+        let primeGate = AsyncGate()
+        let manualStarted = AsyncGate()
+        let manualGate = AsyncGate()
+        let coordinator = ScriptedStagedHomeIngestionCoordinator(runs: [
+            .init(
+                core: .init(runID: UUID(), stage: .core(.init(snapshot: snapshot))),
+                beforeGateAcknowledgement: primeStarted,
+                afterCoreGate: primeGate,
+                finalSnapshot: snapshot,
+                stormSetupActivityKey: context.refreshKey
+            ),
+            .init(core: .init(runID: UUID(), stage: .core(.init(snapshot: snapshot))), finalSnapshot: snapshot)
+        ], manualStarted: manualStarted, manualGate: manualGate)
+        let pipeline = HomeRefreshPipeline()
+        let environment = makeEnvironment(
+            coordinator: coordinator,
+            locationSession: FakeLocationSession(currentContext: context, preparedContext: context)
+        )
+
+        let manualTask: Task<Void, Never>?
+        if manualFirst {
+            manualTask = Task { await pipeline.refreshStormSetupManually(environment: environment) }
+            await manualStarted.wait()
+        } else {
+            manualTask = nil
+        }
+        await pipeline.enqueueRefresh(.sceneActive, environment: environment)
+        await primeStarted.wait()
+        #expect(pipeline.stormSetupActivityRefreshKey == context.refreshKey)
+        #expect(pipeline.stormSetupRefreshKey == (manualFirst ? context.refreshKey : nil))
+        #expect(pipeline.stormSetupAttemptResult == nil)
+
+        if let manualTask {
+            await manualGate.open()
+            await manualTask.value
+            #expect(await coordinator.manualStormSetupRequestCount == 1)
+        } else {
+            await manualGate.open()
+            await pipeline.refreshStormSetupManually(environment: environment)
+            #expect(await coordinator.manualStormSetupRequestCount == 0)
+        }
+        #expect(pipeline.stormSetupActivityRefreshKey == context.refreshKey)
+
+        await primeGate.open()
+        await pipeline.waitForIdle()
+        #expect(pipeline.isStormSetupRefreshInFlight == false)
+        #expect(pipeline.stormSetupAttemptResult == nil)
+    }
+
     @Test("foreground cadence emits an independent refresh generation")
     func foregroundCadence_emitsRefreshGeneration() async throws {
         let context = makeContext()
@@ -902,7 +957,7 @@ struct HomeRefreshPipelineTests {
             await coordinator.requestCount() == 1
         }
         #expect(requestStarted)
-        #expect(pipeline.resolutionState.isRefreshing)
+        #expect(pipeline.isRefreshInFlight)
         #expect(
             pipeline.isInitialCoreResolutionInFlight(
                 for: HomeProjection.projectionKey(for: context)
@@ -914,7 +969,7 @@ struct HomeRefreshPipelineTests {
         await refreshTask.value
 
         #expect(await completion.isFinished())
-        #expect(pipeline.resolutionState.isRefreshing == false)
+        #expect(pipeline.isRefreshInFlight == false)
         #expect(
             pipeline.isInitialCoreResolutionInFlight(
                 for: HomeProjection.projectionKey(for: context)
@@ -953,7 +1008,7 @@ struct HomeRefreshPipelineTests {
         await gate.open()
         await refreshTask.value
 
-        #expect(pipeline.resolutionState.isRefreshing == false)
+        #expect(pipeline.isRefreshInFlight == false)
         #expect(pipeline.resolutionState.isResolving(.alerts) == false)
     }
 
@@ -989,6 +1044,8 @@ struct HomeRefreshPipelineTests {
         #expect(pipeline.resolutionState.isResolving(.fireRisk) == false)
         #expect(pipeline.resolutionState.isResolving(.atmosphere) == false)
 
+        #expect(pipeline.resolutionState.activeSections.isEmpty)
+        locationSession.currentContext = context
         await prepareGate.open()
 
         let hotAlertSyncStarted = await waitUntil(timeout: .seconds(5)) {
@@ -996,6 +1053,7 @@ struct HomeRefreshPipelineTests {
         }
         #expect(hotAlertSyncStarted)
         #expect(pipeline.resolutionState.isResolving(.alerts))
+        #expect(pipeline.resolutionState.activeSections == [.alerts])
         #expect(pipeline.resolutionState.isResolving(.conditions) == false)
         #expect(pipeline.resolutionState.isResolving(.stormRisk) == false)
         #expect(pipeline.resolutionState.isResolving(.severeRisk) == false)
@@ -1005,7 +1063,7 @@ struct HomeRefreshPipelineTests {
         await alertGate.open()
         await pipeline.waitForIdle()
 
-        #expect(pipeline.resolutionState.isRefreshing == false)
+        #expect(pipeline.isRefreshInFlight == false)
         for section in SummarySection.resolveForwardSections {
             #expect(pipeline.resolutionState.isResolving(section) == false)
         }
@@ -1044,7 +1102,7 @@ struct HomeRefreshPipelineTests {
         await prepareGate.open()
         await refreshTask.value
 
-        #expect(pipeline.resolutionState.isRefreshing == false)
+        #expect(pipeline.isRefreshInFlight == false)
         for section in SummarySection.resolveForwardSections {
             #expect(pipeline.resolutionState.isResolving(section) == false)
         }
@@ -1052,15 +1110,16 @@ struct HomeRefreshPipelineTests {
 
     @Test("weather and slow product progress resolve their mapped sections")
     func weatherAndSlowProductProgress_resolveMappedSections() async {
+        let context = makeContext()
         let gate = AsyncGate()
         let coordinator = RecordingHomeIngestionCoordinator(
             runGate: gate,
             progressEvents: [
-                .started(.lane(.weather)),
-                .started(.lane(.slowProducts)),
+                .started(.lane(.weather, refreshKey: context.refreshKey)),
+                .started(.lane(.slowProducts, refreshKey: context.refreshKey)),
             ]
         )
-        let locationSession = FakeLocationSession(currentContext: makeContext(), preparedContext: makeContext())
+        let locationSession = FakeLocationSession(currentContext: context, preparedContext: context)
         let pipeline = HomeRefreshPipeline()
 
         let refreshTask = Task { @MainActor in
@@ -1083,14 +1142,76 @@ struct HomeRefreshPipelineTests {
         }
         #expect(mappedSectionsResolving)
         #expect(pipeline.resolutionState.isResolving(.alerts) == false)
+        #expect(pipeline.resolutionState.activeSections == [.conditions, .stormRisk])
+        locationSession.currentContext = makeContext(h3Cell: 222_222)
+        #expect(pipeline.resolutionState.activeSections.isEmpty)
 
         await gate.open()
         await refreshTask.value
 
-        #expect(pipeline.resolutionState.isRefreshing == false)
+        #expect(pipeline.isRefreshInFlight == false)
         for section in SummarySection.resolveForwardSections {
             #expect(pipeline.resolutionState.isResolving(section) == false)
         }
+    }
+
+    @Test("an older failure cannot clear newer weather activity for the same location")
+    func overlappingProgress_olderFailureLeavesNewerActivity() async {
+        let context = makeContext()
+        let snapshot = HomeSnapshot(locationContext: context, refreshKey: context.refreshKey)
+        let cachedSetup = makeStormSetupDTO(h3Cell: context.h3Cell, expiresAt: .distantFuture)
+        let olderRunID = UUID()
+        let weather = HomeIngestionProgressScope.lane(.weather, refreshKey: context.refreshKey)
+        let olderGate = AsyncGate()
+        let newerGate = AsyncGate()
+        let olderStarted = AsyncGate()
+        let newerStarted = AsyncGate()
+        let coordinator = ScriptedStagedHomeIngestionCoordinator(runs: [
+            .init(
+                core: .init(runID: olderRunID, stage: .core(.init(snapshot: snapshot))),
+                enrichment: .init(runID: olderRunID, stage: .stormSetupFinished(
+                    context.refreshKey, .init(result: .failure, currentResponse: nil, stormSetup: nil)
+                )),
+                beforeGatePublications: [.init(runID: olderRunID, stage: .stormSetupStarted(context.refreshKey))],
+                beforeGateAcknowledgement: olderStarted, afterCoreGate: olderGate,
+                finalSnapshot: snapshot, progressEvents: [.started(weather)], finalError: true
+            ),
+            .init(
+                core: .init(runID: UUID(), stage: .core(.init(snapshot: snapshot))),
+                beforeGateAcknowledgement: newerStarted, afterCoreGate: newerGate,
+                finalSnapshot: snapshot, progressEvents: [
+                    .started(weather),
+                    .skipped(.lane(.slowProducts, refreshKey: context.refreshKey)),
+                    .started(.outlook(refreshKey: context.refreshKey))
+                ]
+            )
+        ])
+        let pipeline = HomeRefreshPipeline(
+            initialStormSetup: cachedSetup, initialStormSetupRefreshKey: context.refreshKey
+        )
+        let environment = makeEnvironment(
+            coordinator: coordinator,
+            locationSession: FakeLocationSession(currentContext: context, preparedContext: context)
+        )
+
+        let older = Task { await pipeline.forceRefreshCurrentContext(showsLoading: true, environment: environment) }
+        await olderStarted.wait()
+        #expect(pipeline.isStormSetupRefreshInFlight)
+        let newer = Task { await pipeline.forceRefreshCurrentContext(showsLoading: true, environment: environment) }
+        await newerStarted.wait()
+
+        await olderGate.open()
+        await older.value
+        #expect(pipeline.resolutionState.activeSections == [.conditions])
+        #expect(pipeline.isStormSetupRefreshInFlight == false)
+        #expect(pipeline.stormSetup == cachedSetup)
+        #expect(pipeline.stormSetupAttemptResult == nil)
+        #expect(pipeline.resolutionState.isResolving(.outlook))
+        #expect(pipeline.resolutionState.isResolving(.stormRisk) == false)
+
+        await newerGate.open()
+        await newer.value
+        #expect(pipeline.resolutionState == SummaryResolutionState())
     }
 
     @Test("visible commit propagates storm setup and keeps existing home slices intact")
@@ -2186,13 +2307,13 @@ struct HomeRefreshPipelineTests {
             await coordinator.progressHistory().contains(.completed(.lane(.hotAlerts)))
         }
         #expect(completedProgressObserved)
-        #expect(pipeline.resolutionState.isRefreshing)
+        #expect(pipeline.isRefreshInFlight)
         #expect(pipeline.resolutionState.isResolving(.alerts) == false)
 
         await gate.open()
         await refreshTask.value
 
-        #expect(pipeline.resolutionState.isRefreshing == false)
+        #expect(pipeline.isRefreshInFlight == false)
     }
 
     @Test("failed force refresh clears resolving state")
@@ -2212,11 +2333,10 @@ struct HomeRefreshPipelineTests {
             )
         )
 
-        #expect(pipeline.resolutionState.isRefreshing == false)
+        #expect(pipeline.isRefreshInFlight == false)
         #expect(pipeline.didManualRefreshFail)
         #expect(pipeline.isManualRefreshInFlight == false)
         #expect(pipeline.manualRefreshAccessibilityEvent?.message == "Refresh couldn't complete.")
-        #expect(pipeline.resolutionState.conditionsUpdatedMessage == nil)
         #expect(
             pipeline.isInitialCoreResolutionInFlight(
                 for: HomeProjection.projectionKey(for: context)
@@ -2268,7 +2388,6 @@ struct HomeRefreshPipelineTests {
         #expect(pipeline.didManualRefreshFail == false)
         #expect(pipeline.manualRefreshAccessibilityEvent?.message == "Conditions refreshed.")
         #expect(pipeline.manualRefreshSuccessEvent != nil)
-        #expect(pipeline.resolutionState.conditionsUpdatedMessage == "Conditions up to date")
     }
 
     @Test("successful Alerts refresh does not emit a Today review eligibility event")
@@ -2427,7 +2546,6 @@ struct HomeRefreshPipelineTests {
         #expect(pipeline.didManualRefreshFail)
         #expect(pipeline.manualRefreshAccessibilityEvent?.message == "Refresh couldn't complete.")
         #expect(pipeline.manualRefreshSuccessEvent == nil)
-        #expect(pipeline.resolutionState.conditionsUpdatedMessage == nil)
     }
 
     @Test("manual refresh without a resolved context does not announce success")
@@ -2463,7 +2581,6 @@ struct HomeRefreshPipelineTests {
         #expect(pipeline.didManualRefreshFail == false)
         #expect(pipeline.manualRefreshAccessibilityEvent?.message == "Refreshing conditions.")
         #expect(pipeline.manualRefreshSuccessEvent == nil)
-        #expect(pipeline.resolutionState.conditionsUpdatedMessage == nil)
         #expect(
             pipeline.isInitialCoreResolutionInFlight(
                 for: HomeProjection.projectionKey(for: context)
@@ -2510,7 +2627,6 @@ struct HomeRefreshPipelineTests {
         await pipeline.waitForIdle()
 
         #expect(pipeline.manualRefreshAccessibilityEvent == nil)
-        #expect(pipeline.resolutionState.conditionsUpdatedMessage == nil)
     }
 
     @Test("manual refresh outcome is discarded when its location context changes")
@@ -2550,7 +2666,6 @@ struct HomeRefreshPipelineTests {
         #expect(pipeline.isManualRefreshInFlight == false)
         #expect(pipeline.didManualRefreshFail == false)
         #expect(pipeline.manualRefreshAccessibilityEvent == startEvent)
-        #expect(pipeline.resolutionState.conditionsUpdatedMessage == nil)
     }
 
     @Test("visible refresh clears stale weather when snapshot omits weather")
@@ -3319,7 +3434,7 @@ struct HomeRefreshPipelineTests {
         #expect(pipeline.stormRisk == .slight)
         #expect(pipeline.severeRisk == .wind(probability: 0.15))
         #expect(pipeline.fireRisk == .critical)
-        #expect(pipeline.resolutionState.isRefreshing)
+        #expect(pipeline.isRefreshInFlight)
         #expect(pipeline.lastResolvedLocationScopedRefreshKey == nil)
 
         await followUpGate.open()
@@ -3329,7 +3444,7 @@ struct HomeRefreshPipelineTests {
         #expect(pipeline.severeRisk == .tornado(probability: 0.10))
         #expect(pipeline.fireRisk == .critical)
         #expect(pipeline.lastResolvedLocationScopedRefreshKey == context.refreshKey)
-        #expect(pipeline.resolutionState.isRefreshing == false)
+        #expect(pipeline.isRefreshInFlight == false)
         await pipeline.handleScenePhaseChange(.inactive, environment: environment)
     }
 
@@ -4887,8 +5002,7 @@ struct HomeRefreshPipelineTests {
         ).record
         let visible = HomeVisibleRevision.derive(previous: nil, observed: regional, projectionKey: regional.projectionKey)
         let pipeline = HomeRefreshPipeline()
-        var resolution = SummaryResolutionState()
-        resolution.begin(task: .stormRisk, sections: [.fireRisk])
+        let resolution = SummaryResolutionState(resolvingSections: [.fireRisk])
 
         func expectToday(
             _ risk: FireRiskLevel?, hero: SummaryAwarenessSource, at time: Date = .now, isResolving: Bool = true
@@ -5996,7 +6110,7 @@ struct HomeRefreshPipelineTests {
                 progress: .init(
                     markHotAlertsCompleted: { await recorder.markHotAlertsCompleted() },
                     report: { event in
-                        if case .completed(.lane(.hotAlerts)) = event {
+                        if case .completed(.lane(.hotAlerts, _)) = event {
                             await recorder.recordHotLaneCompletion()
                         }
                     }
@@ -6501,7 +6615,7 @@ struct HomeRefreshPipelineTests {
                 progress: .init(
                     markHotAlertsCompleted: {},
                     report: { event in
-                        if case .completed(.lane(.slowProducts)) = event {
+                        if case .completed(.lane(.slowProducts, _)) = event {
                             await recorder.recordSlowLaneCompletion()
                         }
                     }
@@ -7806,9 +7920,11 @@ private actor RecordingHomeIngestionCoordinator: HomeIngestionCoordinating {
     ) async throws -> HomeSnapshot {
         _ = publication
         submittedRequests.append(request)
+        var progressSnapshot = HomeIngestionProgress(runID: UUID())
         for event in progressEvents {
+            progressSnapshot.record(event)
+            await progress?(progressSnapshot)
             recordedProgressEvents.append(event)
-            await progress?(event)
         }
         if let runGate {
             await runGate.wait()
@@ -7937,7 +8053,7 @@ private actor SequencedHomeIngestionCoordinator: HomeIngestionCoordinating {
     }
 }
 
-private actor ScriptedStagedHomeIngestionCoordinator: HomeIngestionCoordinating {
+private actor ScriptedStagedHomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualRefreshing {
     struct Run: Sendable {
         let core: HomeIngestionPublication
         let enrichment: HomeIngestionPublication?
@@ -7946,6 +8062,9 @@ private actor ScriptedStagedHomeIngestionCoordinator: HomeIngestionCoordinating 
         let beforeGateAcknowledgement: AsyncGate?
         let finalSnapshot: HomeSnapshot
         let waitsForCancellation: Bool
+        let progressEvents: [HomeIngestionProgressEvent]
+        let finalError: Bool
+        let stormSetupActivityKey: LocationContext.RefreshKey?
 
         init(
             core: HomeIngestionPublication,
@@ -7954,7 +8073,10 @@ private actor ScriptedStagedHomeIngestionCoordinator: HomeIngestionCoordinating 
             beforeGateAcknowledgement: AsyncGate? = nil,
             afterCoreGate: AsyncGate? = nil,
             finalSnapshot: HomeSnapshot,
-            waitsForCancellation: Bool = false
+            waitsForCancellation: Bool = false,
+            progressEvents: [HomeIngestionProgressEvent] = [],
+            finalError: Bool = false,
+            stormSetupActivityKey: LocationContext.RefreshKey? = nil
         ) {
             self.core = core
             self.enrichment = enrichment
@@ -7963,14 +8085,31 @@ private actor ScriptedStagedHomeIngestionCoordinator: HomeIngestionCoordinating 
             self.beforeGateAcknowledgement = beforeGateAcknowledgement
             self.finalSnapshot = finalSnapshot
             self.waitsForCancellation = waitsForCancellation
+            self.progressEvents = progressEvents
+            self.finalError = finalError
+            self.stormSetupActivityKey = stormSetupActivityKey
         }
     }
 
     private let runs: [Run]
     private var submittedRequests: [HomeIngestionRequest] = []
+    private(set) var manualStormSetupRequestCount = 0
+    private let manualStarted: AsyncGate?
+    private let manualGate: AsyncGate?
 
-    init(runs: [Run]) {
+    init(runs: [Run], manualStarted: AsyncGate? = nil, manualGate: AsyncGate? = nil) {
         self.runs = runs
+        self.manualStarted = manualStarted
+        self.manualGate = manualGate
+    }
+
+    func refreshStormSetupManually(
+        context: LocationContext, snapshot: HomeSnapshot
+    ) async -> HomeStormSetupIngestion.RefreshDecision {
+        manualStormSetupRequestCount += 1
+        await manualStarted?.open()
+        await manualGate?.wait()
+        return .init(result: .skipped, currentResponse: nil, stormSetup: nil)
     }
 
     func enqueue(
@@ -8026,7 +8165,15 @@ private actor ScriptedStagedHomeIngestionCoordinator: HomeIngestionCoordinating 
         precondition(index < runs.count, "Test coordinator received more requests than staged runs")
         let run = runs[index]
 
+        var progressSnapshot = HomeIngestionProgress(runID: run.core.runID)
+        for event in run.progressEvents {
+            progressSnapshot.record(event)
+            await progress?(progressSnapshot)
+        }
         await publication?(run.core)
+        if progressSnapshot.recordStormSetupActivity(run.stormSetupActivityKey) {
+            await progress?(progressSnapshot)
+        }
         if run.waitsForCancellation {
             try await Task.sleep(for: .seconds(60))
         }
@@ -8036,6 +8183,7 @@ private actor ScriptedStagedHomeIngestionCoordinator: HomeIngestionCoordinating 
         if let enrichment = run.enrichment {
             await publication?(enrichment)
         }
+        if run.finalError { throw TestError.failed }
         return run.finalSnapshot
     }
 }

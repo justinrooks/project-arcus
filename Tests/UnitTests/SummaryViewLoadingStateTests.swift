@@ -92,121 +92,55 @@ struct TodayResolvingSurfaceStateTests {
         )
     }
 
-    @Test("active progress remains visible with cached content during quiet refresh")
-    func activeProgressMessage_isVisibleDuringQuietCachedRefresh() {
-        var resolutionState = SummaryResolutionState()
-        resolutionState.begin(task: .weather, sections: [.conditions])
+    @Test("current conditions only show local activity with readable online weather", arguments: [false, true])
+    func currentConditionsActivity_requiresReadableWeather(isActive: Bool) {
+        let weather = SummaryWeather(
+            temperature: .init(value: 70, unit: .fahrenheit),
+            symbolName: "sun.max",
+            conditionText: "Sunny",
+            asOf: .distantPast,
+            dewPoint: .init(value: 50, unit: .fahrenheit),
+            humidity: 0.5,
+            windSpeed: .init(value: 5, unit: .milesPerHour),
+            windGust: nil,
+            windDirection: "N",
+            pressure: .init(value: 1015, unit: .hectopascals),
+            pressureTrend: "Steady"
+        )
         let status = SummaryStatus(
-            statusText: "Bennett, CO",
-            weather: nil,
-            resolutionState: resolutionState,
-            todayContentState: .quietRefreshing,
-            showsOfflineToken: false,
-            isLocationUnavailable: false
+            statusText: "Bennett, CO", weather: weather, isWeatherActive: isActive,
+            todayContentState: .quietRefreshing, showsOfflineToken: false, isLocationUnavailable: false
         )
 
-        #expect(status.secondaryStatusMessage == "Updating your conditions…")
-        #expect(status.headerStatusMessage == "Updating your conditions…")
-    }
-
-    @Test("offline status takes priority over transient activity in the header")
-    func offlineToken_suppressesHeaderActivityMessage() {
-        var resolutionState = SummaryResolutionState()
-        resolutionState.begin(task: .weather, sections: [.conditions])
-        let status = SummaryStatus(
-            statusText: "Bennett, CO",
-            weather: nil,
-            resolutionState: resolutionState,
-            todayContentState: .quietRefreshing,
-            showsOfflineToken: true,
-            isLocationUnavailable: false
-        )
-
-        #expect(status.secondaryStatusMessage == "Updating your conditions…")
+        #expect(status.showsWeatherActivity == isActive)
         #expect(status.headerStatusMessage == nil)
     }
 
-    @Test("location unavailable suppresses the relocated activity message")
-    func locationUnavailable_suppressesHeaderActivityMessage() {
-        var resolutionState = SummaryResolutionState()
-        resolutionState.begin(task: .weather, sections: [.conditions])
+    @Test("settled and manually refreshing headers omit routine narration", arguments: [
+        TodayContentState.current, .quietRefreshing, .cachedRefreshing
+    ])
+    func routineStates_haveNoHeaderNarration(state: TodayContentState) {
         let status = SummaryStatus(
-            statusText: "Location not available",
-            weather: nil,
-            resolutionState: resolutionState,
-            todayContentState: .quietRefreshing,
-            showsOfflineToken: false,
-            isLocationUnavailable: true
+            statusText: "Bennett, CO", weather: nil, isWeatherActive: true,
+            todayContentState: state, showsOfflineToken: false, isLocationUnavailable: false
         )
 
-        #expect(status.secondaryStatusMessage == "Updating your conditions…")
         #expect(status.headerStatusMessage == nil)
+        #expect(status.showsWeatherActivity == false)
     }
 
-    @Test("manual refresh uses native progress without a duplicate status line")
-    func activeProgressMessage_isSuppressedDuringManualRefresh() {
-        var resolutionState = SummaryResolutionState()
-        resolutionState.begin(task: .alerts, sections: [.alerts])
-        let status = SummaryStatus(
-            statusText: "Bennett, CO",
-            weather: nil,
-            resolutionState: resolutionState,
-            todayContentState: .cachedRefreshing,
-            showsOfflineToken: false,
-            isLocationUnavailable: false
-        )
+    @Test("offline and unavailable states retain priority over manual failure copy")
+    func manualFailureCopy_isOnlyShownWhenOnlineAndAvailable() {
+        for (offline, unavailable) in [(false, false), (true, false), (false, true)] {
+            let status = SummaryStatus(
+                statusText: "Bennett, CO", weather: nil,
+                todayContentState: .refreshFailedWithCache, showsOfflineToken: offline,
+                isLocationUnavailable: unavailable
+            )
 
-        #expect(status.secondaryStatusMessage == nil)
-    }
-
-    @Test("manual refresh failure keeps the saved-conditions status")
-    func manualRefreshFailure_keepsSavedConditionsStatus() {
-        let status = SummaryStatus(
-            statusText: "Bennett, CO",
-            weather: nil,
-            resolutionState: SummaryResolutionState(),
-            todayContentState: .refreshFailedWithCache,
-            showsOfflineToken: false,
-            isLocationUnavailable: false
-        )
-
-        #expect(status.secondaryStatusMessage == "Couldn't update. Showing saved conditions.")
-    }
-
-    @Test("successful refresh shows conditions up to date after active progress ends")
-    func conditionsUpdatedMessage_followsSuccessfulFinalization() {
-        var resolutionState = SummaryResolutionState()
-        resolutionState.begin(task: .finalizing, sections: [])
-        resolutionState.finishAll(conditionsUpdated: true)
-        let status = SummaryStatus(
-            statusText: "Bennett, CO",
-            weather: nil,
-            resolutionState: resolutionState,
-            todayContentState: .current,
-            showsOfflineToken: false,
-            isLocationUnavailable: false
-        )
-
-        #expect(status.secondaryStatusMessage == "Conditions up to date")
-        #expect(resolutionState.conditionsUpdatedDeadline != nil)
-    }
-
-    @Test("unsuccessful refresh does not show conditions up to date")
-    func conditionsUpdatedMessage_requiresSuccessfulFinalization() {
-        var resolutionState = SummaryResolutionState()
-        resolutionState.begin(task: .finalizing, sections: [])
-        resolutionState.finishAll(conditionsUpdated: false)
-        let status = SummaryStatus(
-            statusText: "Bennett, CO",
-            weather: nil,
-            resolutionState: resolutionState,
-            todayContentState: .current,
-            showsOfflineToken: false,
-            isLocationUnavailable: false
-        )
-
-        #expect(status.secondaryStatusMessage == nil)
-        #expect(resolutionState.conditionsUpdatedAt == nil)
+            #expect(status.headerStatusMessage == (offline || unavailable
+                ? nil : "Couldn't update. Showing saved conditions."))
+        }
     }
 }
 
@@ -454,83 +388,27 @@ struct SummaryContentPresentationStateTests {
 
 @Suite("Summary Resolution State")
 struct SummaryResolutionStateTests {
-    @Test("begin tracks provider message and resolving sections")
-    func begin_tracksProviderMessageAndSections() {
-        var state = SummaryResolutionState()
+    @Test("a location stage can resolve sections without showing provider activity")
+    func locationResolution_isDistinctFromActivity() {
+        let state = SummaryResolutionState(resolvingSections: [.conditions, .stormRisk, .alerts])
 
-        state.begin(task: .alerts, sections: [.alerts])
-
-        #expect(state.isRefreshing)
-        #expect(state.activeMessages == ["Bringing in local alerts…"])
-        #expect(state.primaryActiveMessage == "Bringing in local alerts…")
+        #expect(state.isResolving(.conditions))
+        #expect(state.isResolving(.stormRisk))
         #expect(state.isResolving(.alerts))
-    }
-
-    @Test("finishing one section keeps the provider active for remaining work")
-    func finish_keepsProviderActiveUntilAllSectionsResolve() {
-        var state = SummaryResolutionState()
-
-        state.begin(task: .stormRisk, sections: [.stormRisk, .severeRisk])
-        state.finish(task: .stormRisk, resolvedSections: [.stormRisk])
-
-        #expect(state.isRefreshing)
-        #expect(state.activeMessages == ["Getting storm risk…"])
-        #expect(state.primaryActiveMessage == "Getting storm risk…")
-        #expect(state.isResolving(.stormRisk) == false)
-        #expect(state.isResolving(.severeRisk))
-    }
-
-    @Test("finishing remaining sections clears refresh activity")
-    func finish_clearsRefreshWhenTaskCompletes() {
-        var state = SummaryResolutionState()
-
-        state.begin(task: .weather, sections: [.conditions, .atmosphere])
-        state.finish(task: .weather, resolvedSections: [.conditions, .atmosphere])
-
-        #expect(state.isRefreshing == false)
-        #expect(state.isResolving(.conditions) == false)
-        #expect(state.isResolving(.atmosphere) == false)
-        #expect(state.recentCompletedMessage == "Updated conditions")
-    }
-
-    @Test("reset clears active tasks and sections")
-    func reset_clearsTrackedState() {
-        var state = SummaryResolutionState()
-
-        state.begin(task: .location, sections: [.conditions])
-        state.reset()
-
-        #expect(state.isRefreshing == false)
-        #expect(state.activeMessages.isEmpty)
-        #expect(state.primaryActiveMessage == nil)
-        #expect(state.isResolving(.conditions) == false)
-    }
-
-    @Test("finish all clears every active task and section")
-    func finishAll_clearsEveryActiveTaskAndSection() {
-        var state = SummaryResolutionState()
-
-        state.begin(task: .weather, sections: [.conditions, .atmosphere])
-        state.begin(task: .alerts, sections: [.alerts])
-        state.finishAll(completedTask: .finalizing)
-
-        #expect(state.isRefreshing == false)
-        #expect(state.activeMessages.isEmpty)
-        #expect(state.primaryActiveMessage == nil)
         for section in SummarySection.resolveForwardSections {
-            #expect(state.isResolving(section) == false)
+            #expect(state.showsActivity(section) == false)
         }
-        #expect(state.recentCompletedMessage == "Updated conditions")
     }
 
-    @Test("primary active message prefers location readiness over other active tasks")
-    func primaryActiveMessage_prioritizesLocationTask() {
-        var state = SummaryResolutionState()
+    @Test("active shared work maps to one presentation boundary")
+    func sharedWeatherActivity_hasOneAnchor() {
+        let state = SummaryResolutionState(
+            resolvingSections: [.conditions, .atmosphere],
+            activeSections: [.conditions]
+        )
 
-        state.begin(task: .alerts, sections: [.alerts])
-        state.begin(task: .weather, sections: [.conditions])
-        state.begin(task: .location, sections: [.conditions])
-
-        #expect(state.primaryActiveMessage == "Getting your conditions ready…")
+        #expect(state.isResolving(.atmosphere))
+        #expect(state.showsActivity(.conditions))
+        #expect(state.showsActivity(.atmosphere) == false)
     }
 }

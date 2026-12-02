@@ -401,8 +401,8 @@ struct HomeView: View {
             readinessState: readinessState,
             resolutionState: refreshPipeline.resolutionState,
             isRefreshInFlight: refreshPipeline.isRefreshInFlight,
-            isStormSetupRefreshInFlight: refreshPipeline.stormSetupRefreshKey == locationSession.currentContext?.refreshKey
-                && refreshPipeline.isStormSetupRefreshInFlight,
+            isStormSetupRefreshInFlight: refreshPipeline.isStormSetupRefreshInFlight
+                && refreshPipeline.stormSetupActivityRefreshKey == locationSession.currentContext?.refreshKey,
             stormSetupAttemptResult: refreshPipeline.stormSetupRefreshKey == locationSession.currentContext?.refreshKey
                 ? refreshPipeline.stormSetupAttemptResult : nil,
             showsOfflineToken: runtimeConnectivityState.isOffline,

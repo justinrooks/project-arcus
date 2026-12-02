@@ -94,7 +94,7 @@ struct SummaryAwarenessPanelTests {
                 }
                 var resolution = SummaryResolutionState()
                 if name == "resolving" {
-                    resolution.begin(task: .finalizing, sections: [.stormRisk, .severeRisk, .fireRisk])
+                    resolution.resolvingSections = [.stormRisk, .severeRisk, .fireRisk]
                 }
                 let alerts = ["warning", "flood-warning", "watch", "accessibility"].contains(name) ? [makeAlert(
                     title: name == "flood-warning" ? "Flash Flood Warning" : (name == "watch" ? "Tornado Watch" : "Tornado Warning"),

@@ -417,7 +417,7 @@ struct SummaryView: View {
             SummaryStatus(
                 statusText: statusText,
                 weather: weather,
-                resolutionState: resolutionState,
+                isWeatherActive: resolutionState.showsActivity(.conditions),
                 todayContentState: todayContentState,
                 showsOfflineToken: showsOfflineToken,
                 isLocationUnavailable: isLocationUnavailable,
@@ -472,6 +472,14 @@ struct SummaryView: View {
                     .padding(.vertical, 8)
                     .contentShape(Rectangle())
                     .accessibilityIdentifier("summary-storm-setup-card")
+                    .overlay(alignment: .topTrailing) {
+                        TodayActivityDot(
+                            isActive: isStormSetupRefreshInFlight && !showsOfflineToken && !isLocationUnavailable,
+                            accessibilityLabel: "Refreshing Storm Setup"
+                        )
+                        .padding(.trailing, 38)
+                        .padding(.top, 30)
+                    }
                     .transition(.opacity)
                 }
             }
@@ -521,9 +529,16 @@ struct SummaryView: View {
 
         VStack(alignment: .leading, spacing: 8) {
             headerLayout {
-                Label("Local Alerts", systemImage: "exclamationmark.triangle.fill")
-                    .todaySectionLabel()
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Label("Local Alerts", systemImage: "exclamationmark.triangle.fill")
+                        .todaySectionLabel()
+                        .fixedSize(horizontal: false, vertical: true)
+                    TodayActivityDot(
+                        isActive: resolutionState.showsActivity(.alerts) && !showsOfflineToken
+                            && (localAlertsPresentationState == .alerts || localAlertsPresentationState == .empty),
+                        accessibilityLabel: "Checking local alerts"
+                    )
+                }
 
                 if !dynamicTypeSize.isAccessibilitySize {
                     Spacer(minLength: 12)

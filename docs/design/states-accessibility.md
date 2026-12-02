@@ -338,7 +338,9 @@ When accepted content exists and a routine refresh is underway:
 - Avoid unnecessary status badges.
 - Avoid re-entering content transitions.
 
-A routine update check should normally be visually quiet.
+Today shows a neutral Breathe dot only when admitted work for an eligible section lasts at least 400 ms. The dot uses a 2.5-second cycle and a 200 ms fade in its reserved space. Offscreen sections show activity on arrival only if the work is still running. Reduce Motion uses a static dot with the same section-specific accessibility label. Routine activity and completion do not trigger accessibility announcements.
+
+One indicator serves a shared lane, at the anchor defined in [Today](today.md#refresh-activity). Keep accepted content visually settled. A dot communicates ongoing work. Accepted results and meaningful failures follow their own presentation rules.
 
 ## Unchanged Information
 
@@ -385,9 +387,7 @@ When valid accepted information exists:
 - Avoid a full-screen resolving transition.
 - Preserve interaction when safe and appropriate.
 
-During a cached Today refresh, visible progress belongs in the established subordinate header/status area. Keep accepted content visible and progress visually secondary. Do not add custom floating progress overlays over weather content, obscure the accepted awareness picture, or introduce unnecessary refresh animation.
-
-The existing native pull-to-refresh progress indicator remains appropriate. [Brand and Voice](../brand/brand-and-voice.md) owns the exact status wording.
+Today uses the native pull-to-refresh indicator for the manual action. Section-local activity follows actual running work. The Current Conditions header shows meaningful status such as a saved-conditions failure when applicable. VoiceOver receives explicit manual completion and failure announcements. [Brand and Voice](../brand/brand-and-voice.md) owns status wording.
 
 ## Successful Refresh
 
