@@ -13,6 +13,7 @@ extension HomeView {
         let stormRisk: StormRiskLevel?
         let severeRisk: SevereWeatherThreat?
         let fireRisk: FireRiskLevel?
+        let hasAcceptedLocation: Bool
         let weather: SummaryWeather?
         let airQuality: AirQualityCurrentResponse?
         let mesos: [MdDTO]
@@ -42,8 +43,20 @@ extension HomeView {
             pipelineStormSetupCurrentResponse: StormSetupCurrentResponse?,
             stormSetupRefreshKey: LocationContext.RefreshKey?,
             isUITestStaticMode: Bool,
-            now: Date
+            now: Date,
+            acceptedLocation: LocationSnapshot? = nil,
+            fire: HomeVisibleRevision.Fire = .legacy
         ) {
+            func appliesToAcceptedLocation(_ h3Cell: Int64) -> Bool {
+                acceptedLocation?.h3Cell.map { $0 == h3Cell } ?? true
+            }
+            // Movement is known before regional context finishes resolving.
+            let visibleRevision = visibleRevision.flatMap { revision in
+                appliesToAcceptedLocation(revision.core.h3Cell) ? revision : nil
+            }
+            let currentContext = currentContext.flatMap { context in
+                appliesToAcceptedLocation(context.h3Cell) ? context : nil
+            }
             let projection = visibleRevision?.core
             let currentRefreshKey = currentContext?.refreshKey
             let isResolved = currentRefreshKey == resolvedLocationScopedRefreshKey && currentRefreshKey != nil
@@ -58,19 +71,27 @@ extension HomeView {
             )
 
             self.projection = projection
-            var displaySnapshot = projection?.locationSnapshot
-            if var accepted = displaySnapshot, let observed = currentContext?.snapshot,
-               accepted.h3Cell == observed.h3Cell, accepted.timestamp == observed.timestamp,
-               accepted.coordinates.latitude == observed.coordinates.latitude,
-               accepted.coordinates.longitude == observed.coordinates.longitude,
-               observed.placemarkSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-                accepted.placemarkSummary = observed.placemarkSummary
-                displaySnapshot = accepted
-            }
-            self.locationSnapshot = displaySnapshot ?? (isUITestStaticMode ? pipelineSnap : nil)
+            self.hasAcceptedLocation = acceptedLocation != nil
             let acceptedDisplay = visibleRevision?.locationDisplay ?? projection
             let acceptedName = acceptedDisplay?.placemarkSummary
-            if let projection, let currentContext,
+            var displaySnapshot = acceptedLocation ?? projection?.locationSnapshot
+            if let point = displaySnapshot {
+                let displayCandidates = [currentContext?.snapshot, acceptedDisplay?.locationSnapshot]
+                let matchingName = displayCandidates.compactMap { candidate -> String? in
+                    guard let candidate, point.h3Cell == candidate.h3Cell, point.timestamp == candidate.timestamp,
+                          point.coordinates.latitude == candidate.coordinates.latitude,
+                          point.coordinates.longitude == candidate.coordinates.longitude,
+                          let name = candidate.placemarkSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !name.isEmpty else { return nil }
+                    return name
+                }.first
+                if let matchingName { displaySnapshot?.placemarkSummary = matchingName }
+            }
+            self.locationSnapshot = displaySnapshot ?? (isUITestStaticMode ? pipelineSnap : nil)
+            if acceptedLocation != nil {
+                let name = displaySnapshot?.placemarkSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+                locationDisplayName = name?.isEmpty == false ? name : "Current location"
+            } else if let projection, let currentContext,
                HomeProjection.projectionKey(for: currentContext) == projection.projectionKey,
                currentContext.snapshot.timestamp >= (visibleRevision?.locationDisplay?.locationTimestamp ?? projection.locationTimestamp) {
                 // The current observation is authoritative even before its weather is accepted.
@@ -85,7 +106,12 @@ extension HomeView {
             }
             self.stormRisk = visibleRevision?.stormRisk ?? (isUITestStaticMode ? pipelineStormRisk : nil)
             self.severeRisk = visibleRevision?.severeRisk ?? (isUITestStaticMode ? pipelineSevereRisk : nil)
-            self.fireRisk = visibleRevision?.fireRisk ?? (isUITestStaticMode ? pipelineFireRisk : nil)
+            switch fire {
+            case .legacy:
+                self.fireRisk = visibleRevision?.fireRisk ?? (isUITestStaticMode ? pipelineFireRisk : nil)
+            case .point(let assessment):
+                self.fireRisk = assessment?.risk
+            }
             self.weather = visibleRevision?.weather ?? (isUITestStaticMode ? pipelineWeather : nil)
             self.airQuality = visibleRevision?.airQuality ?? (isUITestStaticMode ? pipelineAirQuality : nil)
             self.mesos = isUITestStaticMode && !pipelineMesos.isEmpty
@@ -106,7 +132,9 @@ extension HomeView {
             self.locationTimeZone = HomeView.resolveLocationTimeZone(
                 selectedProjection: projection,
                 currentContext: currentContext,
-                newestStartupProjection: newestStartupProjection
+                newestStartupProjection: newestStartupProjection.flatMap {
+                    appliesToAcceptedLocation($0.h3Cell) ? $0 : nil
+                }
             )
             self.isCurrentContextResolvedInPipeline = isResolved
             self.isCurrentContextCommittedAlertSnapshot = currentAlertsAreCommitted

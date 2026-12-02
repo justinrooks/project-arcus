@@ -36,6 +36,8 @@ struct HomeView: View {
 
     @Query(sort: [SortDescriptor(\ConvectiveOutlook.published, order: .reverse)])
     private var cachedOutlooks: [ConvectiveOutlook]
+    @Query private var fireProjections: [HomeFireProjection]
+    @Query private var acceptedFireSources: [SPCAcceptedFire]
 
     private let logger = Logger.appHomeRefresh
     private let locationReliabilityLogger = Logger.uiLocationReliability
@@ -51,6 +53,7 @@ struct HomeView: View {
     @State private var locationReliabilityRailQualifyingDay: String?
     @State private var locationReliabilityRailLastEligibilityReason: LocationReliabilitySummaryRailEligibilityReason?
     @State private var showsLocationReliabilitySheet: Bool = false
+    @State private var fireExpiryTick: Date?
     private var isUITestStaticMode: Bool {
         ProcessInfo.processInfo.environment["UI_TESTS_STATIC_HOME"] == "1"
     }
@@ -72,17 +75,33 @@ struct HomeView: View {
     }
 
     private var homeProjectionObservation: some View {
-        HomeProjectionObservation(
+        let now = max(.now, fireExpiryTick ?? .distantPast)
+        let point = locationSession.acceptedCurrentPoint(at: now)
+        let fireSource = acceptedFireSources.count == 1 ? acceptedFireSources.first : nil
+        let usesLegacyFire = isUITestStaticMode || isPreviewMode
+        let acceptedLocation = usesLegacyFire ? nil : locationSession.acceptedLocationForPresentation
+        let fire = usesLegacyFire ? .legacy : HomeVisibleRevision.Fire.current(
+            fireProjections.count == 1 ? fireProjections.first?.record : nil,
+            point: point, source: fireSource, at: now
+        )
+        let fireDeadline = [locationSession.acceptedPointExpiresAt, fireSource?.expires]
+            .compactMap { $0 }
+            .filter { $0 > now }
+            .min()
+        return HomeProjectionObservation(
             projectionKey: currentProjectionKey,
-            acceptedPointH3Cell: locationSession.acceptedCurrentPoint(at: .now)?.h3Cell
+            acceptedPointH3Cell: acceptedLocation?.h3Cell ?? point?.h3Cell,
+            allowsLegacyFirePromotion: usesLegacyFire
         ) { visibleRevision, startup in
             let presentation = Self.presentationSnapshot(
-                now: Date(),
+                now: now,
                 visibleRevision: visibleRevision,
                 startupProjection: startup,
                 currentContext: locationSession.currentContext,
                 pipeline: refreshPipeline,
-                isUITestStaticMode: isUITestStaticMode
+                isUITestStaticMode: isUITestStaticMode,
+                acceptedLocation: acceptedLocation,
+                fire: fire
             )
             let readinessState = readinessState(presentation: presentation)
             let todayContentState = todayContentState(
@@ -112,6 +131,13 @@ struct HomeView: View {
                 cancelPendingReviewRequest()
             }
         }
+        .task(id: fireDeadline) {
+            guard let fireDeadline else { return }
+            do {
+                try await Task.sleep(for: .seconds(max(0, fireDeadline.timeIntervalSinceNow)))
+                fireExpiryTick = fireDeadline
+            } catch { /* A new point or source replaces this deadline. */ }
+        }
         .onChange(of: refreshPipeline.manualRefreshAccessibilityEvent) { _, event in
             guard let event else { return }
             AccessibilityNotification.Announcement(event.message).post()
@@ -136,7 +162,9 @@ struct HomeView: View {
         startupProjection: HomeProjectionRecord?,
         currentContext: LocationContext?,
         pipeline: HomeRefreshPipeline,
-        isUITestStaticMode: Bool
+        isUITestStaticMode: Bool,
+        acceptedLocation: LocationSnapshot? = nil,
+        fire: HomeVisibleRevision.Fire = .legacy
     ) -> HomePresentationSnapshot {
         // Production presents accepted revisions; avoid observing discarded static-test payloads.
         HomePresentationSnapshot(
@@ -157,7 +185,9 @@ struct HomeView: View {
             pipelineStormSetupCurrentResponse: isUITestStaticMode ? pipeline.stormSetupCurrentResponse : nil,
             stormSetupRefreshKey: isUITestStaticMode ? pipeline.stormSetupRefreshKey : nil,
             isUITestStaticMode: isUITestStaticMode,
-            now: now
+            now: now,
+            acceptedLocation: acceptedLocation,
+            fire: fire
         )
     }
 
@@ -245,7 +275,7 @@ struct HomeView: View {
     ) -> TodayContentState {
         TodayContentState.from(
             readinessState: readinessState,
-            hasCachedContent: presentation.projection != nil,
+            hasCachedContent: presentation.projection != nil || presentation.fireRisk != nil,
             hasLiveContent: (presentation.projection == nil && presentation.isCurrentContextResolvedInPipeline) || (
                 isUITestStaticMode && (
                     !refreshPipeline.mesos.isEmpty ||
@@ -275,7 +305,8 @@ struct HomeView: View {
             hasResolvedLocalData: currentContextRefreshKey == refreshPipeline.lastResolvedLocationScopedRefreshKey,
             stormRisk: presentation.stormRisk,
             severeRisk: presentation.severeRisk,
-            fireRisk: presentation.fireRisk
+            fireRisk: presentation.fireRisk,
+            hasAcceptedLocation: presentation.hasAcceptedLocation
         )
     }
 
@@ -711,15 +742,18 @@ struct HomeProjectionObservation: View {
 
     private let projectionKey: String?
     private let acceptedPointH3Cell: Int64?
+    private let allowsLegacyFirePromotion: Bool
     private let content: (HomeVisibleRevision?, HomeProjectionRecord?) -> AnyView
 
     init<Content: View>(
         projectionKey: String?,
         acceptedPointH3Cell: Int64? = nil,
+        allowsLegacyFirePromotion: Bool = true,
         @ViewBuilder content: @escaping (HomeVisibleRevision?, HomeProjectionRecord?) -> Content
     ) {
         self.projectionKey = projectionKey
         self.acceptedPointH3Cell = acceptedPointH3Cell
+        self.allowsLegacyFirePromotion = allowsLegacyFirePromotion
         self.content = { revision, startup in
             AnyView(content(revision, startup))
         }
@@ -745,6 +779,7 @@ struct HomeProjectionObservation: View {
             observed: projectionKey == nil ? snapshot.latestObserved : snapshot.current,
             projectionKey: projectionKey ?? snapshot.latestObserved?.projectionKey,
             allowsAlertOnlyPresentation: projectionKey != nil,
+            allowsLegacyFirePromotion: allowsLegacyFirePromotion,
             acceptedPointH3Cell: acceptedPointH3Cell
         )
     }

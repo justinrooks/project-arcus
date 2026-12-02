@@ -76,7 +76,8 @@ extension HomeView {
         hasResolvedLocalData: Bool,
         stormRisk: StormRiskLevel?,
         severeRisk: SevereWeatherThreat?,
-        fireRisk: FireRiskLevel?
+        fireRisk: FireRiskLevel?,
+        hasAcceptedLocation: Bool = false
     ) -> SummaryReadinessState {
         switch startupState {
         case .idle, .requestingAuthorization, .acquiringLocation:
@@ -84,7 +85,7 @@ extension HomeView {
         case .resolvingContext:
             return SummaryReadinessState.resolvingLocalContext
         case .failed:
-            return SummaryReadinessState.locationUnavailable
+            return hasAcceptedLocation ? .loadingLocalData : .locationUnavailable
         case .ready:
             if hasContext == false {
                 return SummaryReadinessState.loadingLocation

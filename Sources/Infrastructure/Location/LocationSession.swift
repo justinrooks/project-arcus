@@ -23,7 +23,7 @@ enum LocationStartupState: Equatable {
 @MainActor
 @Observable
 final class LocationSession: Sendable {
-    private static let foregroundMaximumAcceptedLocationAge: TimeInterval = 5 * 60
+    static let foregroundMaximumAcceptedLocationAge: TimeInterval = 5 * 60
 
     private var isUITestStaticHome: Bool {
         ProcessInfo.processInfo.environment["UI_TESTS_STATIC_HOME"] == "1"
@@ -152,6 +152,11 @@ final class LocationSession: Sendable {
         return acceptedPoint(currentSnapshot, at: time)
     }
 
+    /// A fix can still identify the user's last accepted location after its assessment window closes.
+    var acceptedLocationForPresentation: LocationSnapshot? {
+        usableLocation(currentSnapshot)
+    }
+
     func foregroundFireObservation(in scenePhase: ScenePhase, at time: Date) -> LocationSnapshot? {
         guard scenePhase == .active, var observation = acceptedCurrentPoint(at: time) else { return nil }
         observation.placemarkSummary = nil
@@ -159,10 +164,15 @@ final class LocationSession: Sendable {
     }
 
     private func acceptedPoint(_ snapshot: LocationSnapshot?, at time: Date) -> LocationSnapshot? {
-        guard let snapshot, authorizationStatus.isLocationAuthorized, acceptsPrecisionEvidence(snapshot),
-              snapshot.h3Cell != nil,
+        guard let snapshot = usableLocation(snapshot),
               max(0, time.timeIntervalSince(snapshot.timestamp)) <= Self.foregroundMaximumAcceptedLocationAge
         else { return nil }
+        return snapshot
+    }
+
+    private func usableLocation(_ snapshot: LocationSnapshot?) -> LocationSnapshot? {
+        guard let snapshot, authorizationStatus.isLocationAuthorized, acceptsPrecisionEvidence(snapshot),
+              snapshot.h3Cell != nil else { return nil }
         return snapshot
     }
 
@@ -181,6 +191,8 @@ final class LocationSession: Sendable {
         else { return nil }
         return fallback
     }
+
+    var fireObservationAuthority: LocationObservationAuthority? { locationClient.observationAuthority }
 
     var acceptedPointExpiresAt: Date? {
         currentSnapshot?.timestamp.addingTimeInterval(Self.foregroundMaximumAcceptedLocationAge)

@@ -67,12 +67,43 @@ typealias LocationSink = @Sendable (LocationUpdate) async -> LocationAcceptance
 struct LocationClient: Sendable {
     let snapshot: @Sendable () async -> LocationSnapshot?
     let updates: @Sendable () async-> AsyncStream<LocationSnapshot>
+    let observationAuthority: LocationObservationAuthority?
+
+    init(
+        snapshot: @escaping @Sendable () async -> LocationSnapshot?,
+        updates: @escaping @Sendable () async -> AsyncStream<LocationSnapshot>,
+        observationAuthority: LocationObservationAuthority? = nil
+    ) {
+        self.snapshot = snapshot
+        self.updates = updates
+        self.observationAuthority = observationAuthority
+    }
+}
+
+/// Serializes accepting an observation with a dependent synchronous commit.
+final class LocationObservationAuthority: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: LocationSnapshot?
+
+    init(_ latest: LocationSnapshot?) {
+        self.latest = latest
+    }
+
+    fileprivate func accept(_ snapshot: LocationSnapshot) {
+        lock.withLock { latest = snapshot }
+    }
+
+    func withLatest<T>(_ body: (LocationSnapshot?) throws -> T) rethrows -> T {
+        try lock.withLock { try body(latest) }
+    }
 }
 
 func makeLocationClient(provider: LocationProvider) -> LocationClient {
     .init(
         snapshot: { await provider.snapshot() },
-        updates: { await provider.updates() })
+        updates: { await provider.updates() },
+        observationAuthority: provider.observationAuthority
+    )
 }
 
 // MARK: LocationProvider Actor
@@ -80,7 +111,8 @@ func makeLocationClient(provider: LocationProvider) -> LocationClient {
 actor LocationProvider {
     private static let cachedSnapshotMaxAge: TimeInterval = 60 * 60
 
-    private var lastSnapshot: LocationSnapshot?
+    nonisolated let observationAuthority: LocationObservationAuthority
+    private var lastSnapshot: LocationSnapshot? { observationAuthority.withLatest { $0 } }
     private var continuations: [UUID: AsyncStream<LocationSnapshot>.Continuation] = [:]
 
     private var placemarkWork: (id: UUID, observation: LocationSnapshot, task: Task<String, Error>)?
@@ -109,7 +141,9 @@ actor LocationProvider {
         self.hasher = hasher
         self.snapshotCache = snapshotCache
         self.nowProvider = nowProvider
-        lastSnapshot = Self.restoredSnapshotIfFresh(snapshotCache.load(), hasher: hasher, nowProvider: nowProvider)
+        observationAuthority = LocationObservationAuthority(
+            Self.restoredSnapshotIfFresh(snapshotCache.load(), hasher: hasher, nowProvider: nowProvider)
+        )
     }
 
     func snapshot() async -> LocationSnapshot? { lastSnapshot }
@@ -309,7 +343,7 @@ actor LocationProvider {
     
     // MARK: Helpers
     private func saveAndYieldSnapshot(_ snap: LocationSnapshot, reason: String) {
-        lastSnapshot = snap
+        observationAuthority.accept(snap)
         snapshotCache.save(snap)
         logger.debug(
             "Saved location snapshot reason=\(reason, privacy: .public) hasPlacemark=\((snap.placemarkSummary != nil), privacy: .public) hasH3=\((snap.h3Cell != nil), privacy: .public)"
