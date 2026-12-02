@@ -84,7 +84,7 @@ extension SpcProvider: SpcSyncing {
             let attemptedAt = now()
             await record(failure: .cancelled, feedID: "spc.map.convective", now: attemptedAt)
             await record(failure: .cancelled, feedID: "spc.map.fire", now: attemptedAt)
-            let stagedBatch = await stageMapProducts(now: now)
+            let stagedBatch = await stageMapProducts(now: now, revalidatingFire: revalidatingFire)
             mapSyncOutcome = await persistStagedMapProducts(stagedBatch, now: now, revalidatingFire: revalidatingFire)
         }
         // Retry each failed future day without fetching or republishing accepted current domains.
@@ -518,7 +518,7 @@ extension SpcProvider: SpcSyncing {
         }
     }
 
-    private func stageMapProducts(now: @Sendable () -> Date) async -> StagedSpcMapProductBatch {
+    private func stageMapProducts(now: @Sendable () -> Date, revalidatingFire: Bool) async -> StagedSpcMapProductBatch {
         let logger = self.logger
         let client = self.client
         let fireEvaluationTime = now()
@@ -536,7 +536,8 @@ extension SpcProvider: SpcSyncing {
                 active += 1
                 group.addTask {
                     let staged = await self.fetchStagedMapProduct(
-                        product: product, client: client, fireEvaluationTime: fireEvaluationTime
+                        product: product, client: client, fireEvaluationTime: fireEvaluationTime,
+                        requiresRevalidation: revalidatingFire && product == .fireRH
                     )
                     return (product, staged)
                 }
@@ -761,10 +762,15 @@ extension SpcProvider: SpcSyncing {
     private func fetchStagedMapProduct(
         product: GeoJSONProduct,
         client: any SpcClient,
-        fireEvaluationTime: Date
+        fireEvaluationTime: Date,
+        requiresRevalidation: Bool
     ) async -> StagedSpcMapProduct {
         do {
-            let response = try await client.fetchGeoJsonResponse(for: product)
+            let response = if requiresRevalidation {
+                try await client.fetchRevalidatedFireResponse()
+            } else {
+                try await client.fetchGeoJsonResponse(for: product)
+            }
             guard let data = response.data else { throw SpcError.missingData }
             guard let decoded: GeoJSONFeatureCollection = JsonParser.decode(from: data) else {
                 return StagedSpcMapProduct(
