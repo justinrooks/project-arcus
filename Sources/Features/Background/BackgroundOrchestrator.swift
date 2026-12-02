@@ -46,6 +46,8 @@ protocol NotificationSettingsProviding: Sendable {
 }
 
 actor BackgroundOrchestrator {
+    typealias MorningFireAssessment = @Sendable (LocationSnapshot) async -> HomeFireProjectionRecord?
+
     typealias WinterAssessmentLoader = @Sendable (
         Date, @Sendable (WSSIAcceptedAssessment?) -> Void
     ) async -> Void
@@ -66,6 +68,7 @@ actor BackgroundOrchestrator {
     private let cadence: CadencePolicy
     private let notificationSettingsProvider: NotificationSettingsProviding
     private let pendingUploadDrainer: any PendingLocationUploadDraining
+    private let morningFireAssessment: MorningFireAssessment
     private let winterAssessmentSource: WinterAssessmentSource?
     private let morningNow: @Sendable () -> Date
     private let executionContextFactory: @Sendable (ContinuousClock.Instant) -> BackgroundRefreshExecutionContext
@@ -85,6 +88,7 @@ actor BackgroundOrchestrator {
         cadence: CadencePolicy,
         notificationSettingsProvider: NotificationSettingsProviding,
         pendingUploadDrainer: any PendingLocationUploadDraining,
+        morningFireAssessment: @escaping MorningFireAssessment = { _ in nil },
         winterAssessmentSource: WinterAssessmentSource? = nil,
         morningNow: @escaping @Sendable () -> Date = { .now },
         executionContextFactory: @escaping @Sendable (ContinuousClock.Instant) -> BackgroundRefreshExecutionContext = {
@@ -103,6 +107,7 @@ actor BackgroundOrchestrator {
         self.riskChangeEngine = riskChangeEngine
         self.notificationSettingsProvider = notificationSettingsProvider
         self.pendingUploadDrainer = pendingUploadDrainer
+        self.morningFireAssessment = morningFireAssessment
         self.winterAssessmentSource = winterAssessmentSource
         self.morningNow = morningNow
         self.executionContextFactory = executionContextFactory
@@ -305,6 +310,7 @@ actor BackgroundOrchestrator {
         let morningEngine = morningEngine
         let mesoEngine = mesoEngine
         let riskChangeEngine = riskChangeEngine
+        let morningFireAssessment = morningFireAssessment
         let winterAssessmentSource = winterAssessmentSource
         let morningNow = morningNow
         let cadence = cadence
@@ -334,7 +340,8 @@ actor BackgroundOrchestrator {
                     defer { winterRead?.cancel() }
 
                     @Sendable func authorizeMorningDelivery(
-                        _ impact: MorningContext.WinterImpact?, at location: WSSIAcceptedAssessment.Location?
+                        _ impact: MorningContext.WinterImpact?, at location: WSSIAcceptedAssessment.Location?,
+                        includeSPC: Bool = false
                     ) async -> MorningEngine.DeliveryAuthorization? {
                         let matchesWinterLocation = if impact != nil, let winterAssessmentSource, let location {
                             await winterAssessmentSource.currentLocation() == location
@@ -343,7 +350,10 @@ actor BackgroundOrchestrator {
                         }
                         let latest = await notificationSettingsProvider.current()
                         guard latest.morningSummariesEnabled, clock.now < workDeadline else { return nil }
-                        return .init(time: morningNow(), includeWinter: matchesWinterLocation && latest.winterImpactsEnabled)
+                        return .init(
+                            time: morningNow(), includeWinter: matchesWinterLocation && latest.winterImpactsEnabled,
+                            includeSPC: includeSPC
+                        )
                     }
 
                     func attemptWinterOnly(at locationSnapshot: LocationSnapshot?) async throws -> Bool {
@@ -455,7 +465,7 @@ actor BackgroundOrchestrator {
                     var didRiskChangeNotify = false
                     var noNotifyReasons: [String] = []
                     let issue = snapshot.latestOutlook?.published
-                    let stormRisk = snapshot.severeRisk != nil && snapshot.fireRisk != nil ? snapshot.stormRisk : nil
+                    let cadenceStormRisk = snapshot.severeRisk != nil && snapshot.fireRisk != nil ? snapshot.stormRisk : nil
                     let winterLocation = WSSIAcceptedAssessment.Location(locationSnapshot)
                     let readyWinter = preparedWinter.withLock { $0 }
                     let morningSettings = readyWinter == nil ? settings : await notificationSettingsProvider.current()
@@ -467,8 +477,16 @@ actor BackgroundOrchestrator {
                     } else {
                         nil
                     }
+                    let fire = if morningSettings.morningSummariesEnabled,
+                                  snapshot.stormRisk != nil, snapshot.severeRisk != nil {
+                        await morningFireAssessment(locationSnapshot)
+                    } else {
+                        nil as HomeFireProjectionRecord?
+                    }
+                    try Task.checkCancellation()
                     let now = morningNow()
-                    let hasSPC = stormRisk != nil && AmRangeLocalRule.acceptsSPC(issue: issue, at: now)
+                    let hasSPC = fire?.risk != nil && AmRangeLocalRule.acceptsSPC(issue: issue, at: now)
+                    let remainsEligibleForSPC = Mutex(hasSPC)
                     // A projection can independently acknowledge a risk transition even when the SPC summary is absent.
                     let morningRiskChange = morningSettings.riskChangeNotificationsEnabled ? snapshot.riskProfileChange : nil
 
@@ -482,16 +500,25 @@ actor BackgroundOrchestrator {
                                 quietHours: nil,
                                 stormRisk: hasSPC ? snapshot.stormRisk : nil,
                                 severeRisk: hasSPC ? snapshot.severeRisk : nil,
-                                fireRisk: hasSPC ? snapshot.fireRisk : nil,
+                                fireRisk: hasSPC ? fire?.risk : nil,
                                 placeMark: locationSnapshot.placemarkSummary,
                                 riskProfileChange: morningRiskChange,
                                 acceptedWinterAssessment: acceptedWinter,
                                 currentWinterLocation: winterLocation,
                                 winterImpactsEnabled: morningSettings.winterImpactsEnabled
                             )
-                        ) { await authorizeMorningDelivery($0, at: winterLocation) }
+                        ) { impact in
+                            let stillApplies = if hasSPC, let fire {
+                                await morningFireAssessment(fire.observation) == fire
+                            } else {
+                                false
+                            }
+                            remainsEligibleForSPC.withLock { $0 = stillApplies }
+                            return await authorizeMorningDelivery(impact, at: winterLocation, includeSPC: stillApplies)
+                        }
                     }
-                    if hasSPC || acceptedWinter != nil { winterRead?.cancel() }
+                    let spcRemainsEligible = remainsEligibleForSPC.withLock { $0 }
+                    if spcRemainsEligible || acceptedWinter != nil { winterRead?.cancel() }
 
                     let coalescedCurrentRiskChange = didMorningNotify && morningRiskChange != nil
                     if coalescedCurrentRiskChange, let riskProfileChange = morningRiskChange {
@@ -543,7 +570,7 @@ actor BackgroundOrchestrator {
 
                     // A later local assessment can still supply a winter-only summary. Independent
                     // notifications have already had their delivery opportunity in this grant.
-                    if !hasSPC, acceptedWinter == nil {
+                    if !spcRemainsEligible, acceptedWinter == nil {
                         didMorningNotify = try await attemptWinterOnly(at: locationSnapshot)
                     }
                     if !didMorningNotify {
@@ -553,7 +580,7 @@ actor BackgroundOrchestrator {
                     }
                     try Task.checkCancellation()
 
-                    let cadenceResult = stormRisk.map {
+                    let cadenceResult = cadenceStormRisk.map {
                         cadence.decide(for: .init(categorical: $0, inMeso: inMeso, inAlert: inAlert))
                     } ?? .init(cadence: .short, reason: "Incomplete location-scoped SPC snapshot")
                     let didNotify = didMorningNotify || didMesoNotify || didRiskChangeNotify

@@ -907,12 +907,27 @@ actor HomeProjectionStore {
     }
 
     func currentFireProjection(for observation: LocationSnapshot) async throws -> HomeFireProjectionRecord? {
+        try currentFireProjection(for: observation, observationAuthority: nil)
+    }
+
+    func currentFireProjection(
+        for observation: LocationSnapshot, observationAuthority: LocationObservationAuthority?,
+        now: @Sendable () -> Date = Date.init
+    ) throws -> HomeFireProjectionRecord? {
         try SpcMapBatchPersistenceRepo.fireCommitLock.withLock {
-            let context = ModelContext(modelContainer)
-            let projections = try context.fetch(FetchDescriptor<HomeFireProjection>())
-            guard projections.count == 1, let record = projections.first?.record else { return nil }
-            let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context)
-            return record.applies(to: observation, source: source, at: .now) ? record : nil
+            func read(ifLatest latest: LocationSnapshot?) throws -> HomeFireProjectionRecord? {
+                if let latest, latest.timestamp >= observation.timestamp,
+                   !latest.hasSameObservation(as: observation) { return nil }
+                let context = ModelContext(modelContainer)
+                let projections = try context.fetch(FetchDescriptor<HomeFireProjection>())
+                guard projections.count == 1, let record = projections.first?.record else { return nil }
+                let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context)
+                return record.applies(to: observation, source: source, at: now()) ? record : nil
+            }
+            if let observationAuthority {
+                return try observationAuthority.withLatest { try read(ifLatest: $0) }
+            }
+            return try read(ifLatest: nil)
         }
     }
 
@@ -1085,9 +1100,8 @@ actor HomeProjectionStore {
                 previousFireRisk = previousProfile.fireRisk
                 eligibleDimensions.append(.fire)
             }
-            if reprojectsRetainedDay1Risk, let day1Risk {
-                // Carry the original source acceptance time into the new local assessment.
-                projection.lastSlowProductsLoadAt = day1Risk.acceptedAt
+            if let day1Risk {
+                projection.lastSlowProductsLoadAt = reprojectsRetainedDay1Risk ? day1Risk.acceptedAt : loadedAt
             } else if updatesConvective && updatesFire {
                 projection.lastSlowProductsLoadAt = loadedAt
             }

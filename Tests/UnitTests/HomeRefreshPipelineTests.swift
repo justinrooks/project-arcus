@@ -5124,6 +5124,61 @@ struct HomeRefreshPipelineTests {
         )))
     }
 
+    @Test("A new Day 1 revision promotes visible convective risk with unavailable Fire and retained weather")
+    func newDay1RevisionPromotesIndependentlyOfFire() async throws {
+        let container = try fireAssessmentContainer()
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date()
+        let context = makeContext(latitude: 51, longitude: -104.5, timestamp: now.timeIntervalSince1970 - 2)
+        let store = HomeProjectionStore(modelContainer: container)
+        let prior = try await store.commitCore(
+            .init(weather: .some(sampleWeather()), slowProducts: (.enhanced, .tornado(probability: 0.15), nil)),
+            for: context, loadedAt: now - 600
+        ).record
+        let visibleBefore = try #require(HomeVisibleRevision.derive(
+            previous: nil, observed: prior, projectionKey: prior.projectionKey, allowsLegacyFirePromotion: false
+        ))
+        let provider = makeConvectiveMovementProviders(
+            container: container, now: now, feedStateStore: FeedStateStore(directoryURL: directory),
+            coherentUpcoming: true
+        ).effective
+        let alerts = FakeAlertProvider(activeAlerts: [])
+        let publications = PipelinePublicationRecorder()
+        let executor = HomeIngestionExecutor(environment: .init(
+            logger: .appHomeRefresh, spcSync: provider, arcusAlertSync: alerts,
+            weatherClient: FakeWeatherClient(result: .failure),
+            locationSession: FakeLocationSession(currentContext: context, preparedContext: context),
+            snapshotStore: HomeSnapshotStore(
+                spcRisk: provider, spcOutlook: provider, arcusAlerts: alerts, arcusMesos: StubHomeMesoQuery()
+            ),
+            projectionStore: store, widgetSnapshotRefresher: nil, fireRiskRepo: FireRiskRepo(modelContainer: container)
+        ))
+        _ = try await executor.run(
+            plan: .init(request: .init(trigger: .manualRefresh, locationContext: context)),
+            progress: .init(markHotAlertsCompleted: {}, report: { _ in }, publish: { await publications.append($0) })
+        )
+
+        let fire = try await store.currentFireProjection(for: context.snapshot)
+        #expect(fire?.risk == nil)
+        let persisted = try #require(await store.projection(for: context))
+        #expect(persisted.stormRisk == .allClear)
+        #expect(persisted.severeRisk == .allClear)
+        #expect(persisted.lastWeatherLoadAt == prior.lastWeatherLoadAt)
+        #expect(persisted.weather == prior.weather)
+        let timestamp = try #require(persisted.lastSlowProductsLoadAt)
+        #expect(timestamp > (prior.lastSlowProductsLoadAt ?? .distantPast))
+        let publication = try #require(await publications.firstCore())
+        #expect(publication.hasAcceptedCoreSnapshot)
+        let visibleAfter = try #require(HomeVisibleRevision.derive(
+            previous: visibleBefore, observed: persisted, projectionKey: prior.projectionKey,
+            allowsLegacyFirePromotion: false
+        ))
+        #expect(visibleAfter.stormRisk == .allClear)
+        #expect(visibleAfter.severeRisk == .allClear)
+        #expect(visibleAfter.weather == visibleBefore.weather)
+    }
+
     @Test("movement reprojects effective convective risk for deferred and rejected replacements", arguments: [false, true])
     func slowProductRefresh_reprojectsEffectiveConvectiveRiskAtNewLocation(coherentUpcoming: Bool) async throws {
         let container = try TestStore.container(

@@ -618,6 +618,15 @@ final class Dependencies: Sendable {
             cadence: cadencePolicy,
             notificationSettingsProvider: notificationSettingsProvider,
             pendingUploadDrainer: locationUploadCoordinator,
+            morningFireAssessment: { observation in
+                guard let current = await locationSession.fireObservation(
+                    fallback: observation, allowsScheduledReuse: true, requiresAlwaysAuthorization: false
+                ), current.hasSameObservation(as: observation) else { return nil }
+                let authority = await locationSession.fireObservationAuthority
+                return try? await homeProjectionStore.currentFireProjection(
+                    for: observation, observationAuthority: authority
+                )
+            },
             winterAssessmentSource: wssi.map { service in
                 .init(
                     load: { time, publish in publish(try? await service.assessment(at: time)) },
