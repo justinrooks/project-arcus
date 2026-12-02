@@ -132,7 +132,7 @@ final class SPCAcceptedFire {
 actor SpcMapBatchPersistenceRepo {
     // The Home store validates this revision and saves its projection without suspending under the same lock.
     static let day1CommitLock = NSLock()
-    private static let fireCommitLock = NSLock()
+    static let fireCommitLock = NSLock()
 
     static func acceptedDay1Revision(in context: ModelContext) throws -> SPCAcceptedDay1Convective? {
         var descriptor = FetchDescriptor<SPCAcceptedDay1Convective>()

@@ -10,6 +10,29 @@ import Foundation
 import OSLog
 import SwiftData
 
+struct FirePointAssessment: Sendable, Equatable {
+    /// Affirmative spatial coverage supplied by a caller with evidence for this Fire revision and point.
+    struct Coverage: Sendable, Equatable {
+        let revision: UUID
+        let point: Coordinate2D
+    }
+
+    enum Result: Sendable, Equatable {
+        case risk(FireRiskLevel)
+        case noMatchUnknownCoverage
+    }
+
+    let observation: LocationSnapshot
+    let evaluatedAt: Date
+    let revision: UUID
+    let source: SpcMapSourceIdentity
+    let acceptedAt: Date
+    let issued: Date?
+    let validFrom: Date?
+    let expires: Date?
+    let result: Result
+}
+
 @ModelActor
 actor FireRiskRepo {
     private let logger = Logger.reposFireRisk
@@ -25,32 +48,79 @@ actor FireRiskRepo {
     }
 
     /// Returns the strongest fire risk level whose polygon contains the given point, as of `date`.
-        func active(asOf date: Date = .init(), for point: CLLocationCoordinate2D) throws -> FireRiskLevel {
-            let pred = #Predicate<FireRisk> { date >= $0.valid && date <= $0.expires }
-            let risks = try modelContext.fetch(FetchDescriptor<FireRisk>(predicate: pred))
-            let latestRisks = latestIssuanceSlice(from: risks)
-    
-            // Sort by descending risk so we can early-exit on first hit.
-            let bySeverity = latestRisks.sorted { $0.riskLevel > $1.riskLevel }
-    
-            for risk in bySeverity {
-                for poly in risk.polygons {
-                    // Coarse bbox prefilter if available
-                    if let bbox = poly.bbox, bbox.contains(point) == false { continue }
+    func active(asOf date: Date = .init(), for point: CLLocationCoordinate2D) throws -> FireRiskLevel {
+        let pred = #Predicate<FireRisk> { date >= $0.valid && date <= $0.expires }
+        let risks = try modelContext.fetch(FetchDescriptor<FireRisk>(predicate: pred))
+        return Self.strongestLocalRisk(in: latestIssuanceSlice(from: risks), for: point)
+    }
 
-                    if poly.contains(point) {
-                        switch risk.riskLevel {
-                        case 5: return .elevated
-                        case 8: return .critical
-                        case 10: return .extreme
-                        default: return .clear
-                        }
+    /// Reads one accepted Fire revision locally. Nil means applicable evidence is unavailable.
+    /// Pass an accepting revision only during the qualified opportunity that accepted it.
+    func assess(
+        _ observation: LocationSnapshot, at time: Date, acceptingRevision: UUID? = nil,
+        coverage: FirePointAssessment.Coverage? = nil
+    ) throws -> FirePointAssessment? {
+        let point = observation.coordinates
+        guard CLLocationCoordinate2DIsValid(point), observation.timestamp <= time else { return nil }
+
+        // Read through a fresh context under the same lock as accepted replacement.
+        return try SpcMapBatchPersistenceRepo.fireCommitLock.withLock {
+            let context = ModelContext(modelContainer)
+            guard let revision = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context),
+                  revision.isEffective(at: time, acceptingRevision: acceptingRevision),
+                  let source = revision.source else { return nil }
+
+            let level: FireRiskLevel
+            if let issued = revision.issued, let valid = revision.valid, let expires = revision.expires {
+                let rows = try context.fetch(FetchDescriptor<FireRisk>(predicate: #Predicate {
+                    $0.issued == issued && $0.valid == valid && $0.expires == expires
+                }))
+                guard Set(rows.map(\.id)) == revision.geometryRowIDs,
+                      rows.count == revision.geometryRowIDs.count,
+                      rows.allSatisfy(Self.hasAcceptedGeometry) else { return nil }
+                level = Self.strongestLocalRisk(in: rows, for: point)
+            } else {
+                guard revision.issued == nil, revision.valid == nil, revision.expires == nil else { return nil }
+                level = .clear
+            }
+
+            let confirmed = coverage == .init(revision: revision.id, point: .init(point))
+            return FirePointAssessment(
+                observation: observation, evaluatedAt: time, revision: revision.id, source: source,
+                acceptedAt: revision.acceptedAt, issued: revision.issued, validFrom: revision.valid,
+                expires: revision.expires,
+                result: level != .clear || confirmed ? .risk(level) : .noMatchUnknownCoverage
+            )
+        }
+    }
+
+    private static func hasAcceptedGeometry(_ row: FireRisk) -> Bool {
+        guard row.product == "WindRH", [5, 8, 10].contains(row.riskLevel), !row.polygons.isEmpty else { return false }
+        return row.polygons.allSatisfy { polygon in
+            isClosedRing(polygon.coordinates) && polygon.interiorCoordinates.allSatisfy(isClosedRing)
+        }
+    }
+
+    private static func isClosedRing(_ ring: [Coordinate2D]) -> Bool {
+        ring.count >= 4 && ring.first == ring.last
+    }
+
+    private static func strongestLocalRisk(in rows: [FireRisk], for point: CLLocationCoordinate2D) -> FireRiskLevel {
+        for row in rows.sorted(by: { $0.riskLevel > $1.riskLevel }) {
+            for polygon in row.polygons {
+                if let bbox = polygon.bbox, !bbox.contains(point) { continue }
+                if polygon.contains(point) {
+                    switch row.riskLevel {
+                    case 5: return .elevated
+                    case 8: return .critical
+                    case 10: return .extreme
+                    default: return .clear
                     }
                 }
             }
-    
-            return .clear
         }
+        return .clear
+    }
 
     func getLatestMapData(asOf date: Date = .init()) throws -> [FireRiskDTO] {
         let pred = #Predicate<FireRisk> {

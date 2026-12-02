@@ -97,6 +97,12 @@ Preserve distinct unavailable, accepted-empty, stale and applicable accepted for
 
 Current Day 1 local outputs share the [accepted convective revision](ingestion-and-state.md#accepted-day-1-revision-and-local-assessment). Fire has an independent acceptance path and is the [point-assessment pilot](ingestion-and-state.md#fire-point-assessment-pilot).
 
+### Fire point assessment
+
+[FireRiskRepo.assess](../../Sources/Repos/FireRiskRepo.swift) reads the accepted Day 1 Wind/RH revision and its exact source-window geometry from local storage. The result carries the accepted observation, evaluation time, revision UUID, source identity, original acceptance time and source dates for subsequent applicability checks. Missing revisions, incomplete geometry and inapplicable source windows yield unavailable. A dated revision is reusable from VALID inclusive to EXPIRE exclusive after issuance and acceptance. Undated emptiness is usable only in the qualified acceptance opportunity, identified by its revision UUID.
+
+Evaluate the actual coordinates, including movement within one Home projection key. Choose the strongest matching Fire level. Exterior edges count as matches and holes exclude their interiors and edges. A complete dated No Areas sentinel or a qualified undated empty establishes a source-level absence of outlook areas. A local no-match, including an empty outlook, establishes clear only with affirmative coverage for the exact Fire revision and point. Callers without that evidence receive an unknown-coverage no-match. There is currently no production geographic coverage input to this assessment. The local operation leaves source acceptance, feed generation and notification comparisons untouched.
+
 ### Rendering and measured decisions
 
 [MapRenderPlan](../../Sources/Features/Map/MapRenderPlan.swift) separates value-based planning from main-actor materialization; accepted plans survive eviction of the two-scene day/layer LRU cache. Retain equivalent plans/scenes and materialize only visible/needed geometry after reuse checks; share polygon construction within a materialization. [MapPolygonMapper](../../Sources/Features/Map/MapPolygonMapper.swift) preserves valid exterior and interior geometry, including valid warning interiors, stable product/revision identity and deterministic coordinate fingerprints. Do not recover the historical warning-interior fixture limitation as a current rule.
