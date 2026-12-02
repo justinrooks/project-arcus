@@ -229,6 +229,7 @@ struct HomeProjectionCoreCommit: Sendable {
     let convectiveSource: SpcMapSourceIdentity?
     let day1Risk: SPCDay1LocalRisk?
     let fireSource: SpcMapSourceIdentity?
+    let committedFire: HomeFireProjectionCommit?
     let riskComparisonMode: RiskComparisonMode
     let hotAlerts: (alerts: [AlertDTO], mesos: [MdDTO])?
 
@@ -240,6 +241,7 @@ struct HomeProjectionCoreCommit: Sendable {
         convectiveSource: SpcMapSourceIdentity? = nil,
         day1Risk: SPCDay1LocalRisk? = nil,
         fireSource: SpcMapSourceIdentity? = nil,
+        committedFire: HomeFireProjectionCommit? = nil,
         riskComparisonMode: RiskComparisonMode = .evaluate,
         hotAlerts: (alerts: [AlertDTO], mesos: [MdDTO])? = nil
     ) {
@@ -250,6 +252,7 @@ struct HomeProjectionCoreCommit: Sendable {
         self.convectiveSource = convectiveSource
         self.day1Risk = day1Risk
         self.fireSource = fireSource
+        self.committedFire = committedFire
         self.riskComparisonMode = riskComparisonMode
         self.hotAlerts = hotAlerts
     }
@@ -918,9 +921,25 @@ actor HomeProjectionStore {
         for context: LocationContext,
         loadedAt: Date = .now
     ) async throws -> HomeProjectionCommitAcknowledgement {
-        let acknowledgement: HomeProjectionCommitAcknowledgement
+        func save(day1Risk: SPCDay1LocalRisk?) throws -> CoreSaveResult {
+            guard let fire = commit.committedFire else {
+                return try saveCore(commit, for: context, loadedAt: loadedAt, day1Risk: day1Risk)
+            }
+            return try SpcMapBatchPersistenceRepo.fireCommitLock.withLock {
+                func save(ifLatest latest: LocationSnapshot?) throws -> CoreSaveResult {
+                    let accepted = comparableFire(fire, for: context, latest: latest)
+                    return try saveCore(commit, for: context, loadedAt: loadedAt, day1Risk: day1Risk, fire: accepted)
+                }
+                if let authority = fire.observationAuthority {
+                    return try authority.withLatest { try save(ifLatest: $0) }
+                }
+                return try save(ifLatest: nil)
+            }
+        }
+
+        let saved: CoreSaveResult
         if let risk = commit.day1Risk, commit.slowProducts != nil {
-            acknowledgement = try retentionCoordinator.withActiveProjectionKey { activeKey in
+            saved = try retentionCoordinator.withActiveProjectionKey { activeKey in
                 guard activeKey == nil || activeKey == HomeProjection.projectionKey(for: context) else {
                     throw CancellationError()
                 }
@@ -931,21 +950,48 @@ actor HomeProjectionStore {
                     let usable = revision?.id == risk.revision
                         && revision?.isEffective(at: .now, newlyAcceptedSource: commit.convectiveSource) == true
                         && risk.latitude == point.latitude && risk.longitude == point.longitude
-                    return try saveCore(commit, for: context, loadedAt: loadedAt, day1Risk: usable ? risk : nil)
+                    return try save(day1Risk: usable ? risk : nil)
                 }
             }
         } else {
-            acknowledgement = try saveCore(commit, for: context, loadedAt: loadedAt, day1Risk: nil)
+            saved = try save(day1Risk: nil)
         }
-        let acceptsRisk = (commit.slowProducts != nil && (
-            (commit.updatesConvectiveRisk && commit.day1Risk == nil) || commit.updatesFireRisk
-        )) || acknowledgement.acceptedDay1Risk != nil
-        if acceptsRisk || commit.hotAlerts != nil {
+        let acknowledgement = HomeProjectionCommitAcknowledgement(
+            record: saved.record, riskProfileChange: saved.change, acceptedDay1Risk: saved.day1Risk,
+            widgetPublication: makeWidgetPublication(for: saved.record)
+        )
+        if saved.acceptsRisk || commit.hotAlerts != nil {
             acceptedWidgetPublication = acknowledgement.widgetPublication
             awarenessProjectionKey = acknowledgement.record.projectionKey
             await publishAcceptedAwareness()
         }
         return acknowledgement
+    }
+
+    /// Recheck the acknowledged point while holding both source and observation authority through the save.
+    private func comparableFire(
+        _ commit: HomeFireProjectionCommit, for context: LocationContext, latest: LocationSnapshot?
+    ) -> (risk: FireRiskLevel, source: SpcMapSourceIdentity)? {
+        let assessment = commit.assessment
+        guard assessment.observation.hasSameObservation(as: context.snapshot),
+              assessment.observation.h3Cell == context.h3Cell,
+              latest.map({ $0.timestamp < assessment.observation.timestamp
+                  || $0.hasSameObservation(as: assessment.observation) }) ?? true else { return nil }
+        let readContext = ModelContext(modelContainer)
+        guard let source = try? SpcMapBatchPersistenceRepo.acceptedFireRevision(in: readContext),
+              source.id == assessment.revision, let identity = source.source,
+              let rows = try? readContext.fetch(FetchDescriptor<HomeFireProjection>()),
+              rows.count == 1, let record = rows.first?.record,
+              record.revision == assessment.revision,
+              record.observation.hasSameObservation(as: assessment.observation),
+              let risk = record.risk else { return nil }
+        let now = Date()
+        guard !Task.isCancelled, now < commit.observationExpiresAt,
+              source.isEffective(at: now, acceptingRevision: commit.acceptingRevision),
+              BackgroundRefreshExecutionContext.current.map({
+                  ContinuousClock().now < $0.budget.workDeadline
+              }) ?? true else { return nil }
+        return (risk, identity)
     }
 
     func day1Risk(for context: LocationContext, newlyAcceptedSource: SpcMapSourceIdentity?) async -> HomeDay1RiskQuery {
@@ -966,13 +1012,19 @@ actor HomeProjectionStore {
         }
     }
 
+    private typealias CoreSaveResult = (
+        record: HomeProjectionRecord, change: RiskProfileChange?, day1Risk: SPCDay1LocalRisk?, acceptsRisk: Bool
+    )
+
     private func saveCore(
         _ commit: HomeProjectionCoreCommit,
         for context: LocationContext,
         loadedAt: Date,
-        day1Risk: SPCDay1LocalRisk?
-    ) throws -> HomeProjectionCommitAcknowledgement {
+        day1Risk: SPCDay1LocalRisk?,
+        fire: (risk: FireRiskLevel, source: SpcMapSourceIdentity)? = nil
+    ) throws -> CoreSaveResult {
         let updatesConvective = day1Risk != nil || (commit.day1Risk == nil && commit.updatesConvectiveRisk)
+        let updatesFire = fire != nil || (commit.committedFire == nil && commit.updatesFireRisk)
         let reprojectsRetainedDay1Risk = day1Risk.map { $0.source != commit.convectiveSource } ?? false
         let projection = try fetchOrCreateModel(for: context, touchedAt: loadedAt)
         let persistedProfile = RiskProfile(
@@ -994,8 +1046,8 @@ actor HomeProjectionStore {
                 projection.stormRisk = day1Risk?.storm ?? slowProducts.stormRisk
                 projection.severeRisk = day1Risk?.severe ?? slowProducts.severeRisk
             }
-            if commit.updatesFireRisk {
-                projection.fireRisk = slowProducts.fireRisk
+            if updatesFire {
+                projection.fireRisk = fire?.risk ?? slowProducts.fireRisk
             }
             let currentProfile = RiskProfile(
                 stormRisk: projection.stormRisk,
@@ -1020,12 +1072,12 @@ actor HomeProjectionStore {
                 previousSevereRisk = previousProfile.severeRisk
                 eligibleDimensions.append(contentsOf: [.storm, .severe])
             }
-            if commit.updatesFireRisk,
+            if updatesFire,
                let previousProfile = try processComparisonBaseline(
                    for: .fire,
                    projection: projection,
                    context: context,
-                   acceptedSource: commit.fireSource,
+                   acceptedSource: fire?.source ?? commit.fireSource,
                    currentProfile: currentProfile,
                    persistedProfile: persistedProfile,
                    mode: commit.riskComparisonMode
@@ -1036,7 +1088,7 @@ actor HomeProjectionStore {
             if reprojectsRetainedDay1Risk, let day1Risk {
                 // Carry the original source acceptance time into the new local assessment.
                 projection.lastSlowProductsLoadAt = day1Risk.acceptedAt
-            } else if updatesConvective && commit.updatesFireRisk {
+            } else if updatesConvective && updatesFire {
                 projection.lastSlowProductsLoadAt = loadedAt
             }
         }
@@ -1048,9 +1100,9 @@ actor HomeProjectionStore {
 
         projection.updatedAt = loadedAt
         try saveProjection(named: "Projection Core Save")
-        return HomeProjectionCommitAcknowledgement(
+        return (
             record: projection.record,
-            riskProfileChange: .init(
+            change: .init(
                 previous: commit.slowProducts.map { _ in
                     RiskProfile(
                         stormRisk: previousStormRisk,
@@ -1070,8 +1122,8 @@ actor HomeProjectionStore {
                 locationSummary: projection.placemarkSummary,
                 eligibleDimensions: eligibleDimensions
             ),
-            acceptedDay1Risk: day1Risk,
-            widgetPublication: makeWidgetPublication(for: projection.record)
+            day1Risk: day1Risk,
+            acceptsRisk: commit.slowProducts != nil && (updatesConvective || updatesFire)
         )
     }
 
