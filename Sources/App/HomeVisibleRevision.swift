@@ -8,10 +8,25 @@ struct HomeVisibleRevision: Sendable, Equatable {
         case legacy
         case point(HomeFireProjectionRecord?)
 
-        static func current(
-            _ committed: HomeFireProjectionRecord?, point: LocationSnapshot?, source: SPCAcceptedFire?, at time: Date
+        @MainActor static func current(
+            _ committed: HomeFireProjectionRecord?, point: LocationSnapshot?, source: SPCAcceptedFire?, at time: Date,
+            stationarySince: Date? = nil
         ) -> Self {
-            .point(committed.flatMap { $0.applies(to: point, source: source, at: time) ? $0 : nil })
+            guard let committed, let point, let source else { return .point(nil) }
+            if committed.applies(to: point, source: source, at: time) { return .point(committed) }
+
+            // A dated assessment can bridge a newer capture within the same uninterrupted point.
+            // The replacement still has to commit against its own exact observation.
+            guard let stationarySince, committed.observation.hasSamePoint(as: point),
+                  stationarySince <= committed.observation.timestamp, committed.observation.timestamp < point.timestamp,
+                  time < committed.observation.timestamp + LocationSession.foregroundMaximumAcceptedLocationAge,
+                  source.id == committed.revision, source.isEffective(at: time) else { return .point(nil) }
+            return .point(committed)
+        }
+
+        @MainActor var observationExpiresAt: Date? {
+            guard case .point(let record) = self else { return nil }
+            return record?.observation.timestamp.addingTimeInterval(LocationSession.foregroundMaximumAcceptedLocationAge)
         }
     }
 

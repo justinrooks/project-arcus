@@ -49,7 +49,15 @@ final class LocationSession: Sendable {
     @ObservationIgnored
     private var locationResolutionGeneration: UInt64 = 0
     @ObservationIgnored
-    private var observationNotBefore: Date?
+    private var observationNotBefore: Date? {
+        didSet {
+            if let observationNotBefore, observationNotBefore != .distantFuture {
+                fireStationaryEvidenceNotBefore = observationNotBefore
+            }
+        }
+    }
+    // Resolving context clears its cutoff, but it cannot restore pre-invalidation Fire evidence.
+    private var fireStationaryEvidenceNotBefore: Date?
     @ObservationIgnored
     private var isPresenceEnrichmentSuppressed = false
     @ObservationIgnored
@@ -88,7 +96,9 @@ final class LocationSession: Sendable {
         self.locationContextResolver = locationContextResolver
         self.locationUploadCoordinator = locationUploadCoordinator
         self.presenceNow = presenceNow
-        self.observationNotBefore = locationUploadCoordinator.minimumLocationObservationTimestamp
+        let evidenceCutoff = locationUploadCoordinator.minimumLocationObservationTimestamp
+        self.observationNotBefore = evidenceCutoff
+        self.fireStationaryEvidenceNotBefore = evidenceCutoff == .distantFuture ? nil : evidenceCutoff
         self.durableContextCache = durableContextCache
         self.retentionCoordinator = retentionCoordinator
         self.onContextPublished = onContextPublished
@@ -150,6 +160,11 @@ final class LocationSession: Sendable {
     func acceptedCurrentPoint(at time: Date) -> LocationSnapshot? {
         guard let acceptedPointExpiresAt, time < acceptedPointExpiresAt else { return nil }
         return acceptedPoint(currentSnapshot, at: time)
+    }
+
+    func fireStationaryEvidenceStart(for point: LocationSnapshot?) -> Date? {
+        guard let start = point?.stationarySince else { return nil }
+        return max(start, fireStationaryEvidenceNotBefore ?? .distantPast)
     }
 
     /// A fix can still identify the user's last accepted location after its assessment window closes.
@@ -540,10 +555,9 @@ final class LocationSession: Sendable {
         )
 
         // A permission transition invalidates pending work, not the accepted Home projection.
-        observationNotBefore = presenceNow()
-        if let observationNotBefore {
-            locationUploadCoordinator.invalidateLocationEvidence(at: observationNotBefore)
-        }
+        let cutoff = presenceNow()
+        observationNotBefore = cutoff
+        locationUploadCoordinator.invalidateLocationEvidence(at: cutoff)
         let generation = beginLocationResolutionAttempt()
         if status.isLocationAuthorized == false || accuracy == .reducedAccuracy {
             let hadContext = currentContext != nil

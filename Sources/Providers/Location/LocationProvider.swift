@@ -37,12 +37,17 @@ struct LocationSnapshot: Sendable, Equatable {
     var placemarkSummary: String?
     /// Hex-encoded H3 cell id used for coarse server-side location bucketing.
     var h3Cell: Int64?
+    /// Process-local continuity from accepted captures. Excluded from observation identity and persistence.
+    fileprivate(set) var stationarySince: Date? = nil
+
+    func hasSamePoint(as other: LocationSnapshot) -> Bool {
+        coordinates.latitude == other.coordinates.latitude &&
+        coordinates.longitude == other.coordinates.longitude && h3Cell == other.h3Cell
+    }
 
     /// Derived display metadata is deliberately excluded from observation identity.
     func hasSameObservation(as other: LocationSnapshot) -> Bool {
-        coordinates.latitude == other.coordinates.latitude &&
-        coordinates.longitude == other.coordinates.longitude &&
-        timestamp == other.timestamp && accuracy == other.accuracy && h3Cell == other.h3Cell
+        hasSamePoint(as: other) && timestamp == other.timestamp && accuracy == other.accuracy
     }
 
     static func == (lhs: LocationSnapshot, rhs: LocationSnapshot) -> Bool {
@@ -198,14 +203,18 @@ actor LocationProvider {
             outcome = "accepted"
             reason = "canonical_observation"
             acceptedCount &+= 1
-            let snap = LocationSnapshot(coordinates: update.coordinates,
+            let previous = lastSnapshot
+            var snap = LocationSnapshot(coordinates: update.coordinates,
                                         timestamp: update.timestamp,
                                         accuracy: update.accuracy,
-                                        placemarkSummary: lastSnapshot?.coordinates.latitude == update.coordinates.latitude &&
-                                            lastSnapshot?.coordinates.longitude == update.coordinates.longitude
-                                            ? lastSnapshot?.placemarkSummary
+                                        placemarkSummary: previous?.coordinates.latitude == update.coordinates.latitude &&
+                                            previous?.coordinates.longitude == update.coordinates.longitude
+                                            ? previous?.placemarkSummary
                                             : nil,
                                         h3Cell: resolvedH3Cell)
+            // Reset on every movement, including fixes a presentation consumer has yet to observe.
+            let stationarySince = previous?.hasSamePoint(as: snap) == true ? previous?.stationarySince : nil
+            snap.stationarySince = stationarySince ?? snap.timestamp
             LocationEnrichmentDiagnostics.begin(snap)
             saveAndYieldSnapshot(snap, reason: "accepted-update")
             
@@ -300,7 +309,9 @@ actor LocationProvider {
             return nil
         }
 
-        return snapshot
+        var restored = snapshot
+        restored.stationarySince = nil
+        return restored
     }
     
     // MARK: Snapshot Validation
