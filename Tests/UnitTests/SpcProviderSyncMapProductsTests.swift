@@ -223,12 +223,23 @@ struct SpcProviderSyncMapProductsTests {
         }
         let acceptedID: UUID
         let acceptedRows: Set<UUID>
+        let observation = try fireObservation(39.5, -104.5, observedAt: now - 10)
+        let baselineLocation = "h3-r8:\(try #require(observation.h3Cell))"
+        let priorSource = SpcMapSourceIdentity.forecast(issued: now - 3_600, valid: now - 3_600, expires: now + 3_600)
+        let baselineToken = try #require(RiskComparisonBaselineState(
+            baselineSourceKey: priorSource.persistenceToken, observedSourceKey: priorSource.persistenceToken,
+            profile: .init(stormRisk: nil, severeRisk: nil, fireRisk: .critical)
+        ).persistenceToken)
         do {
             let container = try reopen()
             let context = ModelContext(container)
-            let projections = try context.fetch(FetchDescriptor<HomeProjection>()).map(\.record)
+            let projections = try context.fetch(FetchDescriptor<HomeProjection>())
             try #require(projections.count == 1)
-            priorProjection = projections[0]
+            let projection = projections[0]
+            projection.fireRiskComparisonLocationKey = baselineLocation
+            projection.fireRiskComparisonSourceKey = baselineToken
+            try context.save()
+            priorProjection = projection.record
             #expect(priorProjection.id.uuidString == legacyProjectionID)
             #expect(priorProjection.fireRisk == .critical)
             #expect(priorProjection.lastSlowProductsLoadAt == now)
@@ -237,6 +248,7 @@ struct SpcProviderSyncMapProductsTests {
             let map = try await FireRiskRepo(modelContainer: container).getLatestMapData(asOf: now)
             #expect(map.map(\.riskLevel) == [8])
             #expect(map.first?.polygons.first?.contains(.init(latitude: 39.5, longitude: -104.5)) == true)
+            #expect(try await FireRiskRepo(modelContainer: container).assess(observation, at: now) == nil)
 
             let repo = SpcMapBatchPersistenceRepo(modelContainer: container)
             _ = try await repo.commitAcceptedFireBatch(data: fire, transport: .live, now: { now })
@@ -272,7 +284,17 @@ struct SpcProviderSyncMapProductsTests {
             #expect(empty.transportSource == HTTPResponse.Source.cacheRevalidated304.description)
             #expect(empty.geometryRowIDs.isEmpty)
             #expect(try context.fetchCount(FetchDescriptor<FireRisk>()) == 0)
-            #expect(try context.fetch(FetchDescriptor<HomeProjection>()).map(\.record) == [priorProjection])
+            let repo = FireRiskRepo(modelContainer: container)
+            let coverage = FirePointAssessment.Coverage(revision: empty.id, point: .init(observation.coordinates))
+            #expect(try await repo.assess(observation, at: now)?.result == .noMatchUnknownCoverage)
+            #expect(try await repo.assess(observation, at: now + 1, coverage: coverage)?.result == .risk(.clear))
+            let wrongPoint = FirePointAssessment.Coverage(revision: empty.id, point: .init(latitude: 0, longitude: 0))
+            #expect(try await repo.assess(observation, at: now, coverage: wrongPoint)?.result == .noMatchUnknownCoverage)
+            #expect(try await repo.assess(observation, at: try #require(empty.expires), coverage: coverage) == nil)
+            let persisted = try ModelContext(container).fetch(FetchDescriptor<HomeProjection>())
+            #expect(persisted.map(\.record) == [priorProjection])
+            #expect(persisted.first?.fireRiskComparisonLocationKey == baselineLocation)
+            #expect(persisted.first?.fireRiskComparisonSourceKey == baselineToken)
             _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
                 data: emptyGeoJSONData(), transport: .live, now: { now }
             )
@@ -283,7 +305,122 @@ struct SpcProviderSyncMapProductsTests {
         #expect(undated.latestDatedIssue == "202611240145".asUTCDate())
         #expect(!undated.isEffective(at: now))
         #expect(undated.isEffective(at: now, acceptingRevision: undated.id))
+        let reader = FireRiskRepo(modelContainer: context.container)
+        let coverage = FirePointAssessment.Coverage(revision: undated.id, point: .init(observation.coordinates))
+        #expect(try await reader.assess(observation, at: now, coverage: coverage) == nil)
+        #expect(try await reader.assess(observation, at: now, acceptingRevision: UUID(), coverage: coverage) == nil)
+        let current = try #require(try await reader.assess(
+            observation, at: now, acceptingRevision: undated.id, coverage: coverage
+        ))
+        #expect(current.result == .risk(.clear) && current.validFrom == nil && current.expires == nil)
         #expect(try context.fetchCount(FetchDescriptor<FireRisk>()) == 0)
+    }
+
+    @Test("Fire assessment uses the accepted point and strongest retained geometry after reopening")
+    @MainActor
+    func firePointAssessmentAfterReopening() async throws {
+        let valid = try #require("202611240100".asUTCDate())
+        let expires = try #require("202611241200".asUTCDate())
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("fire.store")
+        let schema = Schema(versionedSchema: SkyAwarePersistenceSchema.self)
+        func reopen() throws -> ModelContainer {
+            try ModelContainer(for: schema, migrationPlan: SkyAwarePersistenceMigrationPlan.self,
+                               configurations: ModelConfiguration(schema: schema, url: url))
+        }
+        let stateStore = FeedStateStore(directoryURL: directory)
+        let feedID = "spc.map.fire"
+        let acceptance = try await stateStore.update(.init(
+            feedID: feedID, attemptedAt: valid, networkSucceededAt: valid, canonicalAcceptedAt: valid, validAt: valid
+        ))
+        let revisionID: UUID
+        do {
+            let container = try reopen()
+            let exterior: [[Double]] = [[-105, 39], [-104, 39], [-104, 40], [-105, 40], [-105, 39]]
+            let hole: [[Double]] = [[-104.7, 39.6], [-104.6, 39.6], [-104.6, 39.7], [-104.7, 39.7], [-104.7, 39.6]]
+            let features = [(5, [exterior]), (8, [exterior, hole])].map { level, rings in
+                makeFeature(
+                    properties: makeProperties(
+                        label: "Fire", label2: "Fire", issue: "202611240055",
+                        valid: "202611240100", expire: "202611241200", dn: level
+                    ),
+                    geometry: GeoJSONGeometry(type: "MultiPolygon", coordinates: [rings])
+                )
+            }
+            let data = try JSONEncoder().encode(makeFeatureCollection(features: features))
+            _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+                data: data, transport: .live, now: { valid }
+            )
+            let marker = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container)))
+            revisionID = marker.id
+        }
+
+        // Assessment receives the reopened container alone and has no acquisition client.
+        let container = try reopen()
+        let repo = FireRiskRepo(modelContainer: container)
+        let inside = try fireObservation(39.5, -104.00001, observedAt: valid - 5)
+        let outside = try fireObservation(39.5, -103.99999, observedAt: valid - 4)
+        let otherCell = try fireObservation(39.5, -104.5, observedAt: valid - 3)
+        let grid = GridPointSnapshot(
+            nwsId: "BOU/10,20", latitude: 39.5, longitude: -104, gridId: "BOU", gridX: 10, gridY: 20,
+            forecastURL: nil, forecastHourlyURL: nil, forecastGridDataURL: nil, observationStationsURL: nil,
+            city: nil, state: "CO", timeZoneId: nil, radarStationId: nil, forecastZone: "COZ038",
+            countyCode: "COC005", fireZone: "COZ214", countyLabel: nil, fireZoneLabel: nil
+        )
+        func projectionKey(_ observation: LocationSnapshot) throws -> String {
+            HomeProjection.projectionKey(for: .init(
+                snapshot: observation, h3Cell: try #require(observation.h3Cell), grid: grid
+            ))
+        }
+        try #require(inside.h3Cell == outside.h3Cell)
+        let insideKey = try projectionKey(inside)
+        let outsideKey = try projectionKey(outside)
+        try #require(insideKey == outsideKey)
+        try #require(inside.h3Cell != otherCell.h3Cell)
+
+        let result = try #require(try await repo.assess(inside, at: valid))
+        #expect(result.result == .risk(.critical))
+        #expect(result.observation == inside)
+        #expect(result.revision == revisionID)
+        #expect(result.issued == "202611240055".asUTCDate())
+        #expect(result.validFrom == valid && result.expires == expires)
+        #expect(result.acceptedAt == valid && result.evaluatedAt == valid)
+        #expect(try await repo.assess(outside, at: valid)?.result == .noMatchUnknownCoverage)
+        let coverage = FirePointAssessment.Coverage(revision: revisionID, point: .init(outside.coordinates))
+        #expect(try await repo.assess(outside, at: valid, coverage: coverage)?.result == .risk(.clear))
+        let moved = try #require(try await repo.assess(otherCell, at: valid))
+        #expect(moved.result == result.result && moved.observation == otherCell)
+
+        let edge = try fireObservation(39.5, -104, observedAt: valid - 2)
+        let holeEdge = try fireObservation(39.65, -104.7, observedAt: valid - 2)
+        let holeInterior = try fireObservation(39.65, -104.65, observedAt: valid - 2)
+        #expect(try await repo.assess(edge, at: valid)?.result == .risk(.critical))
+        #expect(try await repo.assess(holeEdge, at: valid)?.result == .risk(.elevated))
+        #expect(try await repo.assess(holeInterior, at: valid)?.result == .risk(.elevated))
+        #expect(try await repo.assess(inside, at: valid - 1) == nil)
+        #expect(try await repo.assess(inside, at: expires - 1)?.result == .risk(.critical))
+        #expect(try await repo.assess(inside, at: expires) == nil)
+        #expect(try await stateStore.record(for: feedID) == acceptance)
+
+        let context = ModelContext(container)
+        let marker = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context))
+        #expect(marker.id == revisionID && marker.acceptedAt == valid)
+        let rows = try context.fetch(FetchDescriptor<FireRisk>())
+        let critical = try #require(rows.first { $0.riskLevel == 8 })
+        critical.polygons = []
+        try context.save()
+        #expect(try await repo.assess(inside, at: valid) == nil)
+        context.delete(critical)
+        try context.save()
+        #expect(try await repo.assess(outside, at: valid, coverage: coverage) == nil)
+    }
+
+    private func fireObservation(_ latitude: Double, _ longitude: Double, observedAt: Date) throws -> LocationSnapshot {
+        let point = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        return LocationSnapshot(coordinates: point, timestamp: observedAt, accuracy: 20,
+                                h3Cell: try SwiftyH3Hasher().h3Cell(for: point))
     }
 
     enum InvalidDay1OrderingCandidate: Sendable {
