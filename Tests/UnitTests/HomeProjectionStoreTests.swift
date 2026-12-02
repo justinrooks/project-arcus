@@ -36,8 +36,8 @@ struct HomeProjectionStoreTests {
             #expect(updated.weather == accepted.weather)
             #expect(updated.updatedAt == accepted.updatedAt)
             #expect(updated.lastWeatherLoadAt == accepted.lastWeatherLoadAt)
-            #expect(try await store.latestWidgetPublication()?.projection.placemarkSummary == "Late City")
-            #expect(try await store.latestWidgetPublication()?.projection.weather == widgetCore.weather)
+            #expect(try await store.latestWidgetPublication()?.projection?.placemarkSummary == "Late City")
+            #expect(try await store.latestWidgetPublication()?.projection?.weather == widgetCore.weather)
             // A later weather commit carrying the original unnamed context cannot erase the display update.
             _ = try await store.updateWeather(makeWeather(), for: unresolved, loadedAt: Date(timeIntervalSince1970: 501))
             let older = makeContext(timestamp: 99, placemarkSummary: "Old City")

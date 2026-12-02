@@ -9,6 +9,8 @@ struct WidgetSnapshotBuilder {
         let stormRisk: StormRiskLevel?
         let severeRisk: SevereWeatherThreat?
         let fireRisk: FireRiskLevel?
+        let fireSource: PublishedFireSource?
+        let allowsGeneratedRiskTimestamp: Bool
         let alerts: [AlertDTO]
         let mesos: [MdDTO]
         let locationSummary: String?
@@ -22,6 +24,8 @@ struct WidgetSnapshotBuilder {
             stormRisk: StormRiskLevel?,
             severeRisk: SevereWeatherThreat?,
             fireRisk: FireRiskLevel? = nil,
+            fireSource: PublishedFireSource? = nil,
+            allowsGeneratedRiskTimestamp: Bool = true,
             alerts: [AlertDTO],
             mesos: [MdDTO],
             locationSummary: String? = nil
@@ -33,6 +37,8 @@ struct WidgetSnapshotBuilder {
             self.stormRisk = stormRisk
             self.severeRisk = severeRisk
             self.fireRisk = fireRisk
+            self.fireSource = fireSource
+            self.allowsGeneratedRiskTimestamp = allowsGeneratedRiskTimestamp
             self.alerts = alerts
             self.mesos = mesos
             self.locationSummary = locationSummary
@@ -48,7 +54,7 @@ struct WidgetSnapshotBuilder {
             )
         }
 
-        let riskTimestamp = input.riskSnapshotTimestamp ?? input.generatedAt
+        let riskTimestamp = input.riskSnapshotTimestamp ?? (input.allowsGeneratedRiskTimestamp ? input.generatedAt : nil)
         let alertTimestamp = input.alertSnapshotTimestamp
         let activeAlerts = orderedActiveAlerts(alerts: input.alerts, mesos: input.mesos, now: now)
 
@@ -57,14 +63,13 @@ struct WidgetSnapshotBuilder {
             stormRisk: stormRiskDisplay(from: input.stormRisk),
             severeRisk: severeRiskDisplay(from: input.severeRisk),
             fireRisk: fireRiskDisplay(from: input.fireRisk),
+            fireSource: input.fireSource,
             selectedAlert: activeAlerts.first?.displayState,
             activeAlerts: activeAlerts.map(\.displayState),
             hiddenAlertCount: max(0, activeAlerts.count - 1),
-            freshness: .from(
-                timestamp: riskTimestamp,
-                now: now,
-                staleAfter: WidgetFreshnessPolicy.riskStaleAfter
-            ),
+            freshness: riskTimestamp.map {
+                .from(timestamp: $0, now: now, staleAfter: WidgetFreshnessPolicy.riskStaleAfter)
+            } ?? .init(timestamp: nil, state: .unavailable),
             alertFreshness: alertTimestamp.map {
                 .from(timestamp: $0, now: now, staleAfter: WidgetFreshnessPolicy.alertStaleAfter)
             },

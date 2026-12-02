@@ -200,11 +200,12 @@ struct HomeProjectionCommitAcknowledgement: Sendable, Equatable {
 
     init(
         record: HomeProjectionRecord, riskProfileChange: RiskProfileChange?,
-        acceptedDay1Risk: SPCDay1LocalRisk? = nil
+        acceptedDay1Risk: SPCDay1LocalRisk? = nil,
+        widgetPublication: WidgetSnapshotPublication? = nil
     ) {
         self.record = record
         self.riskProfileChange = riskProfileChange
-        self.widgetPublication = WidgetSnapshotPublication(projection: record)
+        self.widgetPublication = widgetPublication ?? WidgetSnapshotPublication(projection: record)
         self.acceptedDay1Risk = acceptedDay1Risk
     }
 }
@@ -311,6 +312,7 @@ protocol HomeProjectionPersisting: Sendable {
         _ commit: HomeFireProjectionCommit, now: @Sendable () -> Date
     ) async throws -> HomeFireProjectionRecord?
     func currentFireProjection(for observation: LocationSnapshot) async throws -> HomeFireProjectionRecord?
+    func widgetPublicationAfterFireCommit() async -> WidgetSnapshotPublication?
 
     func commitCore(
         _ commit: HomeProjectionCoreCommit,
@@ -325,6 +327,8 @@ extension HomeProjectionPersisting {
     ) async throws -> HomeFireProjectionRecord? { nil }
 
     func currentFireProjection(for observation: LocationSnapshot) async throws -> HomeFireProjectionRecord? { nil }
+
+    func widgetPublicationAfterFireCommit() async -> WidgetSnapshotPublication? { nil }
 
     func day1Risk(for context: LocationContext, newlyAcceptedSource: SpcMapSourceIdentity?) async -> HomeDay1RiskQuery {
         .unsupported
@@ -392,29 +396,79 @@ actor HomeProjectionStore {
         await publishAcceptedAwareness()
     }
 
-    /// Select canonical state and reserve its ordering before yielding to the independent file actor.
     func publishAcceptedAwareness() async {
-        guard let awarenessPublisher else { return }
+        guard awarenessPublisher != nil else { return }
         do {
-            let record = try retentionCoordinator.withActiveProjectionKey { activeKey in
-                if let key = activeKey ?? awarenessProjectionKey { return try fetchProjection(withKey: key)?.record }
-                return try fetchLatestAwarenessProjection()?.record
-            }
-            // Location, weather and enrichment saves do not establish an awareness assessment.
-            // Keep the prior explicitly last-assessed snapshot until this scope accepts either domain.
-            guard let record,
-                  record.lastSlowProductsLoadAt != nil || record.lastHotAlertsLoadAt != nil else { return }
-            awarenessProjectionKey = record.projectionKey
-            awarenessRevision += 1
-            let revision = awarenessRevision
-            let snapshot = WeatherAwarenessSnapshot(accepted: record)
-#if DEBUG
-            await awarenessPublicationCheckpointForTesting?(revision)
-#endif
-            await awarenessPublisher.publish(snapshot, revision: revision)
+            let current = try acceptedRegionalProjection()
+            let regional = try current ?? acceptedRegionalProjection(retainPrior: true)
+            let fire = publishedFire(near: regional)
+            // Keep the explicitly last-assessed regional scope while a new one is unresolved.
+            guard current != nil || fire != nil else { return }
+            await publishAwareness(regional: regional, fire: fire)
         } catch {
             Logger.appHomeRefresh.error("Accepted awareness snapshot selection failed")
         }
+    }
+
+    /// Reserve ordering at the accepted-state owner before yielding to the file actor.
+    private func publishAwareness(regional: HomeProjectionRecord?, fire: PublishedFireAssessment?) async {
+        guard let awarenessPublisher else { return }
+        if let regional { awarenessProjectionKey = regional.projectionKey }
+        awarenessRevision += 1
+        let revision = awarenessRevision
+        let snapshot = WeatherAwarenessSnapshot(regional: regional, fire: fire)
+#if DEBUG
+        await awarenessPublicationCheckpointForTesting?(revision)
+#endif
+        await awarenessPublisher.publish(snapshot, revision: revision)
+    }
+
+    private func acceptedRegionalProjection(retainPrior: Bool = false) throws -> HomeProjectionRecord? {
+        try retentionCoordinator.withActiveProjectionKey { activeKey in
+            if let key = activeKey ?? awarenessProjectionKey {
+                if let record = try fetchProjection(withKey: key)?.record,
+                   record.lastSlowProductsLoadAt != nil || record.lastHotAlertsLoadAt != nil { return record }
+                if retainPrior, let prior = awarenessProjectionKey, prior != key {
+                    return try fetchProjection(withKey: prior)?.record
+                }
+                return nil
+            }
+            return try fetchLatestAwarenessProjection()?.record
+        }
+    }
+
+    private func publishedFire(near regional: HomeProjectionRecord?, at now: Date = .now) -> PublishedFireAssessment? {
+        guard modelContainer.schema.entities.contains(where: { $0.name == "HomeFireProjection" }) else { return nil }
+        return SpcMapBatchPersistenceRepo.fireCommitLock.withLock {
+            let context = ModelContext(modelContainer)
+            guard let rows = try? context.fetch(FetchDescriptor<HomeFireProjection>()),
+                  rows.count == 1, let point = rows.first?.record,
+                  let source = try? SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context),
+                  point.revision == source.id,
+                  let issued = source.issued, let valid = source.valid, let expires = source.expires else { return nil }
+
+            // A label can travel only with the same accepted capture. Never borrow a regional label
+            // from another observation, even when both observations share a Home projection key.
+            let observation = point.observation
+            let matches = regional.map {
+                $0.locationTimestamp == observation.timestamp && $0.h3Cell == observation.h3Cell &&
+                    $0.latitude == observation.coordinates.latitude && $0.longitude == observation.coordinates.longitude
+            } ?? false
+            let label = matches ? regional?.placemarkSummary : nil
+            let evidence = PublishedFireSource(
+                revision: source.id, observedAt: observation.timestamp, locationSummary: label,
+                acceptedAt: source.acceptedAt, issuedAt: issued, validFrom: valid, expiresAt: expires
+            )
+            return evidence.isEffective(at: now) ? .init(risk: point.risk, source: evidence) : nil
+        }
+    }
+
+    private func makeWidgetPublication(for record: HomeProjectionRecord?) -> WidgetSnapshotPublication {
+        .init(projection: record, fire: publishedFire(near: record))
+    }
+
+    func widgetPublicationAfterFireCommit() async -> WidgetSnapshotPublication? {
+        acceptedWidgetPublication
     }
 
     private var retentionCoordinator: HomeProjectionRetentionCoordinator {
@@ -489,7 +543,7 @@ actor HomeProjectionStore {
         try saveProjection(named: "Location Display Save")
         if var accepted = acceptedWidgetPublication?.projection, matchesDisplayObservation(accepted, context) {
             accepted.placemarkSummary = name
-            acceptedWidgetPublication = WidgetSnapshotPublication(projection: accepted)
+            acceptedWidgetPublication = makeWidgetPublication(for: accepted)
         }
         await publishAcceptedAwareness()
     }
@@ -510,7 +564,7 @@ actor HomeProjectionStore {
     func widgetPublication(for context: LocationContext) async throws -> WidgetSnapshotPublication? {
         guard let record = try projection(for: context) else { return nil }
         // An explicit Home selection may revisit a cached location after another location won.
-        let publication = WidgetSnapshotPublication(projection: record)
+        let publication = makeWidgetPublication(for: record)
         acceptedWidgetPublication = publication
         return publication
     }
@@ -519,13 +573,9 @@ actor HomeProjectionStore {
         // Reading or enriching a projection does not accept widget content or select its location.
         if let acceptedWidgetPublication { return acceptedWidgetPublication }
         // Restore from canonical accepted domains on startup, never general modification time.
-        let record = try retentionCoordinator.withActiveProjectionKey { activeKey in
-            if let key = activeKey ?? awarenessProjectionKey { return try fetchProjection(withKey: key)?.record }
-            return try fetchLatestAwarenessProjection()?.record
-        }
-        guard let record,
-              record.lastSlowProductsLoadAt != nil || record.lastHotAlertsLoadAt != nil else { return nil }
-        let publication = WidgetSnapshotPublication(projection: record)
+        let record = try acceptedRegionalProjection()
+        let publication = makeWidgetPublication(for: record)
+        guard publication.projection != nil || publication.fire != nil else { return nil }
         acceptedWidgetPublication = publication
         return publication
     }
@@ -757,7 +807,7 @@ actor HomeProjectionStore {
         projection.updatedAt = loadedAt
         try saveProjection(named: "Projection Hot Alerts Save")
         let record = projection.record
-        acceptedWidgetPublication = WidgetSnapshotPublication(projection: record)
+        acceptedWidgetPublication = makeWidgetPublication(for: record)
         awarenessProjectionKey = record.projectionKey
         await publishAcceptedAwareness()
         return record
@@ -773,7 +823,7 @@ actor HomeProjectionStore {
         guard modelContainer.schema.entities.contains(where: { $0.name == "HomeFireProjection" }),
               let h3Cell = assessment.observation.h3Cell else { return nil }
 
-        return try SpcMapBatchPersistenceRepo.fireCommitLock.withLock {
+        let committed: HomeFireProjectionRecord? = try SpcMapBatchPersistenceRepo.fireCommitLock.withLock {
             let context = ModelContext(modelContainer)
             context.autosaveEnabled = false
             guard let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context),
@@ -808,6 +858,13 @@ actor HomeProjectionStore {
             }
             return try save(ifLatest: nil)
         }
+        if committed != nil {
+            let regional = (try? acceptedRegionalProjection(retainPrior: true)) ?? acceptedWidgetPublication?.projection
+            let publication = makeWidgetPublication(for: regional)
+            acceptedWidgetPublication = publication
+            await publishAwareness(regional: regional, fire: publication.fire)
+        }
+        return committed
     }
 
     func currentFireProjection(for observation: LocationSnapshot) async throws -> HomeFireProjectionRecord? {
@@ -977,7 +1034,8 @@ actor HomeProjectionStore {
                 locationSummary: projection.placemarkSummary,
                 eligibleDimensions: eligibleDimensions
             ),
-            acceptedDay1Risk: day1Risk
+            acceptedDay1Risk: day1Risk,
+            widgetPublication: makeWidgetPublication(for: projection.record)
         )
     }
 

@@ -163,7 +163,8 @@ struct GetWeatherAwarenessIntentTests {
             riskFreshness: freshness(riskAssessedAt, maximumAge: WeatherAwarenessResult.riskMaximumAge),
             alertsAssessedAt: alertsAssessedAt,
             alertFreshness: freshness(alertsAssessedAt, maximumAge: WeatherAwarenessResult.alertMaximumAge),
-            events: events
+            events: events,
+            fireSource: nil
         ))
     }
 

@@ -103,6 +103,13 @@ enum WeatherAwarenessResponseFormatter {
             sentences.append("Risk information is unavailable.")
         }
 
+        if let source = assessment.fireSource, let risk = assessment.risks.fire {
+            let firePlace = source.locationSummary ?? String(localized: "a saved Fire location")
+            sentences.append(String(localized: "Fire Risk for \(firePlace) as of \(timestamp(source.acceptedAt)): \(risk.message)."))
+        } else {
+            sentences.append(String(localized: "Fire Risk is unavailable."))
+        }
+
         switch assessment.alertFreshness {
         case .current:
             if let featuredEvent, warningOrWatch == nil {
@@ -149,8 +156,7 @@ enum WeatherAwarenessResponseFormatter {
     private static func riskSummary(_ risks: WeatherAwarenessSnapshot.Risks) -> String {
         let storm = risks.storm?.summary ?? "unavailable"
         let severe = risks.severe?.summary ?? "unavailable"
-        let fire = risks.fire?.message ?? "unavailable"
-        return "storm: \(storm); severe weather: \(severe); fire weather: \(fire)"
+        return "storm: \(storm); severe weather: \(severe)"
     }
 
     private static func timestamp(_ date: Date?) -> String {

@@ -37,7 +37,8 @@ struct WidgetLargeAwarenessView: View {
 
             WidgetLargeAlertRailStack(
                 alerts: activeAlerts,
-                knownAlertCount: snapshot.knownActiveAlertCount
+                knownAlertCount: snapshot.knownActiveAlertCount,
+                hasCurrentAlertCheck: snapshot.alertFreshness?.state == .fresh
             )
                 .padding(.top, 10)
                 .frame(maxHeight: .infinity, alignment: .topLeading)
@@ -45,7 +46,7 @@ struct WidgetLargeAwarenessView: View {
             WidgetLargeRiskContextFooter(
                 stormState: snapshot.stormRisk,
                 severeState: snapshot.severeRisk,
-                fireState: snapshot.fireRisk
+                fireState: snapshot.scopedFireRisk
             )
                 .padding(.top, 6)
                 .fixedSize(horizontal: false, vertical: true)
@@ -157,6 +158,7 @@ private struct WidgetLargeAlertRailStack: View {
 
     let alerts: [WidgetSelectedAlertRowDisplayState]
     let knownAlertCount: Int
+    let hasCurrentAlertCheck: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var visibleAlerts: [WidgetLargeAlertRailItem] {
@@ -178,7 +180,7 @@ private struct WidgetLargeAlertRailStack: View {
     var body: some View {
         Group {
             if alerts.isEmpty {
-                WidgetLargeQuietAwarenessState()
+                WidgetLargeEmptyAlertState(hasCurrentAlertCheck: hasCurrentAlertCheck)
             } else {
                 VStack(alignment: .leading, spacing: Self.rowSpacing) {
                     ForEach(visibleAlerts) { item in
@@ -202,7 +204,7 @@ private struct WidgetLargeAlertRailStack: View {
         .accessibilityRepresentation {
             VStack(alignment: .leading, spacing: Self.rowSpacing) {
                 if alerts.isEmpty {
-                    WidgetLargeQuietAwarenessState()
+                    WidgetLargeEmptyAlertState(hasCurrentAlertCheck: hasCurrentAlertCheck)
                 } else {
                     ForEach(visibleAlerts) { item in
                         WidgetLargeAlertRailRow(alert: item.alert)
@@ -218,23 +220,29 @@ private struct WidgetLargeAlertRailStack: View {
 
 }
 
-private struct WidgetLargeQuietAwarenessState: View {
+private struct WidgetLargeEmptyAlertState: View {
+    let hasCurrentAlertCheck: Bool
+
+    private var title: LocalizedStringKey {
+        hasCurrentAlertCheck ? "No local alerts" : "Local alerts unavailable"
+    }
+
     private let quietTint = Color(red: 0.40, green: 0.75, blue: 0.40)
 
     var body: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(quietTint)
+                .fill(hasCurrentAlertCheck ? quietTint : Color.secondary)
                 .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
 
-            Text("No local alerts")
+            Text(title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
         }
         .padding(.top, 8)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("No local alerts")
+        .accessibilityLabel(Text(title))
     }
 }
 

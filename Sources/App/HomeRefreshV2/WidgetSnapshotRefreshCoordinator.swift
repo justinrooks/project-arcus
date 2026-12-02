@@ -9,10 +9,12 @@ import WidgetKit
 struct WidgetSnapshotPublication: Sendable, Equatable {
     private static let sequence = Mutex<UInt64>(0)
     let order: UInt64
-    let projection: HomeProjectionRecord
+    let projection: HomeProjectionRecord?
+    let fire: PublishedFireAssessment?
 
-    init(projection: HomeProjectionRecord) {
+    init(projection: HomeProjectionRecord?, fire: PublishedFireAssessment? = nil) {
         self.projection = projection
+        self.fire = fire
         self.order = Self.sequence.withLock { value in
             value += 1
             return value
@@ -66,14 +68,14 @@ struct WidgetSnapshotRefreshInput: Sendable {
         self.init(
             generatedAt: generatedAt,
             publication: publication,
-            riskSnapshotTimestamp: riskSnapshotTimestamp ?? record.lastSlowProductsLoadAt,
-            alertSnapshotTimestamp: record.lastHotAlertsLoadAt,
-            stormRisk: record.stormRisk,
-            severeRisk: record.severeRisk,
-            fireRisk: record.fireRisk,
-            alerts: record.activeAlerts,
-            mesos: record.activeMesos,
-            locationSummary: record.placemarkSummary
+            riskSnapshotTimestamp: riskSnapshotTimestamp ?? record?.lastSlowProductsLoadAt,
+            alertSnapshotTimestamp: record?.lastHotAlertsLoadAt,
+            stormRisk: record?.stormRisk,
+            severeRisk: record?.severeRisk,
+            fireRisk: publication.fire?.risk,
+            alerts: record?.activeAlerts ?? [],
+            mesos: record?.activeMesos ?? [],
+            locationSummary: record?.placemarkSummary
         )
     }
 
@@ -85,6 +87,7 @@ struct WidgetSnapshotRefreshInput: Sendable {
 enum WidgetSnapshotChangeScope: Sendable {
     case riskOrLocationProjection
     case activeAlertProjection
+    case fireProjection
 }
 
 protocol WidgetSnapshotRefreshing: Sendable {
@@ -114,12 +117,14 @@ struct WidgetSnapshotRefreshCoordinator: WidgetSnapshotRefreshing {
         let snapshot = builder.build(
             from: .init(
                 generatedAt: input.generatedAt,
-                riskSnapshotTimestamp: input.riskSnapshotTimestamp ?? input.generatedAt,
+                riskSnapshotTimestamp: input.riskSnapshotTimestamp,
                 alertSnapshotTimestamp: input.alertSnapshotTimestamp,
                 availability: .available,
                 stormRisk: input.stormRisk,
                 severeRisk: input.severeRisk,
                 fireRisk: input.fireRisk,
+                fireSource: input.publication?.fire?.source,
+                allowsGeneratedRiskTimestamp: input.publication == nil,
                 alerts: input.alerts,
                 mesos: input.mesos,
                 locationSummary: input.locationSummary
@@ -136,7 +141,7 @@ struct WidgetSnapshotRefreshCoordinator: WidgetSnapshotRefreshing {
         switch scope {
         case .riskOrLocationProjection:
             return SkyAwareWidgetKind.allSnapshotBacked
-        case .activeAlertProjection:
+        case .activeAlertProjection, .fireProjection:
             return [SkyAwareWidgetKind.combined]
         }
     }

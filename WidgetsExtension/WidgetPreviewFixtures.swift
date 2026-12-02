@@ -3,11 +3,19 @@ import Foundation
 enum WidgetPreviewFixtures {
     static let now = Date(timeIntervalSince1970: 1_778_013_240) // May 1, 2026 18:14:00 UTC
 
+    private static func fireSource(at place: String) -> PublishedFireSource {
+        .init(
+            revision: UUID(), observedAt: now, locationSummary: place, acceptedAt: now,
+            issuedAt: now - 600, validFrom: now - 600, expiresAt: now + 3600
+        )
+    }
+
     static let normal = WidgetSnapshot(
         generatedAt: now,
         stormRisk: WidgetRiskDisplayState(label: "Enhanced Risk", severity: 4),
         severeRisk: WidgetRiskDisplayState(label: "Tornado", severity: 3),
         fireRisk: WidgetRiskDisplayState(label: "Critical Fire Risk", severity: 8),
+        fireSource: fireSource(at: "Norman, OK"),
         selectedAlert: WidgetSelectedAlertRowDisplayState(
             title: "Tornado Watch 219",
             typeLabel: "Tornado Watch",
@@ -16,6 +24,7 @@ enum WidgetPreviewFixtures {
         ),
         hiddenAlertCount: 0,
         freshness: WidgetFreshnessState(timestamp: now, state: .fresh),
+        alertFreshness: .init(timestamp: now, state: .fresh),
         availability: .available,
         locationSummary: "Norman, OK",
         destination: .summary
@@ -26,9 +35,11 @@ enum WidgetPreviewFixtures {
         stormRisk: WidgetRiskDisplayState(label: "Slight Risk", severity: 3),
         severeRisk: WidgetRiskDisplayState(label: "Wind", severity: 1),
         fireRisk: WidgetRiskDisplayState(label: "Elevated Fire Risk", severity: 5),
+        fireSource: fireSource(at: "Bennett, CO"),
         selectedAlert: nil,
         hiddenAlertCount: 0,
         freshness: WidgetFreshnessState(timestamp: now.addingTimeInterval(-420), state: .fresh),
+        alertFreshness: .init(timestamp: now, state: .fresh),
         availability: .available,
         locationSummary: "Bennett, CO",
         destination: .summary
@@ -39,9 +50,11 @@ enum WidgetPreviewFixtures {
         stormRisk: WidgetRiskDisplayState(label: "No Severe Storm Risk", severity: 0),
         severeRisk: WidgetRiskDisplayState(label: "No Active Threats", severity: 0),
         fireRisk: WidgetRiskDisplayState(label: "No Elevated Fire Risk", severity: 0),
+        fireSource: fireSource(at: "Boulder, CO"),
         selectedAlert: nil,
         hiddenAlertCount: 0,
         freshness: WidgetFreshnessState(timestamp: now.addingTimeInterval(-300), state: .fresh),
+        alertFreshness: .init(timestamp: now, state: .fresh),
         availability: .available,
         locationSummary: "Boulder, CO",
         destination: .summary

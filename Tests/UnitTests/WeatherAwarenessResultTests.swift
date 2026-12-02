@@ -25,6 +25,23 @@ struct WeatherAwarenessResultTests {
         #expect(await reopened.read(expectedProjectionKey: "new-location", now: now) == .unavailable(.locationMismatch))
     }
 
+    @Test("Legacy awareness Fire values decode without becoming current or quiet")
+    func legacyFireWithoutProof() async throws {
+        let store = temporarySnapshotStore()
+        defer { try? FileManager.default.removeItem(at: store.directoryURL) }
+        let encoded = try JSONEncoder().encode(WeatherAwarenessSnapshot(accepted: record(alerts: [alert("warning")])))
+        var payload = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var risks = try #require(payload["risks"] as? [String: Any])
+        risks["fire"] = FireRiskLevel.clear.rawValue
+        payload["risks"] = risks
+        try FileManager.default.createDirectory(at: store.directoryURL, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: payload).write(to: store.fileURL)
+        let result = try #require(assessment(await store.read(now: now)))
+        #expect(result.risks.fire == nil)
+        #expect(result.events.map(\.id) == ["warning"])
+        #expect(result.riskFreshness == .current)
+    }
+
     @Test("Quiet response separates accepted check time from invocation-time event validity")
     func expiredWarningQuietResponse() throws {
         let acceptedSnapshot = WeatherAwarenessSnapshot(accepted: record(
@@ -142,13 +159,13 @@ struct WeatherAwarenessResultTests {
         let risk = try #require(assessment(await file.read(now: now.addingTimeInterval(3))))
         #expect(risk.location.projectionKey == HomeProjection.projectionKey(for: first))
         #expect(risk.risks.storm == .enhanced)
-        #expect(risk.risks.fire == .clear)
+        #expect(risk.risks.fire == nil)
         _ = try await home.commitCore(.init(slowProducts: (.high, .allClear, .critical), updatesConvectiveRisk: false),
                                       for: second, loadedAt: now.addingTimeInterval(4))
         let fire = try #require(assessment(await file.read(now: now.addingTimeInterval(4))))
         #expect(fire.location.projectionKey == HomeProjection.projectionKey(for: second))
         #expect(fire.risks.storm == .slight)
-        #expect(fire.risks.fire == .critical)
+        #expect(fire.risks.fire == nil)
         _ = try await home.commitCore(.init(hotAlerts: ([], [])), for: first, loadedAt: now.addingTimeInterval(5))
         let quiet = try #require(assessment(await file.read(now: now.addingTimeInterval(5))))
         #expect(quiet.location.projectionKey == HomeProjection.projectionKey(for: first))
@@ -505,7 +522,7 @@ struct WeatherAwarenessResultTests {
         let quiet = try assessment(record())
         #expect(quiet.risks.storm == .allClear)
         #expect(quiet.risks.severe == .allClear)
-        #expect(quiet.risks.fire == .clear)
+        #expect(quiet.risks.fire == nil)
         #expect(quiet.riskFreshness == .current)
         #expect(quiet.hasCurrentQuietAlerts)
 
