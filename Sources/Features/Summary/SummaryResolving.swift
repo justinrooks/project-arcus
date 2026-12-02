@@ -30,166 +30,71 @@ extension SummarySection {
     ]
 }
 
-enum SummaryProviderTask: Hashable {
-    case location
-    case weather
-    case stormRisk
-    case alerts
-    case finalizing
-
-    var statusMessage: String {
-        switch self {
-        case .location:
-            "Getting your conditions ready…"
-        case .weather:
-            "Updating your conditions…"
-        case .stormRisk:
-            "Getting storm risk…"
-        case .alerts:
-            "Bringing in local alerts…"
-        case .finalizing:
-            "Updating your conditions…"
-        }
-    }
-}
-
 struct SummaryResolutionState: Equatable {
-    private(set) var activeTasks: [SummaryProviderTask] = []
-    private(set) var resolvingSections: Set<SummarySection> = []
-    private(set) var lastCompletedTask: SummaryProviderTask?
-    private(set) var lastCompletedAt: Date?
-    private(set) var conditionsUpdatedAt: Date?
-    private var taskSections: [SummaryProviderTask: Set<SummarySection>] = [:]
-
-    var isRefreshing: Bool {
-        activeTasks.isEmpty == false
-    }
-
-    var primaryActiveMessage: String? {
-        activeTasks
-            .min(by: { $0.priority < $1.priority })?
-            .statusMessage
-    }
-
-    var activeMessages: [String] {
-        activeTasks.map(\.statusMessage)
-    }
-
-    var recentCompletedDeadline: Date? {
-        guard let lastCompletedAt else { return nil }
-        return lastCompletedAt.addingTimeInterval(1.25)
-    }
-
-    var recentCompletedMessage: String? {
-        guard
-            let lastCompletedTask,
-            let recentCompletedDeadline,
-            Date() <= recentCompletedDeadline
-        else {
-            return nil
-        }
-
-        switch lastCompletedTask {
-        case .location, .weather, .finalizing:
-            return "Updated conditions"
-        case .stormRisk:
-            return "Got storm risk"
-        case .alerts:
-            return "Checked local alerts"
-        }
-    }
-
-    var conditionsUpdatedDeadline: Date? {
-        guard conditionsUpdatedAt != nil else { return nil }
-        return conditionsUpdatedAt?.addingTimeInterval(1.25)
-    }
-
-    var conditionsUpdatedMessage: String? {
-        guard let conditionsUpdatedDeadline, Date() <= conditionsUpdatedDeadline else { return nil }
-        return "Conditions up to date"
-    }
+    var resolvingSections: Set<SummarySection> = []
+    var activeSections: Set<SummarySection> = []
 
     func isResolving(_ section: SummarySection) -> Bool {
         resolvingSections.contains(section)
     }
 
-    mutating func begin(task: SummaryProviderTask, sections: some Sequence<SummarySection>) {
-        if activeTasks.contains(task) == false {
-            activeTasks.append(task)
-        }
-
-        var trackedSections = taskSections[task, default: []]
-        for section in sections {
-            resolvingSections.insert(section)
-            trackedSections.insert(section)
-        }
-        taskSections[task] = trackedSections
-
-        if task == .finalizing {
-            lastCompletedTask = nil
-            lastCompletedAt = nil
-            conditionsUpdatedAt = nil
-        }
-    }
-
-    mutating func finish(
-        task: SummaryProviderTask,
-        resolvedSections: some Sequence<SummarySection>,
-        completedAt: Date = .now
-    ) {
-        var trackedSections = taskSections[task, default: []]
-        for section in resolvedSections {
-            resolvingSections.remove(section)
-            trackedSections.remove(section)
-        }
-
-        if trackedSections.isEmpty {
-            taskSections.removeValue(forKey: task)
-            activeTasks.removeAll { $0 == task }
-        } else {
-            taskSections[task] = trackedSections
-        }
-
-        lastCompletedTask = task
-        lastCompletedAt = completedAt
-    }
-
-    mutating func reset() {
-        activeTasks.removeAll()
-        resolvingSections.removeAll()
-        lastCompletedTask = nil
-        lastCompletedAt = nil
-        conditionsUpdatedAt = nil
-        taskSections.removeAll()
-    }
-
-    mutating func finishAll(
-        completedTask: SummaryProviderTask = .finalizing,
-        completedAt: Date = .now,
-        conditionsUpdated: Bool = false
-    ) {
-        activeTasks.removeAll()
-        resolvingSections.removeAll()
-        taskSections.removeAll()
-        lastCompletedTask = completedTask
-        lastCompletedAt = completedAt
-        conditionsUpdatedAt = conditionsUpdated ? completedAt : nil
+    func showsActivity(_ section: SummarySection) -> Bool {
+        activeSections.contains(section)
     }
 }
 
-private extension SummaryProviderTask {
-    var priority: Int {
-        switch self {
-        case .location:
-            0
-        case .weather:
-            1
-        case .stormRisk:
-            2
-        case .alerts:
-            3
-        case .finalizing:
-            4
+struct TodayActivityDot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hasPassedDelay = false
+    @State private var isOnscreen = false
+
+    let isActive: Bool
+    let accessibilityLabel: LocalizedStringKey
+
+    private var showsDot: Bool {
+        isActive && hasPassedDelay && isOnscreen
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(width: 8, height: 8)
+            .overlay {
+                if showsDot {
+                    dot
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text(accessibilityLabel))
+                        .transition(.opacity)
+                }
+            }
+            .allowsHitTesting(false)
+            .animation(SkyAwareMotion.activityFade(reduceMotion), value: showsDot)
+            .onScrollVisibilityChange(threshold: 0.01) { isOnscreen = $0 }
+            .task(id: isActive) {
+                hasPassedDelay = false
+                guard isActive else { return }
+                do {
+                    try await Task.sleep(for: SkyAwareMotion.activityDelay)
+                    try Task.checkCancellation()
+                    hasPassedDelay = true
+                } catch {
+                    // SwiftUI cancels the delay when activity ends or the surface disappears.
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var dot: some View {
+        if reduceMotion {
+            Circle().fill(.secondary)
+        } else {
+            PhaseAnimator([false, true]) { expanded in
+                Circle()
+                    .fill(.secondary)
+                    .scaleEffect(expanded ? 1 : 0.75)
+                    .opacity(expanded ? 1 : 0.65)
+            } animation: { _ in
+                SkyAwareMotion.activityBreath
+            }
         }
     }
 }

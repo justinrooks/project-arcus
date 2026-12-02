@@ -56,16 +56,6 @@ enum TodayContentState: Sendable, Equatable {
         self == .noCacheResolving
     }
 
-    var showsCalmUpdatingCue: Bool {
-        switch self {
-        case .refreshFailedWithCache:
-            true
-        case .noCacheResolving, .cachedRefreshing, .quietRefreshing, .current,
-             .staleRefreshing, .degraded, .unavailable:
-            false
-        }
-    }
-
     var manualRefreshStatusMessage: String? {
         switch self {
         case .refreshFailedWithCache:

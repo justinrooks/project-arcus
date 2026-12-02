@@ -1124,15 +1124,20 @@ final class SkyAwareUITests: XCTestCase {
 
         app.terminate()
 
-        let darkApp = launchStormSetupFixtureApp(colorScheme: "dark")
+        let darkApp = launchStormSetupFixtureApp(colorScheme: "dark", fixture: "refreshing-supportive")
         XCTAssertTrue(darkApp.tabBars.buttons["Today"].waitForExistence(timeout: 10), "Expected Today tab to exist in dark appearance.")
         XCTAssertTrue(darkApp.buttons["summary-storm-setup-card"].waitForExistence(timeout: 10), "Expected Storm Setup card to appear in dark appearance.")
-        saveScreenshot(darkApp, named: "storm-setup-summary-dark")
+        XCTAssertFalse(darkApp.staticTexts["Updating your conditions…"].exists)
+        XCTAssertFalse(darkApp.staticTexts["Conditions up to date"].exists)
 
         let darkSummaryScrollView = darkApp.scrollViews["summary-scroll"]
         XCTAssertTrue(darkSummaryScrollView.waitForExistence(timeout: 10), "Expected Summary scroll view to exist in dark appearance.")
         let darkStormSetupCard = darkApp.buttons["summary-storm-setup-card"]
         scrollUntilHittable(darkStormSetupCard, in: darkSummaryScrollView)
+        let localActivity = darkApp.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == %@", "Refreshing Storm Setup")).firstMatch
+        XCTAssertTrue(localActivity.waitForExistence(timeout: 2), "Expected accessible activity on cached Storm Setup.")
+        saveScreenshot(darkApp, named: "storm-setup-summary-dark")
         darkStormSetupCard.tap()
 
         let darkDetailTitle = darkApp.navigationBars["Storm Setup"]
@@ -1740,6 +1745,8 @@ final class SkyAwareUITests: XCTestCase {
         app.launchEnvironment["UI_TESTS_SUPPRESS_LOCATION_RESTRICTED_SHEET"] = "1"
         app.launchEnvironment["UI_TESTS_STATIC_HOME"] = "1"
         app.launchEnvironment["UI_TESTS_NO_CACHE_RESOLVING"] = "1"
+        // The empty static fixture does not launch ingestion. Hold the resolving surface for inspection.
+        app.launchEnvironment["SKYAWARE_DEBUG_SHOW_NO_CACHE_RESOLVING"] = "1"
 
         if let colorScheme {
             app.launchEnvironment["UI_TESTS_COLOR_SCHEME"] = colorScheme
@@ -1755,17 +1762,21 @@ final class SkyAwareUITests: XCTestCase {
 
     @MainActor
     private func assertNoCacheResolvingPresentation(in app: XCUIApplication, appearance: String) {
-        let resolvingSurface = app.otherElements["today-no-cache-resolving"]
+        let resolvingText = app.staticTexts.matching(identifier: "today-no-cache-resolving")
+        let title = resolvingText.matching(NSPredicate(format: "label == %@", "Preparing your local weather picture"))
         XCTAssertTrue(
-            resolvingSurface.waitForExistence(timeout: 10),
-            "Expected the no-cache resolving surface in \(appearance) appearance."
+            title.firstMatch.waitForExistence(timeout: 10),
+            "Expected the no-cache resolving title in \(appearance) appearance."
         )
         let alertsTab = app.tabBars.buttons["Alerts"]
         XCTAssertTrue(alertsTab.waitForExistence(timeout: 10), "Expected the tab bar to remain available while resolving.")
-        XCTAssertTrue(app.staticTexts["Getting your conditions ready"].exists, "Expected the resolving title.")
-        XCTAssertTrue(app.staticTexts["Finding your location…"].exists, "Expected the active resolving message.")
         XCTAssertTrue(
-            app.activityIndicators.firstMatch.waitForExistence(timeout: 2),
+            resolvingText.matching(NSPredicate(format: "label == %@", "Checking conditions and alerts for your area."))
+                .firstMatch.exists,
+            "Expected the initial resolving message."
+        )
+        XCTAssertTrue(
+            app.activityIndicators["today-no-cache-resolving"].waitForExistence(timeout: 2),
             "Expected a visible progress affordance while no accepted content is available."
         )
         XCTAssertFalse(app.scrollViews["summary-scroll"].exists, "Summary content must remain absent while resolving.")

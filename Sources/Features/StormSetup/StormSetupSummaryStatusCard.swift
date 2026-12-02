@@ -6,16 +6,7 @@
 import SwiftUI
 
 struct StormSetupSummaryStatusCard: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
-
     let presentation: StormSetupSummaryStatusPresentation
-    private let reduceMotionOverride: Bool?
-
-    init(presentation: StormSetupSummaryStatusPresentation, reduceMotionOverride: Bool? = nil) {
-        self.presentation = presentation
-        self.reduceMotionOverride = reduceMotionOverride
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -55,9 +46,8 @@ struct StormSetupSummaryStatusCard: View {
 
     @ViewBuilder
     private var statusSymbol: some View {
-        if presentation.showsProgress, (reduceMotionOverride ?? reduceMotion) == false {
-            ProgressView()
-                .controlSize(.small)
+        if presentation.showsProgress {
+            TodayActivityDot(isActive: true, accessibilityLabel: "Refreshing Storm Setup")
                 .frame(width: 20, height: 20)
                 .accessibilityHidden(true)
         } else {
@@ -101,15 +91,4 @@ struct StormSetupSummaryStatusCard: View {
     .padding()
     .background(.skyAwareBackground)
     .environment(\.dynamicTypeSize, .accessibility1)
-}
-
-#Preview("Storm Setup Status - Analyzing Reduce Motion") {
-    StormSetupSummaryStatusCard(presentation: .init(
-        title: "Analyzing your storm setup",
-        message: "Checking local ingredients and guidance for your area.",
-        symbolName: "cloud.bolt.fill",
-        showsProgress: true
-    ), reduceMotionOverride: true)
-    .padding()
-    .background(.skyAwareBackground)
 }

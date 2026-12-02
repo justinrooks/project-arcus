@@ -15,6 +15,7 @@ struct SkyAwareMotionTests {
 
     @Test("Reduce Motion removes nonessential motion tokens")
     func reduceMotionRemovesNonessentialMotionTokens() {
+        #expect(SkyAwareMotion.activityFade(true) == nil)
         #expect(SkyAwareMotion.resolve(true) == nil)
         #expect(SkyAwareMotion.settle(true) == nil)
         #expect(SkyAwareMotion.message(true) == nil)

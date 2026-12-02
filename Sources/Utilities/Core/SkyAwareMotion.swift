@@ -16,6 +16,13 @@ enum SkyAwareMotion {
     static let ambientPulseDuration: Double = 3.0
     static let ambientDriftDuration: Double = 10.0
 
+    static let activityDelay: Duration = .milliseconds(400)
+    static let activityBreath = Animation.easeInOut(duration: 1.25)
+
+    static func activityFade(_ reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .easeInOut(duration: 0.2)
+    }
+
     static func resolve(_ reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : .easeOut(duration: 0.45)
     }

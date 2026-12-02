@@ -10,9 +10,10 @@ import Foundation
 import OSLog
 import ArcusCore
 
-enum HomeIngestionProgressScope: Sendable, Equatable {
+enum HomeIngestionProgressScope: Sendable, Hashable {
     case location(HomeIngestionLane)
-    case lane(HomeIngestionLane)
+    case lane(HomeIngestionLane, refreshKey: LocationContext.RefreshKey? = nil)
+    case outlook(refreshKey: LocationContext.RefreshKey?)
 }
 
 enum HomeIngestionProgressEvent: Sendable, Equatable {
@@ -21,7 +22,44 @@ enum HomeIngestionProgressEvent: Sendable, Equatable {
     case skipped(HomeIngestionProgressScope)
 }
 
-typealias HomeIngestionProgressHandler = @Sendable (HomeIngestionProgressEvent) async -> Void
+struct HomeIngestionProgress: Sendable {
+    let runID: UUID
+    private(set) var revision = 0
+    private(set) var latestEvent: HomeIngestionProgressEvent?
+    private(set) var activeScopes: Set<HomeIngestionProgressScope> = []
+    private(set) var stormSetupRefreshKey: LocationContext.RefreshKey?
+
+    init(runID: UUID) {
+        self.runID = runID
+    }
+
+    var replay: Self {
+        var snapshot = self
+        snapshot.latestEvent = nil
+        return snapshot
+    }
+
+    mutating func record(_ event: HomeIngestionProgressEvent) {
+        revision += 1
+        latestEvent = event
+        switch event {
+        case .started(let scope):
+            activeScopes.insert(scope)
+        case .completed(let scope), .skipped(let scope):
+            activeScopes.remove(scope)
+        }
+    }
+
+    mutating func recordStormSetupActivity(_ key: LocationContext.RefreshKey?) -> Bool {
+        guard stormSetupRefreshKey != key else { return false }
+        stormSetupRefreshKey = key
+        latestEvent = nil
+        revision += 1
+        return true
+    }
+}
+
+typealias HomeIngestionProgressHandler = @Sendable (HomeIngestionProgress) async -> Void
 
 struct HomeIngestionCorePublication: Sendable, Equatable {
     let locationSnapshot: LocationSnapshot?
@@ -145,13 +183,13 @@ typealias HomeIngestionPublicationHandler = @Sendable (HomeIngestionPublication)
 struct HomeIngestionRunProgress: Sendable {
     let runID: UUID
     let markHotAlertsCompleted: @Sendable () async -> Void
-    let report: HomeIngestionProgressHandler
+    let report: @Sendable (HomeIngestionProgressEvent) async -> Void
     let publish: HomeIngestionPublicationHandler
 
     init(
         runID: UUID = UUID(),
         markHotAlertsCompleted: @escaping @Sendable () async -> Void,
-        report: @escaping HomeIngestionProgressHandler,
+        report: @escaping @Sendable (HomeIngestionProgressEvent) async -> Void,
         publish: @escaping HomeIngestionPublicationHandler = { _ in }
     ) {
         self.runID = runID
@@ -479,17 +517,17 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         var hotFeedSyncOutcome: HotFeedSyncOutcome?
         if plan.lanes.contains(.hotAlerts) {
             if shouldSyncHotFeeds(plan: plan, now: now) {
-                await progress.report(.started(.lane(.hotAlerts)))
+                await progress.report(.started(.lane(.hotAlerts, refreshKey: context?.refreshKey)))
                 if plan.remoteAlertContext == nil || plan.lanes != [.hotAlerts] {
                     await recordHotFeedStart(feedID: hotFeedID, attemptedAt: now)
                 }
                 environment.logger.info("Running home ingestion hot-alert sync mode=\(executionMode.logName, privacy: .public)")
                 hotFeedSyncOutcome = await syncHotFeeds(plan: plan, context: context, executionMode: executionMode)
                 try await throwIfBackgroundDeadlineExceeded()
-                await progress.report(.completed(.lane(.hotAlerts)))
+                await progress.report(.completed(.lane(.hotAlerts, refreshKey: context?.refreshKey)))
                 environment.logger.debug("Finished home ingestion hot-alert sync")
             } else {
-                await progress.report(.skipped(.lane(.hotAlerts)))
+                await progress.report(.skipped(.lane(.hotAlerts, refreshKey: context?.refreshKey)))
                 environment.logger.debug("Skipping home ingestion hot-alert sync reason=freshness")
             }
         }
@@ -542,7 +580,10 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                 }
             }
             if slowFeedAdmission.maps || slowFeedAdmission.outlooks || revalidatingFire {
-                await progress.report(.started(.lane(.slowProducts)))
+                let scope: HomeIngestionProgressScope = slowFeedAdmission.maps || revalidatingFire
+                    ? .lane(.slowProducts, refreshKey: context?.refreshKey)
+                    : .outlook(refreshKey: context?.refreshKey)
+                await progress.report(.started(scope))
                 environment.logger.info("Running home ingestion slow-product sync mode=\(executionMode.logName, privacy: .public)")
                 slowFeedSyncOutcome = await syncSlowFeeds(
                     maps: slowFeedAdmission.maps,
@@ -571,10 +612,10 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                         freshness.lastOutlookSyncAt = outlookOutcome.isCanonicalAcceptance ? now : nil
                     }
                 }
-                await progress.report(.completed(.lane(.slowProducts)))
+                await progress.report(.completed(scope))
                 environment.logger.debug("Finished home ingestion slow-product sync")
             } else {
-                await progress.report(.skipped(.lane(.slowProducts)))
+                await progress.report(.skipped(.lane(.slowProducts, refreshKey: context?.refreshKey)))
                 environment.logger.debug("Skipping home ingestion slow-product sync reason=freshness")
             }
         }
@@ -1326,7 +1367,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             lastSync: freshness.lastWeatherSyncAt,
             force: plan.forcedLanes.contains(.weather)
         ) else {
-            await progress.report(.skipped(.lane(.weather)))
+            await progress.report(.skipped(.lane(.weather, refreshKey: context.refreshKey)))
             environment.logger.debug("Skipping home ingestion weather refresh reason=freshness")
             return .init(result: .skipped, wasAttempted: false, networkSucceededAt: nil)
         }
@@ -1335,7 +1376,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             latitude: context.snapshot.coordinates.latitude,
             longitude: context.snapshot.coordinates.longitude
         )
-        await progress.report(.started(.lane(.weather)))
+        await progress.report(.started(.lane(.weather, refreshKey: context.refreshKey)))
         await recordWeatherFeedStart(feedID: feedID, attemptedAt: now)
         environment.logger.info("Running home ingestion weather refresh")
         let weatherResult = await environment.weatherClient.currentWeather(for: location)
@@ -1358,7 +1399,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         case .skipped:
             environment.logger.debug("Finished home ingestion weather refresh result=skipped")
         }
-        await progress.report(.completed(.lane(.weather)))
+        await progress.report(.completed(.lane(.weather, refreshKey: context.refreshKey)))
         return .init(result: weatherResult, wasAttempted: true, networkSucceededAt: networkSucceededAt)
     }
 

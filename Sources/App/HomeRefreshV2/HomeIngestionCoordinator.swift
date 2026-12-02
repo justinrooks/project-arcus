@@ -83,6 +83,7 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
     private var activeRemoteAcceptance: RemoteAcceptance?
     private var activeExecutionContext: BackgroundRefreshExecutionContext?
     private var activeRunNumber = 0
+    private var activeProgress: HomeIngestionProgress?
     private var activeRunStartedAt: Date?
     private var activeRunCanAbsorbRemoteHotAlert = false
     private var activeRunHasFireAndForgetOwner = false
@@ -266,9 +267,22 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
             Task { await observer(acceptance.alert) }
         }
 
+        if earliestRunNumber == activeRunNumber, waiter.progress != nil {
+            let waiterID = waiter.id
+            Task { await replayProgress(to: waiterID) }
+        }
+
         #if DEBUG
         notifyWaiterCountObservers()
         #endif
+    }
+
+    private func replayProgress(to waiterID: UUID) async {
+        guard let waiter = waiters[waiterID], waiter.earliestRunNumber == activeRunNumber,
+              let observer = waiter.progress, let progress = activeProgress, progress.revision > 0
+        else { return }
+        // A newer progress update can arrive while this callback crosses actors.
+        await observer(progress.replay)
     }
 
     private func cancelWaiter(withID waiterID: UUID) {
@@ -350,6 +364,7 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
         activeRunNumber += 1
         let runNumber = activeRunNumber
         activePlan = plan
+        activeProgress = HomeIngestionProgress(runID: runID)
         activeExecutionContext = executionContext
         activeRemoteAcceptance = nil
         activeRunStartedAt = Date()
@@ -370,7 +385,7 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
                                 await self.markHotAlertsCompleted(for: plan)
                             },
                             report: { event in
-                                await self.reportProgress(event, for: plan)
+                                await self.reportProgress(event, for: plan, runID: runID)
                             },
                             publish: { publication in
                                 await self.publish(publication, for: plan, runID: runID)
@@ -397,6 +412,7 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
             Int(Date().timeIntervalSince(startedAt) * 1000)
         } ?? 0
         activePlan = nil
+        activeProgress = nil
         activeTask = nil
         activeExecutionContext = nil
         activeRemoteAcceptance = nil
@@ -485,16 +501,24 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
         for observer in observers { await observer(alert) }
     }
 
-    private func reportProgress(_ event: HomeIngestionProgressEvent, for plan: HomeIngestionPlan) async {
-        if event == .completed(.lane(.hotAlerts)) {
+    private func reportProgress(_ event: HomeIngestionProgressEvent, for plan: HomeIngestionPlan, runID: UUID) async {
+        guard var progress = activeProgress, progress.runID == runID else { return }
+        progress.record(event)
+        activeProgress = progress
+
+        if case .completed(.lane(.hotAlerts, _)) = event {
             markHotAlertsCompleted(for: plan)
         }
 
+        await notifyProgress(progress, for: plan)
+    }
+
+    private func notifyProgress(_ progress: HomeIngestionProgress, for plan: HomeIngestionPlan) async {
         let handlers = waiters.values.compactMap { waiter in
             waiter.earliestRunNumber <= activeRunNumber && plan.satisfies(waiter.requestedPlan) ? waiter.progress : nil
         }
         for handler in handlers {
-            await handler(event)
+            await handler(progress)
         }
     }
 
@@ -506,6 +530,21 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
         guard publication.runID == runID, activePlan == plan else { return }
         let handlers = waiters.values.compactMap { waiter in
             waiter.earliestRunNumber <= activeRunNumber && plan.satisfies(waiter.requestedPlan) ? waiter.publication : nil
+        }
+        if var progress = activeProgress, progress.runID == runID {
+            let didChange: Bool
+            switch publication.stage {
+            case .stormSetupStarted(let key):
+                didChange = progress.recordStormSetupActivity(key)
+            case .stormSetupFinished:
+                didChange = progress.recordStormSetupActivity(nil)
+            default:
+                didChange = false
+            }
+            if didChange {
+                activeProgress = progress
+                await notifyProgress(progress, for: plan)
+            }
         }
         for handler in handlers {
             await handler(publication)

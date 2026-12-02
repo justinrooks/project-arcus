@@ -751,6 +751,7 @@ private extension SkyAwareApp {
 
         return switch ProcessInfo.processInfo.environment["UI_TESTS_STORM_SETUP_FIXTURE"] {
         case "supportive": .supportive
+        case "refreshing-supportive": .refreshingSupportive
         case "weak": .weak
         case "analyzing": .analyzing
         case "unavailable": .unavailable
@@ -782,7 +783,7 @@ private struct UITestStormSetupFixture {
     let stormSetup: StormSetupDTO?
     let profileAnalysis: AnvilAnalyzeProfileResponse?
     let stormRisk: StormRiskLevel?
-    let isRefreshInFlight: Bool
+    var isRefreshInFlight: Bool
     var attemptResult: HomeStormSetupRefreshResult? = nil
 
     var currentResponse: StormSetupCurrentResponse? {
@@ -928,6 +929,12 @@ private struct UITestStormSetupFixture {
             isRefreshInFlight: false
         )
     }
+
+    static let refreshingSupportive: UITestStormSetupFixture = {
+        var fixture = supportive
+        fixture.isRefreshInFlight = true
+        return fixture
+    }()
 
     static let analyzing = UITestStormSetupFixture(
         context: supportive.context,

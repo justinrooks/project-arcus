@@ -363,7 +363,7 @@ import ArcusCore
             outlook: ConvectiveOutlook.sampleOutlookDtos.first,
             mesos: [],
             alerts: [],
-            resolutionState: SummaryPreviewData.calmRefreshState(primaryTask: .alerts)
+            resolutionState: SummaryPreviewData.calmRefreshState(activeSection: .alerts)
         )
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -399,7 +399,7 @@ import ArcusCore
             outlook: ConvectiveOutlook.sampleOutlookDtos.first,
             mesos: [],
             alerts: [],
-            resolutionState: SummaryPreviewData.calmRefreshState(primaryTask: .weather)
+            resolutionState: SummaryPreviewData.calmRefreshState()
         )
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -472,7 +472,7 @@ import ArcusCore
             outlook: ConvectiveOutlook.sampleOutlookDtos.first,
             mesos: MD.sampleDiscussionDTOs,
             alerts: Watch.sampleWatchRows,
-            resolutionState: SummaryPreviewData.calmRefreshState(primaryTask: .weather)
+            resolutionState: SummaryPreviewData.calmRefreshState()
         )
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -489,7 +489,7 @@ import ArcusCore
             outlook: ConvectiveOutlook.sampleOutlookDtos.first,
             mesos: MD.sampleDiscussionDTOs,
             alerts: Watch.sampleWatchRows,
-            resolutionState: SummaryPreviewData.calmRefreshState(primaryTask: .weather)
+            resolutionState: SummaryPreviewData.calmRefreshState()
         )
         .environment(\.colorScheme, .dark)
         .toolbar(.hidden, for: .navigationBar)
@@ -507,7 +507,7 @@ import ArcusCore
             outlook: ConvectiveOutlook.sampleOutlookDtos.first,
             mesos: MD.sampleDiscussionDTOs,
             alerts: Watch.sampleWatchRows,
-            resolutionState: SummaryPreviewData.calmRefreshState(primaryTask: .alerts)
+            resolutionState: SummaryPreviewData.calmRefreshState(activeSection: .alerts)
         )
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -549,7 +549,7 @@ import ArcusCore
             outlook: ConvectiveOutlook.sampleOutlookDtos.first,
             mesos: MD.sampleDiscussionDTOs,
             alerts: Watch.sampleWatchRows,
-            resolutionState: SummaryPreviewData.calmRefreshState(primaryTask: .weather),
+            resolutionState: SummaryPreviewData.calmRefreshState(),
             localAlertsDisplayState: .current(content: .populated, source: .cached)
         )
         .environment(\.dynamicTypeSize, .accessibility1)
@@ -854,9 +854,7 @@ private enum SummaryPreviewData {
         surfaceHeightMslM: 1132.4
     )
 
-    static func calmRefreshState(primaryTask: SummaryProviderTask = .weather) -> SummaryResolutionState {
-        var state = SummaryResolutionState()
-        state.begin(task: primaryTask, sections: [.conditions, .atmosphere, .alerts, .outlook])
-        return state
+    static func calmRefreshState(activeSection: SummarySection = .conditions) -> SummaryResolutionState {
+        SummaryResolutionState(activeSections: [activeSection])
     }
 }

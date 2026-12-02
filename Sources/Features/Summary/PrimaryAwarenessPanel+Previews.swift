@@ -176,9 +176,7 @@ private struct PrimaryAwarenessPanelPreviewCard: View {
 
     private var resolutionState: SummaryResolutionState {
         guard todayContentState == .noCacheResolving else { return SummaryResolutionState() }
-        var state = SummaryResolutionState()
-        state.begin(task: .finalizing, sections: [.fireRisk])
-        return state
+        return SummaryResolutionState(resolvingSections: [.fireRisk])
     }
 
     var body: some View {
