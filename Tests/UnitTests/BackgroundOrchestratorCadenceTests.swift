@@ -754,7 +754,7 @@ struct BackgroundOrchestratorCadenceTests {
     }
 
     enum MorningSources: CaseIterable {
-        case incompleteSPC, staleSPC, both, moved, movedWithCurrentWinter, withoutSPCLocation
+        case incompleteSPC, staleSPC, both, moved, movedWithCurrentWinter, withoutSPCLocation, forecastReadFailed
     }
 
     @Test("Morning delivery uses current accepted sources and shares a single daily claim",
@@ -781,7 +781,7 @@ struct BackgroundOrchestratorCadenceTests {
             snapshot.latestOutlook = Self.staleMorningOutlook(at: now)
         case .withoutSPCLocation:
             snapshot = .empty
-        case .both:
+        case .both, .forecastReadFailed:
             break
         }
 
@@ -791,7 +791,12 @@ struct BackgroundOrchestratorCadenceTests {
         let acceptedPoint = await WinterMorningPoint(location)
         let winter = Self.makeWinterAssessment(location)
         let system = try await makeRiskSystem(
-            coordinator: RecordingHomeIngestionCoordinator(snapshot: snapshot, runGate: ingestionGate),
+            coordinator: RecordingHomeIngestionCoordinator(
+                snapshot: snapshot, runGate: ingestionGate,
+                error: scenario == .forecastReadFailed
+                    ? HomeSnapshotStore.ForecastReadFailure(underlying: URLError(.timedOut), hotSnapshot: .empty)
+                    : nil
+            ),
             morningEngine: engine,
             riskChangeEngine: makeRiskChangeEngine(sender: riskSender),
             settingsProvider: StaticSettingsProvider(settings: Self.winterMorningSettings),
@@ -821,6 +826,17 @@ struct BackgroundOrchestratorCadenceTests {
         let first = await run.value
         #expect(first.didNotify == (scenario != .moved))
 
+        if scenario == .forecastReadFailed {
+            #expect(first.result == .failed)
+            #expect(first.feedsChanged.isEmpty)
+            let health = try #require(await system.latestHealthRecord())
+            #expect(health.didNotify)
+            #expect(health.reasonNoNotify == nil)
+            #expect(health.outcome == .failed)
+            #expect(health.ingestionOutcome == .failed)
+            #expect(try await system.recordedCadences() == [Cadence.short.minutes])
+        }
+
         let retry = try await makeRiskSystem(
             snapshot: spc, morningEngine: engine,
             riskChangeEngine: makeRiskChangeEngine(sender: riskSender),
@@ -844,6 +860,7 @@ struct BackgroundOrchestratorCadenceTests {
             #expect(message.body.contains("Minor winter impacts are forecast for Day 1 ("))
         } else {
             let genericTitle = scenario == .withoutSPCLocation || scenario == .movedWithCurrentWinter
+                || scenario == .forecastReadFailed
             let title = genericTitle ? "Winter Impacts" : "Winter Impacts for Denver, CO"
             #expect(message.title == title)
             let sections = message.body.components(separatedBy: "\n\n")
@@ -855,6 +872,31 @@ struct BackgroundOrchestratorCadenceTests {
             #expect(sections.count == (scenario == .staleSPC ? 2 : 1))
         }
         #expect(await riskSender.sent().count == (scenario == .movedWithCurrentWinter ? 1 : 0))
+    }
+
+    @Test("A failed outlook read without a Home location can still use the accepted winter point",
+          arguments: [URLError.Code.timedOut, .cancelled])
+    func winterMorningAfterOutlookReadFailure(code: URLError.Code) async throws {
+        let now = Self.morningTestTime
+        let spc = Self.makeRiskSnapshot(change: nil, at: now)
+        let location = try #require(spc.locationSnapshot.flatMap(WSSIAcceptedAssessment.Location.init))
+        let winter = Self.makeWinterAssessment(location)
+        let sender = RecordingRiskSender()
+        let engine = makeMorningEngine(sender: sender, gate: MorningGate(store: InMemoryMorningStore()), window: 7..<11)
+        let setup = try await makeSystem(
+            activeMesos: [], activeAlerts: [],
+            cachedSnapshotTimestamp: Date().addingTimeInterval(-10 * 60),
+            settings: Self.winterMorningSettings,
+            morningEngine: engine,
+            outlookReadError: URLError(code),
+            winterAssessmentSource: .init(load: { _, publish in publish(winter) }, currentLocation: { location }),
+            morningNow: { now }
+        )
+
+        let outcome = await setup.orchestrator.run()
+        #expect(outcome.result == .failed)
+        #expect(outcome.didNotify == (code == .timedOut))
+        #expect(await sender.sent().map(\.title) == (code == .timedOut ? ["Winter Impacts"] : []))
     }
 
     @Test("Opting out while acquiring the morning claim removes only winter content", arguments: [false, true])
@@ -1843,6 +1885,8 @@ private extension BackgroundOrchestratorCadenceTests {
         mesoEngine suppliedMesoEngine: MesoEngine? = nil,
         settingsProvider: (any NotificationSettingsProviding)? = nil,
         riskChangeEngine suppliedRiskChangeEngine: RiskChangeEngine? = nil,
+        outlookReadError: URLError? = nil,
+        winterAssessmentSource: BackgroundOrchestrator.WinterAssessmentSource? = nil,
         morningNow: @escaping @Sendable () -> Date = { .now },
         executionContextFactory: @escaping @Sendable (
             ContinuousClock.Instant
@@ -1857,7 +1901,7 @@ private extension BackgroundOrchestratorCadenceTests {
         try await MainActor.run { try TestStore.reset(BgRunSnapshot.self, in: container) }
 
         let healthStore = BgHealthStore(modelContainer: container)
-        let spc = FakeSpcProvider(activeMesos: activeMesos)
+        let spc = FakeSpcProvider(activeMesos: activeMesos, outlookReadError: outlookReadError)
         let alertProvider = FakeAlertProvider(activeAlerts: activeAlerts)
         let cachedContext = Self.makeContext(
             coordinates: CLLocationCoordinate2D(latitude: 35.2226, longitude: -97.4395),
@@ -1927,6 +1971,7 @@ private extension BackgroundOrchestratorCadenceTests {
             notificationSettingsProvider: settingsProvider ?? StaticSettingsProvider(settings: settings),
             pendingUploadDrainer: pendingUploadDrainer,
             morningFireAssessment: Self.acceptedMorningFire,
+            winterAssessmentSource: winterAssessmentSource,
             morningNow: morningNow,
             executionContextFactory: executionContextFactory,
             workDeadlineWaiter: workDeadlineWaiter
@@ -2067,8 +2112,11 @@ private actor FakeSpcProvider: SpcSyncing, SpcRiskQuerying, SpcOutlookQuerying {
     
     private let activeMesos: [MdDTO]
 
-    init(activeMesos: [MdDTO]) {
+    private let outlookReadError: URLError?
+
+    init(activeMesos: [MdDTO], outlookReadError: URLError? = nil) {
         self.activeMesos = activeMesos
+        self.outlookReadError = outlookReadError
     }
 
     func sync() async { syncCalls += 1 }
@@ -2112,7 +2160,8 @@ private actor FakeSpcProvider: SpcSyncing, SpcRiskQuerying, SpcOutlookQuerying {
     }
 
     func getConvectiveOutlooks() async throws -> [ConvectiveOutlookDTO] {
-        []
+        if let outlookReadError { throw outlookReadError }
+        return []
     }
 
     func queriedPoints() -> [CLLocationCoordinate2D] {
@@ -2199,6 +2248,7 @@ private actor FakeWeatherClient: HomeWeatherQuerying {
 
 private actor RecordingHomeIngestionCoordinator: HomeIngestionCoordinating {
     private let snapshot: HomeSnapshot
+    private let error: (any Error)?
     private let runGate: AsyncGate?
     private let suspendsUntilCancelled: Bool
     private var submittedRequests: [HomeIngestionRequest] = []
@@ -2207,9 +2257,11 @@ private actor RecordingHomeIngestionCoordinator: HomeIngestionCoordinating {
     init(
         snapshot: HomeSnapshot = .empty,
         runGate: AsyncGate? = nil,
-        suspendsUntilCancelled: Bool = false
+        suspendsUntilCancelled: Bool = false,
+        error: (any Error)? = nil
     ) {
         self.snapshot = snapshot
+        self.error = error
         self.runGate = runGate
         self.suspendsUntilCancelled = suspendsUntilCancelled
     }
@@ -2264,6 +2316,7 @@ private actor RecordingHomeIngestionCoordinator: HomeIngestionCoordinating {
         if let runGate {
             await runGate.wait()
         }
+        if let error { throw error }
         return snapshot
     }
 
@@ -2686,6 +2739,8 @@ private extension BackgroundOrchestratorCadenceTests {
         struct HealthRecord: Sendable {
             let didNotify: Bool
             let reasonNoNotify: String?
+            let outcome: BgRunOutcome?
+            let ingestionOutcome: BgPhaseOutcome?
         }
 
         func latestHealthRecord() async throws -> HealthRecord? {
@@ -2698,7 +2753,10 @@ private extension BackgroundOrchestratorCadenceTests {
                 guard let health = try context.fetch(descriptor).first else {
                     return nil
                 }
-                return HealthRecord(didNotify: health.didNotify, reasonNoNotify: health.reasonNoNotify)
+                return HealthRecord(
+                    didNotify: health.didNotify, reasonNoNotify: health.reasonNoNotify,
+                    outcome: health.outcome, ingestionOutcome: health.ingestionOutcome
+                )
             }
         }
 

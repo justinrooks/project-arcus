@@ -644,14 +644,16 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                 readsConvectiveRisk: readsConvectiveRisk
             )
         } catch let failure as HomeSnapshotStore.ForecastReadFailure {
-            guard let context, hotFeedSyncOutcome == .completeLocationScopedAcceptance else {
+            guard let context, let hotSnapshot = failure.hotSnapshot,
+                  hotFeedSyncOutcome == .completeLocationScopedAcceptance else {
+                if executionMode == .background { throw failure }
                 throw failure.underlying
             }
             try await checkHotOnlyPublicationBudget()
             let persistenceResult = await persistProjection(
                 for: plan,
                 context: context,
-                snapshot: failure.hotSnapshot,
+                snapshot: hotSnapshot,
                 weatherRefreshResult: .skipped,
                 loadedAt: now,
                 slowProductDecision: .init(
@@ -670,7 +672,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             await progress.publish(HomeIngestionPublication(
                 runID: progress.runID,
                 stage: .core(.init(
-                    snapshot: failure.hotSnapshot,
+                    snapshot: hotSnapshot,
                     acknowledgedProjection: acknowledgement.record,
                     hasAcceptedCoreSnapshot: false,
                     includesOutlookSnapshot: false

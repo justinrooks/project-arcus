@@ -412,6 +412,7 @@ actor BackgroundOrchestrator {
                         )
                         signposter.endInterval("Unified Background Ingestion", ingestionInterval)
                     } catch {
+                        if clock.now >= workDeadline { await executionContext.deadlineState.markExceeded() }
                         let evidence = BackgroundIngestionEvidence(
                             duration: clock.now - ingestionStart,
                             outcome: await executionContext.deadlineState.exceeded()
@@ -425,7 +426,22 @@ actor BackgroundOrchestrator {
                             outcome: evidence.outcome
                         )
                         signposter.endInterval("Unified Background Ingestion", ingestionInterval)
-                        throw error
+                        guard evidence.outcome == .failed, error is HomeSnapshotStore.ForecastReadFailure else {
+                            throw error
+                        }
+                        try Task.checkCancellation()
+                        logger.error("Error refreshing background data: \(error.localizedDescription, privacy: .public)")
+                        // The winter assessment is independently accepted for the current point.
+                        let didNotify = try await attemptWinterOnly(at: nil)
+                        try Task.checkCancellation()
+                        return .init(
+                            result: .failed,
+                            didNotify: didNotify,
+                            notificationReason: didNotify ? nil : "Error refreshing background data",
+                            cadence: .short,
+                            cadenceReason: "Background refresh failed",
+                            feedsChanged: []
+                        )
                     }
 
                     try Task.checkCancellation()
