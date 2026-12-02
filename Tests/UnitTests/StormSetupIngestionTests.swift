@@ -3091,6 +3091,17 @@ private actor StormSetupTestSpcProvider: SpcSyncing, SpcRiskQuerying, SpcOutlook
         return mapSyncOutcome
     }
 
+    func revalidateMapProductsForFireProjection() async -> SpcMapSyncOutcome {
+        let outcome = await syncMapProductsOutcome()
+        guard outcome == .accepted else { return outcome }
+        let now = Date()
+        return .init(
+            convective: .accepted, fire: .accepted,
+            fireSource: .forecast(issued: now, valid: now, expires: now.addingTimeInterval(3600)),
+            fireTransportSource: .live
+        )
+    }
+
     func syncTextProducts() async {}
 
     func syncConvectiveOutlooks() async -> SpcOutlookSyncOutcome {

@@ -22,6 +22,30 @@ private struct FireMockClient: SpcClient {
 
 @Suite("SpcProvider.syncMapProducts", .serialized)
 struct SpcProviderSyncMapProductsTests {
+    @Test("Fire projection recovery bypasses the HTTP cache only for Fire", arguments: [false, true])
+    func fireProjectionRecoveryUsesExplicitRevalidation(revalidationFails: Bool) async throws {
+        let container = try await makeMapSyncContainer()
+        let http = FireRecoveryHTTPClient(body: emptyGeoJSONData(), revalidationFails: revalidationFails)
+        let provider = makeSpcProviderForMapSyncTests(container: container, client: SpcHttpClient(http: http))
+
+        let ordinary = await provider.syncMapProductsOutcome()
+        try #require(ordinary.fireTransportSource == .localCache)
+        let recovery = await provider.revalidateMapProductsForFireProjection()
+        #expect(await http.explicitPaths == ["/products/fire_wx/day1fw_windrh.lyr.geojson"])
+        #expect(await http.explicitCacheDirectives == ["no-cache"])
+        if revalidationFails {
+            #expect(recovery.fire == .rejected)
+            #expect(recovery.fireSource == nil)
+            #expect(recovery.fireTransportSource == nil)
+        } else {
+            #expect(recovery.fire == .accepted)
+            #expect(recovery.fireTransportSource == .live)
+            #expect(recovery.fireSource != nil)
+            let nextOrdinary = await provider.syncMapProductsOutcome()
+            #expect(nextOrdinary.fire == .skipped)
+        }
+    }
+
     enum InvalidDay1OrderingCandidate: Sendable {
         case olderIssuance
         case olderValidityStart
@@ -1816,6 +1840,35 @@ struct SpcProviderSyncMapProductsTests {
     }
 }
 
+private actor FireRecoveryHTTPClient: HTTPClient {
+    private let body: Data
+    private let revalidationFails: Bool
+    private(set) var explicitPaths: [String] = []
+    private(set) var explicitCacheDirectives: [String?] = []
+
+    init(body: Data, revalidationFails: Bool) {
+        self.body = body
+        self.revalidationFails = revalidationFails
+    }
+
+    func get(_ url: URL, headers: [String: String], fallbackPolicy: HTTPFallbackPolicy) async throws -> HTTPResponse {
+        if fallbackPolicy == .explicitRevalidation {
+            explicitPaths.append(url.path)
+            explicitCacheDirectives.append(headers["Cache-Control"])
+            if revalidationFails { throw URLError(.notConnectedToInternet) }
+            return .init(status: 200, headers: [:], data: body, source: .live)
+        }
+        let source: HTTPResponse.Source = url.path.hasPrefix("/products/fire_wx/") ? .localCache : .live
+        return .init(status: 200, headers: [:], data: body, source: source)
+    }
+
+    func post(_ url: URL, headers: [String: String], body: Data?) async throws -> HTTPResponse {
+        throw URLError(.unsupportedURL)
+    }
+
+    nonisolated func clearCache() {}
+}
+
 private actor CountingMapSyncClient: SpcClient {
     private var geoJsonCalls = 0
     private var inFlightGeoJsonCalls = 0
@@ -2077,7 +2130,8 @@ func makeConvectiveMovementProviders(
     container: ModelContainer,
     now: Date,
     feedStateStore: FeedStateStore,
-    coherentUpcoming: Bool
+    coherentUpcoming: Bool,
+    effectiveTransport: HTTPResponse.Source = .live
 ) -> (effective: SpcProvider, futureOnly: SpcProvider, valid: Date?) {
     let issued = spcTimestamp(now.addingTimeInterval(-7200))
     let expires = spcTimestamp(now.addingTimeInterval(7200))
@@ -2100,7 +2154,8 @@ func makeConvectiveMovementProviders(
     ]
     return (
         makeSpcProviderForMapSyncTests(
-            container: container, client: ScriptedMapSyncClient(geoJsonByProduct: effective),
+            container: container,
+            client: ScriptedMapSyncClient(geoJsonByProduct: effective, transportSource: effectiveTransport),
             feedStateStore: feedStateStore
         ),
         makeSpcProviderForMapSyncTests(

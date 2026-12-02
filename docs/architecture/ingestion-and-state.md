@@ -217,6 +217,7 @@ The store atomically replaces the sidecar and bounds records by most recent atte
 
 - Hot and WeatherKit admission are scoped by projection identity. Missing location context cannot establish a location-scoped acceptance.
 - Current map admission requires usable records for both convective and fire domains, using the older accepted timestamp. Outlook admission is independent; successful map work cannot hide a failed outlook and vice versa.
+- Automatic foreground work requests map revalidation if the resolved projection has no Fire Risk. This bypasses the map cooldown for that assessment and requires a network-backed Fire acceptance before writing the local value.
 - Slow products and weather use an accepted-date predicate requiring positive generation, no latest failure or deferral, live/revalidated provenance and coherent acceptance time. Coherent hot admission uses its own positive-generation/no-failure predicate because it has a different acceptance boundary.
 - Forced lanes bypass the corresponding executor freshness interval, not all provider cooldowns, authorization, validity, cancellation or resource checks. Follow the individual policy and provider definitions for exact admission behavior.
 
@@ -264,6 +265,8 @@ Storm Setup specializes foreground HTTP with a 30-second timeout and no retry de
 ## Accepted visible revisions
 
 [HomeVisibleRevision](../../Sources/App/HomeVisibleRevision.swift) derives a location-scoped accepted presentation from persisted records. Its weather, storm risk, severe risk and fire risk core comes from one accepted projection, not a mixture of transient provider results. Independently accepted alerts/mesos, optional enrichment and location display metadata may advance without replacing that core. A new core requires accepted weather or applicable slow-product evidence; older same-key observations cannot replace it merely because another slice was updated.
+
+A newer commit can fill previously missing Fire Risk for the same projection while it retains the effective Day 1 revision and the weather acceptance marker. This completes the visible core without advancing the convective source timestamp.
 
 A hot-alert-only prime can update applicable alerts but cannot certify the weather/risk core. Preserve the historical hail-to-wind regression: a prime must not insert a false intermediate quiet assessment before the accepted replacement forecast. A complete slow-product certification normally requires both domain acceptance controls; current Day 1 revision revalidation and retained-assessment paths have their own explicit evidence rules. Refer to the executor and projection commit rather than inferring certification from a completed lane.
 

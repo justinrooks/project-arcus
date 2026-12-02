@@ -6,6 +6,7 @@
 - Follow [Prompt_Fu's shared engineering principles](https://github.com/justinrooks/Prompt_Fu/blob/main/docs/engineering.md) and use its [knowledge index](https://github.com/justinrooks/Prompt_Fu/blob/main/docs/README.md) to locate applicable guidance and reusable capabilities.
 - For cross-system work, consult the [Arcus ecosystem overview](https://github.com/justinrooks/Prompt_Fu/blob/main/docs/arcus/README.md). Verify implementation claims and contracts against their owning repositories.
 - Apply [Sources/AGENTS.md](Sources/AGENTS.md) when working in the app source. Load only relevant documents; historical plans and audits are not automatically current authority.
+- For work that derives or publishes “at my location” data, follow the [point-assessment contract](docs/architecture/location-and-lifecycle.md#point-assessment-contract), including movement within one H3 cell and supersession of an in-flight assessment.
 - For independent defect review, consult the [shared SkyAware reviewer](https://github.com/justinrooks/Prompt_Fu/blob/main/agents/skyaware-reviewer.toml) and apply local source requirements. Use the reviewer as read-only guidance, not a separate implementation workflow. For user-facing work, consult the product, brand, and design authorities linked from the knowledge index.
 - If shared guidance or local context tools are unavailable, state the limitation and proceed only where local evidence is sufficient.
 

@@ -107,9 +107,14 @@ protocol SpcClient: Sendable {
     func fetchGeoJsonData(for product: GeoJSONProduct, day: SPCForecastDay) async throws -> Data
     func fetchGeoJsonResponse(for product: GeoJSONProduct) async throws -> HTTPResponse
     func fetchGeoJsonResponse(for product: GeoJSONProduct, day: SPCForecastDay) async throws -> HTTPResponse
+    func fetchRevalidatedFireResponse() async throws -> HTTPResponse
 }
 
 extension SpcClient {
+    func fetchRevalidatedFireResponse() async throws -> HTTPResponse {
+        try await fetchGeoJsonResponse(for: .fireRH)
+    }
+
     func fetchCurrentOutlookResponse(for day: SPCForecastDay) async throws -> HTTPResponse {
         throw SpcError.missingData
     }
@@ -209,6 +214,13 @@ struct SpcHttpClient: SpcClient {
         )
         return try await fetchSpcResponse(for: url, headers: HTTPRequestHeaders.spcGeoJSON())
     }
+
+    func fetchRevalidatedFireResponse() async throws -> HTTPResponse {
+        let url = try getGeoJSONUrl(for: .fireRH, day: .current)
+        var headers = HTTPRequestHeaders.spcGeoJSON()
+        headers["Cache-Control"] = "no-cache"
+        return try await fetchSpcResponse(for: url, headers: headers, fallbackOverride: .explicitRevalidation)
+    }
     
     /// Wrapper func that pulls the rss data from spc
     /// - Parameter product: product to obtain data for
@@ -227,10 +239,14 @@ struct SpcHttpClient: SpcClient {
         return try await fetchSpcResponse(for: url, headers: HTTPRequestHeaders.spcRss())
     }
     
-    private func fetchSpcResponse(for url: URL, headers: [String: String]) async throws -> HTTPResponse {
+    private func fetchSpcResponse(
+        for url: URL,
+        headers: [String: String],
+        fallbackOverride: HTTPFallbackPolicy? = nil
+    ) async throws -> HTTPResponse {
         try Task.checkCancellation()
 
-        let resp = try await http.get(url, headers: headers, fallbackPolicy: fallbackPolicy)
+        let resp = try await http.get(url, headers: headers, fallbackPolicy: fallbackOverride ?? fallbackPolicy)
         try Task.checkCancellation()
 
         if resp.source != .live {
