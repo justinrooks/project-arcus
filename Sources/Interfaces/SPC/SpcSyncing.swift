@@ -47,6 +47,7 @@ enum SpcMapTransportSource: Sendable, Equatable {
 struct SpcFireAcceptance: Sendable {
     let source: SpcMapSourceIdentity
     let acceptingRevision: UUID?
+    let replacedPreviousRevision: Bool
 }
 
 struct SpcMapSyncOutcome: Sendable, Equatable {

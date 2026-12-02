@@ -726,6 +726,9 @@ extension SpcProvider: SpcSyncing {
             let acceptance = try await spcMapBatchPersistenceRepo.commitAcceptedFireBatch(
                 data: data, transport: transport, now: now, failureInjection: mapBatchPersistenceFailureInjection
             )
+            if acceptance.replacedPreviousRevision {
+                await onFireRevisionReplaced()
+            }
             return (.accepted, acceptance)
         } catch SpcFireSourceRejection.futureValidity(let valid) {
             return (.deferred(until: valid), nil)

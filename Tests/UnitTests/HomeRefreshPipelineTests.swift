@@ -4498,6 +4498,130 @@ struct HomeRefreshPipelineTests {
         #expect(expired.fireSource == nil)
     }
 
+    @Test("Replacing the Fire source retires both saved publications even when the new point save fails",
+          arguments: [false, true])
+    func fireSourceReplacementRetiresDownstreamEvidence(hasRegional: Bool) async throws {
+        let container = try fireAssessmentContainer()
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let awareness = WeatherAwarenessSnapshotStore(directoryURL: directory)
+        let widgetFile = WidgetSnapshotStore(directoryURL: directory)
+        let widget = WidgetSnapshotRefreshCoordinator(store: widgetFile, reloadTimeline: { _ in })
+        let store = HomeProjectionStore(modelContainer: container)
+        let repo = FireRiskRepo(modelContainer: container)
+        let now = Date()
+        let context = makeContext(latitude: 39.51, longitude: -104.99, timestamp: now.timeIntervalSince1970 - 20)
+        let issued = spcTimestamp(now - 3600)
+        _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+            data: makeFireData(issue: issued, valid: issued, expire: spcTimestamp(now + 3600)),
+            transport: .live, now: { now - 10 }
+        )
+        let warning = AlertDTO(
+            id: "retained-warning", messageId: nil, title: "Tornado Warning", headline: "Tornado Warning",
+            issued: now - 120, expires: now + 3600, ends: now + 3600, messageType: "Alert", sender: nil,
+            severity: "Severe", urgency: "Immediate", certainty: "Observed", description: "",
+            instruction: nil, response: nil, areaSummary: "", tornadoDetection: nil,
+            tornadoDamageThreat: nil, maxWindGust: nil, maxHailSize: nil, windThreat: nil,
+            hailThreat: nil, thunderstormDamageThreat: nil, flashFloodDetection: nil, flashFloodDamageThreat: nil
+        )
+        let regional = if hasRegional {
+            try await store.commitCore(.init(
+                slowProducts: (.enhanced, .allClear, nil),
+                convectiveSource: .forecast(issued: now - 120, valid: now - 120, expires: now + 3600),
+                hotAlerts: ([warning], [])
+            ), for: context, loadedAt: now - 60).record as HomeProjectionRecord?
+        } else {
+            nil as HomeProjectionRecord?
+        }
+        await store.configureAwarenessSnapshots(awareness)
+
+        let first = try #require(await repo.assessDay1WindRH(context.snapshot, at: now))
+        let commit = HomeFireProjectionCommit(
+            assessment: first, acceptingRevision: nil, observationAuthority: nil, observationExpiresAt: now + 300
+        )
+        let committed = try #require(await store.commitFire(commit, now: { now }))
+        let widgetA = try #require(await store.latestWidgetPublication())
+        try widget.refresh(scope: .fireProjection, input: .init(publication: widgetA, generatedAt: now))
+        let before = await awareness.read(now: now)
+        guard case .assessment(let firstAwareness) = before else {
+            Issue.record("Expected Fire revision A in cold awareness")
+            return
+        }
+        #expect(firstAwareness.risks.fire == .critical)
+        #expect(widgetA.fire?.source.revision == committed.revision)
+        guard case .snapshot(let firstWidget) = widgetFile.load() else {
+            Issue.record("Expected Fire revision A in cold widget data")
+            return
+        }
+        #expect(firstWidget.fireRisk?.severity == 8)
+
+        func provider(data: Data) -> SpcProvider {
+            makeSpcProviderForMapSyncTests(
+                container: container, client: FireMockClient(fireData: data),
+                onFireRevisionReplaced: {
+                    let latest = try? await store.latestWidgetPublication()
+                    #expect(latest?.fire == nil)
+                    #expect(latest?.projection == regional)
+                    await store.publishFireSourceReplacement(widgetRefresher: widget)
+                }
+            )
+        }
+
+        let rejected = await provider(data: Data()).syncMapProductsOutcome(now: { now })
+        #expect(rejected.fire == .rejected)
+        #expect(await awareness.read(now: now) == before)
+        #expect(try await store.latestWidgetPublication() == widgetA)
+        #expect(widgetFile.load() == .snapshot(firstWidget))
+
+        let gate = AsyncGate()
+        await store.setAwarenessPublicationCheckpointForTesting { _ in await gate.wait() }
+        let delayed = Task { try await store.commitFire(commit, now: { now }) }
+        let suspended = await waitUntil { await gate.isWaiting() }
+        let lateWidget = await store.widgetPublicationAfterFireCommit()
+        await store.setAwarenessPublicationCheckpointForTesting(nil)
+        guard suspended else {
+            await gate.open()
+            _ = try await delayed.value
+            Issue.record("Expected revision A's awareness write to suspend")
+            return
+        }
+
+        let replacement = spcTimestamp(now - 1800)
+        let accepted = await provider(data: makeFireData(
+            issue: replacement, valid: replacement, expire: spcTimestamp(now + 7200)
+        )).syncMapProductsOutcome(now: { now })
+        await gate.open()
+        _ = try await delayed.value
+        #expect(accepted.fire == .accepted)
+
+        let second = try #require(await repo.assessDay1WindRH(context.snapshot, at: now))
+        #expect(first.revision != second.revision)
+        let failedCommit = HomeFireProjectionCommit(
+            assessment: second, acceptingRevision: nil, observationAuthority: nil, observationExpiresAt: now
+        )
+        #expect(try await store.commitFire(failedCommit, now: { now }) == nil)
+        #expect(try await store.currentFireProjection(for: context.snapshot) == nil)
+        let late = try #require(lateWidget)
+        #expect(late.fire?.source.revision == first.revision)
+        try widget.refresh(scope: .fireProjection, input: .init(publication: late, generatedAt: now + 1))
+
+        guard case .snapshot(let cleared) = widgetFile.load() else {
+            Issue.record("Expected a replacement widget publication")
+            return
+        }
+        #expect(cleared.fireRisk == nil)
+        #expect(cleared.fireSource == nil)
+        #expect(cleared.locationSummary == firstWidget.locationSummary)
+        #expect(cleared.stormRisk == firstWidget.stormRisk)
+        #expect(cleared.severeRisk == firstWidget.severeRisk)
+        #expect(cleared.freshness == firstWidget.freshness)
+        #expect(cleared.alertFreshness == firstWidget.alertFreshness)
+        #expect(cleared.activeAlerts == firstWidget.activeAlerts)
+        #expect(await awareness.read(now: now + 1) == .select(
+            .init(regional: regional, fire: nil), now: now + 1
+        ))
+    }
+
     private func fireAssessmentContainer() throws -> ModelContainer {
         try TestStore.container(
             for: [HomeProjection.self, ConvectiveOutlook.self, MD.self, Watch.self,

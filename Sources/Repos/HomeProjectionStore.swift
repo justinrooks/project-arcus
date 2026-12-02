@@ -393,17 +393,23 @@ actor HomeProjectionStore {
         } catch {
             Logger.appHomeRefresh.error("Accepted awareness snapshot identity restoration failed")
         }
-        await publishAcceptedAwareness()
+        let hadFire: Bool
+        if case .assessment(let assessment) = persisted {
+            hadFire = assessment.fireSource != nil
+        } else {
+            hadFire = false
+        }
+        await publishAcceptedAwareness(retiringFire: hadFire)
     }
 
-    func publishAcceptedAwareness() async {
+    func publishAcceptedAwareness(retiringFire: Bool = false) async {
         guard awarenessPublisher != nil else { return }
         do {
             let current = try acceptedRegionalProjection()
             let regional = try current ?? acceptedRegionalProjection(retainPrior: true)
             let fire = publishedFire(near: regional)
             // Keep the explicitly last-assessed regional scope while a new one is unresolved.
-            guard current != nil || fire != nil else { return }
+            guard current != nil || fire != nil || retiringFire else { return }
             await publishAwareness(regional: regional, fire: fire)
         } catch {
             Logger.appHomeRefresh.error("Accepted awareness snapshot selection failed")
@@ -468,7 +474,37 @@ actor HomeProjectionStore {
     }
 
     func widgetPublicationAfterFireCommit() async -> WidgetSnapshotPublication? {
-        acceptedWidgetPublication
+        currentCachedWidgetPublication()
+    }
+
+    private func currentCachedWidgetPublication() -> WidgetSnapshotPublication? {
+        guard let cached = acceptedWidgetPublication, let fire = cached.fire else {
+            return acceptedWidgetPublication
+        }
+        let current = publishedFire(near: cached.projection)
+        guard current != fire else { return cached }
+        let publication = WidgetSnapshotPublication(projection: cached.projection, fire: current)
+        acceptedWidgetPublication = publication
+        return publication
+    }
+
+    /// Called after the accepted SPC revision changes, even if no point assessment follows.
+    func publishFireSourceReplacement(widgetRefresher: (any WidgetSnapshotRefreshing)?) async {
+        let regional = if let cached = acceptedWidgetPublication {
+            cached.projection
+        } else {
+            try? acceptedRegionalProjection(retainPrior: true)
+        }
+        let publication = makeWidgetPublication(for: regional)
+        acceptedWidgetPublication = publication
+        do {
+            try widgetRefresher?.refresh(
+                scope: .fireProjection, input: .init(publication: publication, generatedAt: .now)
+            )
+        } catch {
+            Logger.appHomeRefresh.error("Unable to refresh widgets after Fire source replacement")
+        }
+        await publishAcceptedAwareness(retiringFire: true)
     }
 
     private var retentionCoordinator: HomeProjectionRetentionCoordinator {
@@ -571,7 +607,7 @@ actor HomeProjectionStore {
 
     func latestWidgetPublication() throws -> WidgetSnapshotPublication? {
         // Reading or enriching a projection does not accept widget content or select its location.
-        if let acceptedWidgetPublication { return acceptedWidgetPublication }
+        if let publication = currentCachedWidgetPublication() { return publication }
         // Restore from canonical accepted domains on startup, never general modification time.
         let record = try acceptedRegionalProjection()
         let publication = makeWidgetPublication(for: record)

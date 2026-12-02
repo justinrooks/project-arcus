@@ -359,7 +359,7 @@ actor SpcMapBatchPersistenceRepo {
                    previous.payloadDigest == digest, previous.issued == window.issued,
                    previous.valid == window.valid, previous.expires == window.expires,
                    previous.geometryRowIDs == Set(replacedRows.map(\.id)), let source = previous.source {
-                    return .init(source: source, acceptingRevision: nil)
+                    return .init(source: source, acceptingRevision: nil, replacedPreviousRevision: false)
                 }
                 guard transport.isNetworkBacked else { throw SpcFireSourceRejection.unqualifiedTransport }
 
@@ -377,7 +377,10 @@ actor SpcMapBatchPersistenceRepo {
                 try Self.validateFireWindow(window, at: now())
                 try Task.checkCancellation()
                 try modelContext.save()
-                return .init(source: source, acceptingRevision: window == nil ? revision.id : nil)
+                return .init(
+                    source: source, acceptingRevision: window == nil ? revision.id : nil,
+                    replacedPreviousRevision: previous != nil
+                )
             } catch {
                 modelContext.rollback()
                 throw error
