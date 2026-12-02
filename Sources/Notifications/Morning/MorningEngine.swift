@@ -12,6 +12,7 @@ struct MorningEngine: Sendable {
     struct DeliveryAuthorization: Sendable {
         let time: Date
         let includeWinter: Bool
+        var includeSPC = true
     }
 
     private let logger = Logger.notificationsMorningEngine
@@ -52,7 +53,7 @@ struct MorningEngine: Sendable {
             // Claim admission can await storage while policy, time, or the accepted point changes.
             let authorization = await authorizeDelivery(ctx.winterImpact)
             delivery = authorization.flatMap {
-                rule.evaluate(ctx.atDeliveryTime($0.time, includeWinter: $0.includeWinter))
+                rule.evaluate(ctx.atDeliveryTime($0.time, includeWinter: $0.includeWinter, includeSPC: $0.includeSPC))
             }
         } else {
             delivery = event

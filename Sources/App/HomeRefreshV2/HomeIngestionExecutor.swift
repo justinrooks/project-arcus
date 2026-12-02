@@ -278,10 +278,6 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             }
         }
 
-        var shouldUpdateProjection: Bool {
-            updatesConvective || updatesFire
-        }
-
         var advancesCoreAcceptance: Bool {
             updatesConvective && updatesFire
         }
@@ -516,8 +512,9 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         } else {
             retainedFire = nil
         }
+        var committedFire: HomeFireProjectionCommit?
         if let retainedFire {
-            try await deliverFireAssessment(retainedFire, for: plan, fallback: context?.snapshot)
+            committedFire = try await deliverFireAssessment(retainedFire, for: plan, fallback: context?.snapshot)
         }
 
         var slowFeedSyncOutcome: SlowFeedSyncOutcome?
@@ -593,7 +590,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             } else {
                 acceptingRevision = nil
             }
-            try await deliverFireAssessment(
+            committedFire = try await deliverFireAssessment(
                 for: observation, plan: plan, fallback: context?.snapshot, acceptingRevision: acceptingRevision
             )
         }
@@ -669,6 +666,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                 loadedAt: now,
                 slowProductDecision: slowProductDecision,
                 day1Risk: day1Risk,
+                committedFire: slowFeedSyncOutcome?.map?.fire.authorizesProjection == false ? nil : committedFire,
                 acceptsHotFeedSnapshot: hotFeedSyncOutcome?.advancesFreshness == true
             )
             await recordHotFeedAttempt(
@@ -831,7 +829,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                   fallback: nil, allowsScheduledReuse: false, requiresAlwaysAuthorization: plan.executionClass == .background
               ),
               observation.hasSameObservation(as: requested) else { return }
-        try await deliverFireAssessment(for: observation, plan: plan, fallback: nil)
+        _ = try await deliverFireAssessment(for: observation, plan: plan, fallback: nil)
     }
 
     private func assessFire(
@@ -852,23 +850,25 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
     private func deliverFireAssessment(
         for observation: LocationSnapshot, plan: HomeIngestionPlan, fallback: LocationSnapshot?,
         acceptingRevision: UUID? = nil
-    ) async throws {
+    ) async throws -> HomeFireProjectionCommit? {
         guard let assessment = try await assessFire(for: observation, acceptingRevision: acceptingRevision)
-        else { return }
-        try await deliverFireAssessment(assessment, for: plan, fallback: fallback, acceptingRevision: acceptingRevision)
+        else { return nil }
+        return try await deliverFireAssessment(
+            assessment, for: plan, fallback: fallback, acceptingRevision: acceptingRevision
+        )
     }
 
     private func deliverFireAssessment(
         _ assessment: FirePointAssessment, for plan: HomeIngestionPlan, fallback: LocationSnapshot?,
         acceptingRevision: UUID? = nil
-    ) async throws {
+    ) async throws -> HomeFireProjectionCommit? {
         let session = environment.locationSession
         guard let store = environment.projectionStore,
               let latest = await session.fireObservation(
                   fallback: fallback, allowsScheduledReuse: plan.isScheduledBackgroundRefresh,
                   requiresAlwaysAuthorization: plan.executionClass == .background
                       && (plan.lanes.isEmpty || plan.provenance.contains(.locationChange))
-              ), latest.hasSameObservation(as: assessment.observation) else { return }
+              ), latest.hasSameObservation(as: assessment.observation) else { return nil }
         try await checkFireAssessmentAdmission()
         let maxAge = if plan.isScheduledBackgroundRefresh,
                         let fallback, latest.hasSameObservation(as: fallback) {
@@ -882,24 +882,26 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             observationExpiresAt: latest.timestamp.addingTimeInterval(maxAge)
         )
         do {
-            guard try await store.commitFire(commit, now: Date.init) != nil,
-                  plan.remoteAlertContext == nil,
-                  shouldRefreshHomeWidgetsForEnvironment(ProcessInfo.processInfo.environment),
-                  let refresher = environment.widgetSnapshotRefresher,
-                  let publication = await store.widgetPublicationAfterFireCommit() else { return }
-            do {
-                try refresher.refresh(
-                    scope: .fireProjection,
-                    input: .init(publication: publication, generatedAt: .now)
-                )
-            } catch {
-                environment.logger.error("Unable to publish the Fire widget snapshot")
-            }
+            guard try await store.commitFire(commit, now: Date.init) != nil else { return nil }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             environment.logger.error("Unable to save the Fire point projection")
+            return nil
         }
+        if plan.remoteAlertContext == nil,
+           shouldRefreshHomeWidgetsForEnvironment(ProcessInfo.processInfo.environment),
+           let refresher = environment.widgetSnapshotRefresher,
+           let publication = await store.widgetPublicationAfterFireCommit() {
+            do {
+                try refresher.refresh(
+                    scope: .fireProjection, input: .init(publication: publication, generatedAt: .now)
+                )
+            } catch {
+                environment.logger.error("Unable to publish the Fire widget snapshot")
+            }
+        }
+        return commit
     }
 
     private func checkFireAssessmentAdmission() async throws {
@@ -1388,6 +1390,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         loadedAt: Date,
         slowProductDecision: SlowProductPersistenceDecision,
         day1Risk: SPCDay1LocalRisk?,
+        committedFire: HomeFireProjectionCommit?,
         acceptsHotFeedSnapshot: Bool
     ) async -> ProjectionPersistenceResult {
         guard let projectionStore = environment.projectionStore else { return .unavailable }
@@ -1398,7 +1401,9 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         } else {
             weather = nil
         }
-        let slowProducts = slowProductDecision.shouldUpdateProjection || day1Risk != nil
+        let updatesLegacyFire = environment.fireRiskRepo == nil && slowProductDecision.updatesFire
+        let slowProducts = slowProductDecision.updatesConvective || updatesLegacyFire
+            || day1Risk != nil || committedFire != nil
             ? (
                 stormRisk: snapshot.stormRisk,
                 severeRisk: snapshot.severeRisk,
@@ -1445,10 +1450,11 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                     weather: weather,
                     slowProducts: slowProducts,
                     updatesConvectiveRisk: slowProductDecision.updatesConvective,
-                    updatesFireRisk: slowProductDecision.updatesFire,
+                    updatesFireRisk: updatesLegacyFire,
                     convectiveSource: slowProductDecision.convectiveSource,
                     day1Risk: day1Risk,
                     fireSource: slowProductDecision.fireSource,
+                    committedFire: committedFire,
                     riskComparisonMode: plan.executionClass == .background ? .evaluate : .observeOnly,
                     hotAlerts: hotAlerts
                 ),

@@ -19,9 +19,9 @@ struct MorningContext: Sendable {
     let lastConvectiveIssue: Date?
     let localTZ: TimeZone
     let quietHours: ClosedRange<Int>?
-    let stormRisk: StormRiskLevel?
-    let severeRisk: SevereWeatherThreat?
-    let fireRisk: FireRiskLevel?
+    private(set) var stormRisk: StormRiskLevel?
+    private(set) var severeRisk: SevereWeatherThreat?
+    private(set) var fireRisk: FireRiskLevel?
     private(set) var winterImpact: WinterImpact?
     let placeMark: String?
     let riskProfileChange: RiskProfileChange?
@@ -61,9 +61,14 @@ struct MorningContext: Sendable {
         }
     }
 
-    func atDeliveryTime(_ time: Date, includeWinter: Bool) -> Self {
+    func atDeliveryTime(_ time: Date, includeWinter: Bool, includeSPC: Bool) -> Self {
         var context = self
         context.now = time
+        if !includeSPC {
+            context.stormRisk = nil
+            context.severeRisk = nil
+            context.fireRisk = nil
+        }
         if let winterImpact, !includeWinter || time >= winterImpact.sourceInterval.end {
             context.winterImpact = nil
         }

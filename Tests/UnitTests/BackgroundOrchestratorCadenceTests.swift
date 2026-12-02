@@ -615,6 +615,144 @@ struct BackgroundOrchestratorCadenceTests {
         #expect(await deadlineState.exceeded())
     }
 
+    enum MorningFireEvidence: CaseIterable {
+        case retained, missing, expired, supersededSource, supersededPoint
+        case expiresDuringClaim, expiresDuringClaimWithWinter, expiresDuringClaimWithLateWinter
+        case disablesMorningDuringFireRead, disablesWinterDuringFireRead, movesDuringFireRead
+    }
+
+    @Test("Morning guidance uses applicable committed Fire before and after claiming delivery",
+          arguments: MorningFireEvidence.allCases)
+    func morningRequiresCommittedFire(evidence: MorningFireEvidence) async throws {
+        let now = Self.morningTestTime
+        let snapshot = Self.makeRiskSnapshot(change: nil, at: now - 2)
+        let observation = try #require(snapshot.locationSnapshot)
+        try #require(snapshot.fireRisk == .clear)
+        try #require(snapshot.riskProfileChange == nil)
+        let winterLocation = try #require(WSSIAcceptedAssessment.Location(observation))
+        let container = try await MainActor.run {
+            try TestStore.container(for: [HomeProjection.self, FireRisk.self, SPCAcceptedFire.self, HomeFireProjection.self])
+        }
+        let projections = HomeProjectionStore(modelContainer: container)
+        let maps = SpcMapBatchPersistenceRepo(modelContainer: container)
+        let fireRepo = FireRiskRepo(modelContainer: container)
+        let issued = spcTimestamp(now - 3600)
+        let expires = spcTimestamp(now + 3600)
+        let expiry = try #require(expires.asUTCDate())
+        let fireClock = Mutex(now)
+        if evidence != .missing {
+            _ = try await maps.commitAcceptedFireBatch(
+                data: makeFireData(issue: issued, valid: issued, expire: expires),
+                transport: .live, now: { now - 1 }
+            )
+            let assessment = try #require(await fireRepo.assessDay1WindRH(observation, at: now))
+            try #require(assessment.result == .risk(.critical))
+            _ = try #require(await projections.commitFire(.init(
+                assessment: assessment, acceptingRevision: nil, observationAuthority: nil,
+                observationExpiresAt: now + 7200
+            ), now: { now }))
+        }
+        if evidence == .supersededSource {
+            let newer = spcTimestamp(now - 1800)
+            _ = try await maps.commitAcceptedFireBatch(
+                data: makeNoAreaData(issue: newer, valid: newer, expire: expires),
+                transport: .live, now: { now }
+            )
+        }
+        let acceptedPoint = evidence == .supersededPoint
+            ? Self.makeRiskSnapshot(change: nil, at: now - 1).locationSnapshot : observation
+        let authority = LocationObservationAuthority(acceptedPoint)
+        if evidence == .expired { fireClock.withLock { $0 = expiry } }
+
+        let pausesFireRead = [.disablesMorningDuringFireRead, .disablesWinterDuringFireRead, .movesDuringFireRead]
+            .contains(evidence)
+        let waitsForClaim = pausesFireRead || [.expiresDuringClaim, .expiresDuringClaimWithWinter,
+                                               .expiresDuringClaimWithLateWinter].contains(evidence)
+        let lateWinter = evidence == .expiresDuringClaimWithLateWinter
+        let hasWinter = pausesFireRead || lateWinter || evidence == .expiresDuringClaimWithWinter
+        let stamp = PausingMorningStampStore()
+        if !waitsForClaim { await stamp.releaseLoad() }
+        let sender = RecordingRiskSender()
+        let ingestion = AsyncGate()
+        let fireRead = AsyncGate()
+        let fireReadStarted = CompletionFlag()
+        let fireReads = Mutex(0)
+        let winterRead = AsyncGate()
+        let winterReady = CompletionFlag()
+        let settings = MutableSettingsProvider(settings: Self.winterMorningSettings)
+        let winterPoint = await WinterMorningPoint(winterLocation)
+        let winter: BackgroundOrchestrator.WinterAssessmentSource? = hasWinter ? .init(
+            load: { _, publish in
+                if lateWinter { await winterRead.wait() }
+                publish(Self.makeWinterAssessment(winterLocation))
+                await winterReady.markFinished()
+            },
+            currentLocation: { await winterPoint.current }
+        ) : nil
+        let system = try await makeRiskSystem(
+            coordinator: RecordingHomeIngestionCoordinator(snapshot: snapshot, runGate: ingestion),
+            morningEngine: makeMorningEngine(sender: sender, gate: MorningGate(store: stamp), window: 7..<11),
+            riskChangeEngine: makeRiskChangeEngine(sender: NoopSender()),
+            settingsProvider: settings,
+            morningFireAssessment: { point in
+                let isDeliveryRead = fireReads.withLock {
+                    $0 += 1
+                    return $0 == 2
+                }
+                if pausesFireRead && isDeliveryRead {
+                    await fireReadStarted.markFinished()
+                    await fireRead.wait()
+                }
+                return try? await projections.currentFireProjection(
+                    for: point, observationAuthority: authority, now: { fireClock.withLock { $0 } }
+                )
+            },
+            winterAssessmentSource: winter,
+            morningNow: { now }
+        )
+        let run = Task { await system.orchestrator.run() }
+        if hasWinter && !lateWinter { #expect(await waitUntil { await winterReady.isFinished() }) }
+        await ingestion.open()
+        if waitsForClaim {
+            #expect(await waitUntil { await stamp.isHoldingLoad() })
+            if lateWinter {
+                await winterRead.open()
+                #expect(await waitUntil { await winterReady.isFinished() })
+            }
+            if evidence != .disablesMorningDuringFireRead { fireClock.withLock { $0 = expiry } }
+            await stamp.releaseLoad()
+        }
+        if pausesFireRead {
+            #expect(await waitUntil { await fireReadStarted.isFinished() })
+            switch evidence {
+            case .disablesMorningDuringFireRead:
+                await settings.update(.init(
+                    morningSummariesEnabled: false, mesoNotificationsEnabled: false, winterImpactsEnabled: true
+                ))
+            case .disablesWinterDuringFireRead:
+                await settings.update(.init(morningSummariesEnabled: true, mesoNotificationsEnabled: false))
+            default:
+                await winterPoint.update(.init(point: .init(latitude: 40, longitude: -105), h3Cell: 2, observedAt: now))
+            }
+            await fireRead.open()
+        }
+        let delivered = await run.value
+        let messages = await sender.sent()
+        let deliversWinter = hasWinter && !pausesFireRead
+        #expect(delivered.didNotify == (evidence == .retained || deliversWinter))
+        if evidence == .retained {
+            #expect(messages.count == 1)
+            #expect(messages.first?.body.contains("Fire Risk: \(FireRiskLevel.critical.message)") == true)
+        } else if deliversWinter {
+            #expect(messages.count == 1)
+            #expect(messages.first?.title == "Winter Impacts for Denver, CO")
+            #expect(messages.first?.body.contains("Fire Risk:") == false)
+        } else {
+            #expect(messages.isEmpty)
+            #expect(await stamp.lastStamp() == nil)
+        }
+    }
+
     enum MorningSources: CaseIterable {
         case incompleteSPC, staleSPC, both, moved, movedWithCurrentWinter, withoutSPCLocation
     }
@@ -1788,6 +1926,7 @@ private extension BackgroundOrchestratorCadenceTests {
             cadence: CadencePolicy(),
             notificationSettingsProvider: settingsProvider ?? StaticSettingsProvider(settings: settings),
             pendingUploadDrainer: pendingUploadDrainer,
+            morningFireAssessment: Self.acceptedMorningFire,
             morningNow: morningNow,
             executionContextFactory: executionContextFactory,
             workDeadlineWaiter: workDeadlineWaiter
@@ -2579,6 +2718,7 @@ private extension BackgroundOrchestratorCadenceTests {
         morningEngine: MorningEngine? = nil,
         riskChangeEngine: RiskChangeEngine,
         settingsProvider: Settings,
+        morningFireAssessment: @escaping BackgroundOrchestrator.MorningFireAssessment = Self.acceptedMorningFire,
         winterAssessmentSource: BackgroundOrchestrator.WinterAssessmentSource? = nil,
         morningNow: @escaping @Sendable () -> Date = { .now }
     ) async throws -> RiskSystem {
@@ -2607,6 +2747,7 @@ private extension BackgroundOrchestratorCadenceTests {
             cadence: CadencePolicy(),
             notificationSettingsProvider: settingsProvider,
             pendingUploadDrainer: NoOpLocationUploadCoordinator(),
+            morningFireAssessment: morningFireAssessment,
             winterAssessmentSource: winterAssessmentSource,
             morningNow: morningNow
         )
@@ -2620,6 +2761,7 @@ private extension BackgroundOrchestratorCadenceTests {
         morningEngine: MorningEngine? = nil,
         riskChangeEngine: RiskChangeEngine,
         settingsProvider: Settings,
+        morningFireAssessment: @escaping BackgroundOrchestrator.MorningFireAssessment = Self.acceptedMorningFire,
         winterAssessmentSource: BackgroundOrchestrator.WinterAssessmentSource? = nil,
         morningNow: @escaping @Sendable () -> Date = { .now }
     ) async throws -> RiskSystem {
@@ -2634,6 +2776,7 @@ private extension BackgroundOrchestratorCadenceTests {
             morningEngine: morningEngine,
             riskChangeEngine: riskChangeEngine,
             settingsProvider: settingsProvider,
+            morningFireAssessment: morningFireAssessment,
             winterAssessmentSource: winterAssessmentSource,
             morningNow: morningNow
         )
@@ -2683,6 +2826,13 @@ private extension BackgroundOrchestratorCadenceTests {
             gate: gate,
             composer: MorningComposer(),
             sender: sender
+        )
+    }
+
+    static func acceptedMorningFire(for observation: LocationSnapshot) -> HomeFireProjectionRecord {
+        .init(
+            observation: observation, revision: UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)),
+            risk: .clear, acceptingProcess: nil
         )
     }
 

@@ -4905,6 +4905,212 @@ struct HomeRefreshPipelineTests {
         #expect(restored.acceptingProcess == HomeFireProjection.processID)
     }
 
+    enum FireComparisonScenario: CaseIterable {
+        case sameCell, differentCell, newIssuance
+    }
+
+    @Test("Fire point display and background notification comparison have separate eligibility",
+          arguments: FireComparisonScenario.allCases)
+    func firePointNotificationComparison(scenario: FireComparisonScenario) async throws {
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let schema = Schema(versionedSchema: SkyAwarePersistenceSchema.self)
+        func reopen() throws -> ModelContainer {
+            try ModelContainer(
+                for: schema, migrationPlan: SkyAwarePersistenceMigrationPlan.self,
+                configurations: .init(schema: schema, url: directory.appendingPathComponent("fire-comparison.store"))
+            )
+        }
+        let now = Date()
+        let hasher = SwiftyH3Hasher()
+        func point(_ longitude: Double, age: TimeInterval) throws -> LocationContext {
+            let coordinates = CLLocationCoordinate2D(latitude: 39.51, longitude: longitude)
+            return makeContext(
+                latitude: coordinates.latitude, longitude: longitude, h3Cell: try hasher.h3Cell(for: coordinates),
+                timestamp: now.timeIntervalSince1970 - age
+            )
+        }
+        let origin = try point(-104.9999, age: 3)
+        let destination = switch scenario {
+        case .sameCell: try point(-105.0001, age: 2)
+        case .differentCell: try point(-105.1, age: 2)
+        case .newIssuance: origin
+        }
+        let originKey = HomeProjection.riskComparisonLocationKey(for: origin)
+        let destinationKey = HomeProjection.riskComparisonLocationKey(for: destination)
+        try #require((originKey == destinationKey) == (scenario != .differentCell))
+
+        func refresh(
+            _ trigger: HomeRefreshTrigger, at context: LocationContext, in container: ModelContainer,
+            mapOutcome: SpcMapSyncOutcome = .skipped
+        ) async throws -> HomeSnapshot {
+            let spc = FakeSpcProvider(mapSyncOutcome: mapOutcome, fireRiskValue: .elevated)
+            let coordinator = fireAssessmentCoordinator(
+                container: container, repo: FireRiskRepo(modelContainer: container),
+                location: FakeLocationSession(currentContext: context, preparedContext: context), spc: spc,
+                snapshotStore: HomeSnapshotStore(
+                    spcRisk: spc, spcOutlook: spc, arcusAlerts: FakeAlertProvider(activeAlerts: []),
+                    arcusMesos: StubHomeMesoQuery()
+                )
+            )
+            let result = try await coordinator.enqueueAndWait(trigger, locationContext: context)
+            if trigger == .backgroundRefresh {
+                #expect(await spc.syncMapProductsCount() == 1)
+            }
+            return result
+        }
+        do {
+            let container = try reopen()
+            let maps = SpcMapBatchPersistenceRepo(modelContainer: container)
+            let issued = spcTimestamp(now - 3600)
+            let expires = spcTimestamp(now + 3600)
+            _ = try await maps.commitAcceptedFireBatch(
+                data: makeFireData(issue: issued, valid: issued, expire: expires),
+                transport: .live, now: { now - 10 }
+            )
+            let initial = try await refresh(.backgroundLocationChange, at: origin, in: container)
+            #expect(initial.riskProfileChange == nil)
+            if scenario == .newIssuance {
+                let newer = spcTimestamp(now - 1800)
+                _ = try await maps.commitAcceptedFireBatch(
+                    data: makeNoAreaData(issue: newer, valid: newer, expire: expires),
+                    transport: .live, now: { now - 1 }
+                )
+                for outcome in [SpcMapSyncDomainOutcome.failed, .deferred(until: now + 600)] {
+                    let rejected = try await refresh(
+                        .backgroundRefresh, at: destination, in: container,
+                        mapOutcome: .init(convective: .skipped, fire: outcome)
+                    )
+                    #expect(rejected.riskProfileChange == nil)
+                }
+            }
+            let foreground = try await refresh(.foregroundLocationChange, at: destination, in: container)
+            #expect(foreground.riskProfileChange == nil)
+            let displayed = try await HomeProjectionStore(modelContainer: container)
+                .currentFireProjection(for: destination.snapshot)
+            #expect(displayed?.risk == .clear)
+        }
+
+        let container = try reopen()
+        let background = try await refresh(.backgroundLocationChange, at: destination, in: container)
+        if scenario == .sameCell {
+            #expect(background.riskProfileChange == nil)
+            let row = try #require(ModelContext(container).fetch(FetchDescriptor<HomeProjection>()).first)
+            #expect(RiskComparisonBaselineState.decode(row.fireRiskComparisonSourceKey)?.profile?.fireRisk == .clear)
+            return
+        }
+        let change = try #require(background.riskProfileChange)
+        #expect(change.changedDimensions == [.fire])
+        #expect(change.previous.fireRisk == .critical)
+        #expect(change.current.fireRisk == .clear)
+        #expect(change.comparisonLocationKey == destinationKey)
+
+        let deliveryState = InMemoryNotificationStore()
+        let sender = FireComparisonNotificationSender()
+        func engine() -> RiskChangeEngine {
+            RiskChangeEngine(rule: RiskChangeRule(), gate: RiskChangeGate(store: deliveryState),
+                             composer: RiskChangeComposer(), sender: sender)
+        }
+        #expect(await engine().run(change: change, activeLocationKey: destinationKey) == false)
+        let retry = try await refresh(.backgroundLocationChange, at: destination, in: container)
+        #expect(retry.riskProfileChange == nil)
+        #expect(await engine().run(change: retry.riskProfileChange, activeLocationKey: destinationKey))
+        #expect(await engine().run(change: change, activeLocationKey: destinationKey) == false)
+        #expect(await sender.attempts == [RiskChangeRule.identifier(for: change), RiskChangeRule.identifier(for: change)])
+    }
+
+    enum InvalidFireComparison: CaseIterable {
+        case unknownCoverage, expiredSource, cancelled, supersededObservation, supersededProjection, supersededSource
+        case saveFailure
+    }
+
+    @Test("Rejected Fire evidence leaves its baseline and convective comparison independent",
+          arguments: InvalidFireComparison.allCases)
+    func invalidFireComparisonPreservesBaselines(invalid: InvalidFireComparison) async throws {
+        let container = try fireAssessmentContainer()
+        let maps = SpcMapBatchPersistenceRepo(modelContainer: container)
+        let store = HomeProjectionStore(modelContainer: container)
+        let repo = FireRiskRepo(modelContainer: container)
+        let now = Date()
+        let old = now - 600
+        let evaluatedAt = invalid == .expiredSource ? old : now
+        let context = invalid == .unknownCoverage ? makeContext(latitude: 51, longitude: -104.5)
+            : makeContext(latitude: 39.51, longitude: -105.1)
+        let expires = spcTimestamp(evaluatedAt + 300)
+        let issued = spcTimestamp(old - 1800)
+        let original = SpcMapSourceIdentity.forecast(issued: old - 3600, valid: old - 3600, expires: now + 3600)
+        _ = try await store.commitCore(
+            .init(slowProducts: (.marginal, .allClear, .critical), convectiveSource: original, fireSource: original),
+            for: context
+        )
+        _ = try await maps.commitAcceptedFireBatch(
+            data: makeNoAreaData(issue: issued, valid: issued, expire: expires),
+            transport: .live, now: { evaluatedAt - 1 }
+        )
+        let point = context.snapshot
+        let assessment = try #require(await repo.assessDay1WindRH(point, at: evaluatedAt))
+        #expect(assessment.result == (invalid == .unknownCoverage ? .noMatchUnknownCoverage : .risk(.clear)))
+        let proof = HomeFireProjectionCommit(
+            assessment: assessment, acceptingRevision: nil, observationAuthority: nil, observationExpiresAt: now + 900
+        )
+        try #require(await store.commitFire(proof, now: { evaluatedAt }) != nil)
+        let candidate: HomeFireProjectionCommit
+        switch invalid {
+        case .supersededObservation:
+            let newer = makeContext(latitude: 39.51, longitude: -105.11, timestamp: 101)
+            candidate = .init(
+                assessment: assessment, acceptingRevision: nil,
+                observationAuthority: LocationObservationAuthority(newer.snapshot), observationExpiresAt: now + 900
+            )
+        case .supersededSource:
+            let newer = spcTimestamp(old - 900)
+            _ = try await maps.commitAcceptedFireBatch(
+                data: makeFireData(issue: newer, valid: newer, expire: expires),
+                transport: .live, now: { now - 1 }
+            )
+            candidate = proof
+        case .supersededProjection:
+            let newer = makeContext(latitude: 39.51, longitude: -105.11, timestamp: 101)
+            let replacement = try #require(await repo.assessDay1WindRH(newer.snapshot, at: now))
+            try #require(await store.commitFire(.init(
+                assessment: replacement, acceptingRevision: nil,
+                observationAuthority: nil, observationExpiresAt: now + 900
+            )) != nil)
+            candidate = proof
+        case .unknownCoverage, .expiredSource, .cancelled, .saveFailure:
+            candidate = proof
+        }
+        let newConvective = SpcMapSourceIdentity.forecast(issued: old, valid: old, expires: now + 3600)
+        let update = HomeProjectionCoreCommit(
+            slowProducts: (.enhanced, .allClear, .clear), updatesFireRisk: false,
+            convectiveSource: newConvective, committedFire: candidate
+        )
+        if invalid == .saveFailure {
+            await store.failNextSaveForTesting()
+            await #expect(throws: (any Error).self) {
+                try await store.commitCore(update, for: context)
+            }
+            let row = try #require(ModelContext(container).fetch(FetchDescriptor<HomeProjection>()).first)
+            #expect(RiskComparisonBaselineState.decode(row.fireRiskComparisonSourceKey)?.baselineSourceKey
+                    == original.persistenceToken)
+            #expect(RiskComparisonBaselineState.decode(row.convectiveRiskComparisonSourceKey)?.baselineSourceKey
+                    == original.persistenceToken)
+            let retry = try await store.commitCore(update, for: context)
+            #expect(retry.riskProfileChange?.changedDimensions == [.storm, .fire])
+            return
+        }
+        let comparison = Task {
+            if invalid == .cancelled { withUnsafeCurrentTask { $0?.cancel() } }
+            return try await store.commitCore(update, for: context)
+        }
+        let result = try await comparison.value
+        #expect(result.riskProfileChange?.changedDimensions == [.storm])
+        #expect(result.record.fireRisk == .critical)
+        let row = try #require(ModelContext(container).fetch(FetchDescriptor<HomeProjection>()).first)
+        #expect(RiskComparisonBaselineState.decode(row.fireRiskComparisonSourceKey)?.baselineSourceKey
+                == original.persistenceToken)
+    }
+
     private func fireAssessmentCoordinator(
         container: ModelContainer, repo: FireRiskRepo, location: any HomeContextPreparing, spc: any SpcSyncing,
         feed: FeedStateStore? = nil, snapshotStore: any HomeSnapshotReading,
@@ -4916,6 +5122,61 @@ struct HomeRefreshPipelineTests {
             snapshotStore: snapshotStore, projectionStore: HomeProjectionStore(modelContainer: container),
             feedStateStore: feed, widgetSnapshotRefresher: widgetSnapshotRefresher, fireRiskRepo: repo
         )))
+    }
+
+    @Test("A new Day 1 revision promotes visible convective risk with unavailable Fire and retained weather")
+    func newDay1RevisionPromotesIndependentlyOfFire() async throws {
+        let container = try fireAssessmentContainer()
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date()
+        let context = makeContext(latitude: 51, longitude: -104.5, timestamp: now.timeIntervalSince1970 - 2)
+        let store = HomeProjectionStore(modelContainer: container)
+        let prior = try await store.commitCore(
+            .init(weather: .some(sampleWeather()), slowProducts: (.enhanced, .tornado(probability: 0.15), nil)),
+            for: context, loadedAt: now - 600
+        ).record
+        let visibleBefore = try #require(HomeVisibleRevision.derive(
+            previous: nil, observed: prior, projectionKey: prior.projectionKey, allowsLegacyFirePromotion: false
+        ))
+        let provider = makeConvectiveMovementProviders(
+            container: container, now: now, feedStateStore: FeedStateStore(directoryURL: directory),
+            coherentUpcoming: true
+        ).effective
+        let alerts = FakeAlertProvider(activeAlerts: [])
+        let publications = PipelinePublicationRecorder()
+        let executor = HomeIngestionExecutor(environment: .init(
+            logger: .appHomeRefresh, spcSync: provider, arcusAlertSync: alerts,
+            weatherClient: FakeWeatherClient(result: .failure),
+            locationSession: FakeLocationSession(currentContext: context, preparedContext: context),
+            snapshotStore: HomeSnapshotStore(
+                spcRisk: provider, spcOutlook: provider, arcusAlerts: alerts, arcusMesos: StubHomeMesoQuery()
+            ),
+            projectionStore: store, widgetSnapshotRefresher: nil, fireRiskRepo: FireRiskRepo(modelContainer: container)
+        ))
+        _ = try await executor.run(
+            plan: .init(request: .init(trigger: .manualRefresh, locationContext: context)),
+            progress: .init(markHotAlertsCompleted: {}, report: { _ in }, publish: { await publications.append($0) })
+        )
+
+        let fire = try await store.currentFireProjection(for: context.snapshot)
+        #expect(fire?.risk == nil)
+        let persisted = try #require(await store.projection(for: context))
+        #expect(persisted.stormRisk == .allClear)
+        #expect(persisted.severeRisk == .allClear)
+        #expect(persisted.lastWeatherLoadAt == prior.lastWeatherLoadAt)
+        #expect(persisted.weather == prior.weather)
+        let timestamp = try #require(persisted.lastSlowProductsLoadAt)
+        #expect(timestamp > (prior.lastSlowProductsLoadAt ?? .distantPast))
+        let publication = try #require(await publications.firstCore())
+        #expect(publication.hasAcceptedCoreSnapshot)
+        let visibleAfter = try #require(HomeVisibleRevision.derive(
+            previous: visibleBefore, observed: persisted, projectionKey: prior.projectionKey,
+            allowsLegacyFirePromotion: false
+        ))
+        #expect(visibleAfter.stormRisk == .allClear)
+        #expect(visibleAfter.severeRisk == .allClear)
+        #expect(visibleAfter.weather == visibleBefore.weather)
     }
 
     @Test("movement reprojects effective convective risk for deferred and rejected replacements", arguments: [false, true])
@@ -7059,6 +7320,15 @@ struct HomeRefreshPipelineTests {
                 )
             }
         }
+    }
+}
+
+private actor FireComparisonNotificationSender: NotificationSending {
+    private(set) var attempts: [String] = []
+
+    func send(title: String, body: String, subtitle: String, id: String) async -> Bool {
+        attempts.append(id)
+        return attempts.count > 1
     }
 }
 
