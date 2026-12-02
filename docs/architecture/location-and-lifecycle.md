@@ -20,6 +20,8 @@ One-shot waiters belong to the actual callback delivery; later callers require l
 
 For “at my location” assessments, use the coordinates of the latest accepted location observation and the product’s declared spatial coverage and validity window. A change in accepted coordinates can change the result within the same H3 cell, grid, zone, or Home projection key. Reassess from applicable retained data when the point changes. Before publishing a result as current, verify that it still applies to the selected observation, source revision, and time. Products defined at cell, grid, or zone resolution retain that documented resolution.
 
+H3, zones and Home projection keys group locations for routing or storage. Two accepted points can share those identifiers while sitting on opposite sides of a forecast polygon boundary. See [forecast assessment ownership](ingestion-and-state.md#forecast-assessment-ownership) for the evidence each stage owns and the [Fire pilot](ingestion-and-state.md#fire-point-assessment-pilot) for current behavior and planned guarantees.
+
 ## Context resolution, reuse and recovery
 
 The resolver uses accepted evidence and NWS operational metadata; resolving context does not upload. County and fire identifiers must be nonempty for weather context. Complete presence targeting additionally requires forecast-zone identity. Optional placemarks and labels never gate operational resolution. Preserve distinct projection/refresh identity (H3 and applicable regional/grid identity) and H3 risk scope; see [Ingestion and State](ingestion-and-state.md).

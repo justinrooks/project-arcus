@@ -71,6 +71,8 @@ The [background lifecycle](../../Sources/App/BackgroundRefreshLifecycle.swift) s
 
 Manifest acceptance is independent of geometry acceptance. A manifest can be durable even if some requests fail or never start. A slot transaction replaces its previous row in the same save; cancellation before commit and failed saves preserve accepted state. There is one manifest and at most 15 geometry rows (Overall Impact, Snow Amount, Snow Load, Ice Accumulation and Blowing Snow, each Days 1–3). Readers receive value snapshots. Expired bytes can remain for last-known-good recovery; validity limits use. No persisted staging, revision history, separate pruning service or WSSI-specific purge is justified by existing evidence.
 
+WSSI's product/day acceptance boundary is part of the common [forecast assessment ownership](ingestion-and-state.md#forecast-assessment-ownership) contract.
+
 ### Assessment, coverage and refresh truth
 
 [WSSIPointAssessment](../../Sources/Models/WSSI/WSSIPointAssessment.swift) evaluates each product/day independently using source validity (inclusive start, exclusive end). Future-valid periods retain their assessed impact without becoming current. Select the strongest matching severity; include exterior edges and exclude interior holes and their edges. Invalid point, unavailable geometry, disabled, match, unknown-coverage no-match and confirmed no-impact are distinct. A no-match supports confirmed no-impact only with independently verified coverage for the exact dataset/revision/point. The current production reader does not supply that proof; ordinary no-match remains unknown coverage. Do not infer quiet from absence of a polygon.
@@ -92,6 +94,8 @@ See the [local outcome decision](../../.trail/learnings/2026-11-25-publish-local
 [MapFeatureModel](../../Sources/Features/Map/MapFeatureModel.swift) retains source/day/layer selection identity independently from the ingestion run. Categorical forecasts support Days 1–3; tornado, wind and hail support Days 1–2; fire and meso are current-only. Active warnings are current-day overlays, not a future forecast. Preserve the warning preference while browsing future days and communicate its current-day scope (see [Map design](../design/map.md)). Future forecast persistence, browsing, validity rollover and Outlooks routing must not mutate current Day 1 assessment authority used by Today, widgets or notifications. Source issuance/validity determines applicability, not local midnight.
 
 Preserve distinct unavailable, accepted-empty, stale and applicable accepted forecast states. Select supported day/layer pairs from accepted plans without rereading merely on selection; preserve camera and explicit Map/Outlooks navigation identity. The selected Outlook discussion is an issuance, not a live pointer to the latest text. [Days 1–3 integration evidence](../audits/spc-days-1-3-integration-validation.md) ([#698](https://github.com/justinrooks/project-arcus/issues/698), [#706](https://github.com/justinrooks/project-arcus/issues/706)) records the deterministic acceptance/reopen and isolation tests with manual device and rendered-performance limits. Closed issues do not prove the originally requested physical evidence was obtained.
+
+Current Day 1 local outputs share the [accepted convective revision](ingestion-and-state.md#accepted-day-1-revision-and-local-assessment). Fire has an independent acceptance path and is the [point-assessment pilot](ingestion-and-state.md#fire-point-assessment-pilot).
 
 ### Rendering and measured decisions
 
