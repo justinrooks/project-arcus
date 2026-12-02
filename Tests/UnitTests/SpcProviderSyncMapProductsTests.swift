@@ -5,6 +5,8 @@ import Foundation
 import CoreLocation
 import Synchronization
 
+private final class FireFixtureBundleLocator {}
+
 private struct FireMockClient: SpcClient {
     let fireData: Data
 
@@ -44,6 +46,244 @@ struct SpcProviderSyncMapProductsTests {
             let nextOrdinary = await provider.syncMapProductsOutcome()
             #expect(nextOrdinary.fire == .skipped)
         }
+    }
+
+    @Test("Fire projection recovery revalidates after joining a rejected local-cache attempt")
+    func fireProjectionRecoveryJoiningRejectedLocalCache() async throws {
+        let gate = OutlookSyncGate()
+        let http = FireRecoveryHTTPClient(body: emptyGeoJSONData(), revalidationFails: false, ordinaryFireGate: gate)
+        let provider = makeSpcProviderForMapSyncTests(
+            container: try await makeMapSyncContainer(), client: SpcHttpClient(http: http)
+        )
+        let ordinary = Task { await provider.syncMapProductsOutcome() }
+        await gate.waitForWaiter()
+
+        let (arrivals, arrival) = AsyncStream<Void>.makeStream()
+        func recover(on provider: isolated SpcProvider) async -> SpcMapSyncOutcome {
+            // Signal from the provider actor immediately before joining its in-flight task.
+            arrival.yield(())
+            return await provider.revalidateMapProductsForFireProjection()
+        }
+        let recovery = Task { await recover(on: provider) }
+        var iterator = arrivals.makeAsyncIterator()
+        _ = await iterator.next()
+        arrival.finish()
+        await gate.open()
+
+        #expect(await ordinary.value.fire == .rejected)
+        #expect(await recovery.value.fire == .accepted)
+        #expect(await http.explicitPaths == ["/products/fire_wx/day1fw_windrh.lyr.geojson"])
+    }
+
+    @Test("Fire is deferred before VALID, accepts a response crossing VALID, and rejects at EXPIRE")
+    @MainActor
+    func fireFetchCrossesValidityBoundary() async throws {
+        let valid = try #require("202611240100".asUTCDate())
+        let expires = try #require("202611241200".asUTCDate())
+        let clock = Mutex(valid.addingTimeInterval(-1))
+        let container = try await makeMapSyncContainer()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let feedState = FeedStateStore(directoryURL: directory)
+        let fire = makeFireData(issue: "202611240055", valid: "202611240100", expire: "202611241200")
+        let batch = makeCoherentBatch(categoricalFeatures: [], fireData: fire)
+        func provider(gate: OutlookSyncGate? = nil) -> SpcProvider {
+            makeSpcProviderForMapSyncTests(
+                container: container, client: ScriptedMapSyncClient(geoJsonByProduct: batch, fireGate: gate),
+                feedStateStore: feedState
+            )
+        }
+        let now: @Sendable () -> Date = { clock.withLock { $0 } }
+        let early = await provider().syncMapProductsOutcome(now: now)
+        #expect(early.convective == .accepted)
+        #expect(early.fire == .deferred(until: valid))
+        #expect(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container)) == nil)
+        #expect(try await feedState.record(for: "spc.map.fire")?.lastDeferredUntil == valid)
+
+        let gate = OutlookSyncGate()
+        let crossing = provider(gate: gate)
+        let task = Task { await crossing.syncMapProductsOutcome(now: now) }
+        await gate.waitForWaiter()
+        clock.withLock { $0 = valid }
+        await gate.open()
+        #expect(await task.value.fire == .accepted)
+        let marker = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container)))
+        #expect(marker.acceptedAt == valid)
+        #expect(marker.isEffective(at: valid))
+        #expect(!marker.isEffective(at: expires))
+        #expect(try await feedState.record(for: "spc.map.fire")?.lastDeferredUntil == nil)
+
+        clock.withLock { $0 = expires.addingTimeInterval(-1) }
+        let expiryGate = OutlookSyncGate()
+        let expiring = provider(gate: expiryGate)
+        let expiryTask = Task { await expiring.syncMapProductsOutcome(now: now) }
+        await expiryGate.waitForWaiter()
+        clock.withLock { $0 = expires }
+        await expiryGate.open()
+        let expired = await expiryTask.value
+        #expect(expired.convective == .accepted)
+        #expect(expired.fire == .rejected)
+        #expect(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container))?.id == marker.id)
+    }
+
+    @Test("Fire rejects malformed geometry, older sources and unqualified corrections")
+    @MainActor
+    func fireReplacementPreservesAcceptedEvidence() async throws {
+        let now = try #require("202611240200".asUTCDate())
+        let fire = makeFireData(issue: "202611240100", valid: "202611240100", expire: "202611241200")
+        let corrected = makeFireData(
+            issue: "202611240100", valid: "202611240100", expire: "202611241200", squareAt: (-107, 39)
+        )
+        let older = makeFireData(issue: "202611240055", valid: "202611240100", expire: "202611241200")
+        let olderValidity = makeFireData(issue: "202611240105", valid: "202611240055", expire: "202611241200")
+        let feature = try #require(JSONDecoder().decode(GeoJSONFeatureCollection.self, from: corrected).features.first)
+        let invalidMember = GeoJSONGeometry(type: "MultiPolygon", coordinates: feature.geometry.coordinates + [[]])
+        let malformed = try JSONEncoder().encode(makeFeatureCollection(features: [
+            makeFeature(properties: feature.properties, geometry: invalidMember)
+        ]))
+        let noArea = makeNoAreaData(label2: "", issue: "202611240145", valid: "202611240145", expire: "202611241200")
+        let incompleteEmpty = Data(String(decoding: noArea, as: UTF8.self)
+            .replacingOccurrences(of: "\"geometries\":[]", with: "\"geometries\":null").utf8)
+        try #require(incompleteEmpty != noArea)
+        let container = try await makeMapSyncContainer()
+        func sync(_ data: Data, transport: HTTPResponse.Source = .live) async -> SpcMapSyncOutcome {
+            await makeSpcProviderForMapSyncTests(
+                container: container, client: ScriptedMapSyncClient(
+                    geoJsonByProduct: makeCoherentBatch(categoricalFeatures: [], fireData: data),
+                    transportSource: transport
+                )
+            ).syncMapProductsOutcome(now: { now })
+        }
+        func marker() throws -> SPCAcceptedFire {
+            try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container)))
+        }
+
+        try #require(await sync(fire).fire == .accepted)
+        let original = try marker()
+        #expect(await sync(fire, transport: .localCache).fire == .accepted)
+        let rejected: [(Data, HTTPResponse.Source)] = [
+            (malformed, .live), (incompleteEmpty, .live), (older, .live), (olderValidity, .live), (corrected, .localCache),
+            (emptyGeoJSONData(), .cacheFallback), (emptyGeoJSONData(), .localCache)
+        ]
+        for (data, transport) in rejected {
+            let outcome = await sync(data, transport: transport)
+            #expect(outcome.fire == .rejected)
+            #expect(outcome.convective == (transport == .cacheFallback ? .rejected : .accepted))
+            #expect(try marker().id == original.id)
+            #expect(try Set(ModelContext(container).fetch(FetchDescriptor<FireRisk>()).map(\.id)) == original.geometryRowIDs)
+        }
+        try #require(await sync(corrected).fire == .accepted)
+        let correction = try marker()
+        #expect(correction.id != original.id)
+        #expect(correction.source == original.source)
+        #expect(correction.geometryRowIDs != original.geometryRowIDs)
+        let map = try await FireRiskRepo(modelContainer: container).getLatestMapData(asOf: now)
+        #expect(map.map(\.riskLevel) == [8])
+        let polygon = try #require(map.first?.polygons.first)
+        #expect(polygon.contains(CLLocationCoordinate2D(latitude: 39.5, longitude: -106.5)))
+        #expect(!polygon.contains(CLLocationCoordinate2D(latitude: 39.5, longitude: -104.5)))
+
+        try #require(await sync(emptyGeoJSONData(), transport: .cacheRevalidated304).fire == .accepted)
+        let empty = try marker()
+        #expect(empty.transportSource == HTTPResponse.Source.cacheRevalidated304.description)
+        #expect(empty.valid == nil && empty.expires == nil)
+        #expect(empty.geometryRowIDs.isEmpty)
+        #expect(!empty.isEffective(at: now))
+        #expect(empty.isEffective(at: now, acceptingRevision: empty.id))
+        #expect(await sync(older).fire == .rejected)
+        #expect(try marker().id == empty.id)
+    }
+
+    @Test("Prior Fire rows and projections migrate and a canceled replacement preserves the accepted pair on disk",
+          arguments: [7, 8])
+    @MainActor
+    func fireRevisionMigrationAndRollback(priorVersion: Int) async throws {
+        let now = try #require("202611240200".asUTCDate())
+        let fire = makeFireData(issue: "202611240100", valid: "202611240100", expire: "202611241200")
+        let clear = makeNoAreaData(label2: "", issue: "202611240145", valid: "202611240145", expire: "202611241200")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("cache.store")
+        let fixture = try #require(Bundle(for: FireFixtureBundleLocator.self).url(
+            forResource: "SkyAware_Fire_V\(priorVersion)", withExtension: "sqlite"
+        ))
+        try FileManager.default.copyItem(at: fixture, to: url)
+        let legacyFireID = priorVersion == 7
+            ? "F4A4122B-052D-466B-8A2E-909C473B826A"
+            : "29315D89-7062-466E-A23F-08D460B0B178"
+        let legacyProjectionID = priorVersion == 7
+            ? "DE9085CD-6D92-4EB6-8ADF-064C3CCF96EF"
+            : "FC4B4E8E-A301-4622-98CF-FDD9E83EB460"
+        let priorProjection: HomeProjectionRecord
+        let schema = Schema(versionedSchema: SkyAwarePersistenceSchema.self)
+        func reopen() throws -> ModelContainer {
+            try ModelContainer(for: schema, migrationPlan: SkyAwarePersistenceMigrationPlan.self,
+                               configurations: ModelConfiguration(schema: schema, url: url))
+        }
+        let acceptedID: UUID
+        let acceptedRows: Set<UUID>
+        do {
+            let container = try reopen()
+            let context = ModelContext(container)
+            let projections = try context.fetch(FetchDescriptor<HomeProjection>()).map(\.record)
+            try #require(projections.count == 1)
+            priorProjection = projections[0]
+            #expect(priorProjection.id.uuidString == legacyProjectionID)
+            #expect(priorProjection.fireRisk == .critical)
+            #expect(priorProjection.lastSlowProductsLoadAt == now)
+            #expect(try context.fetch(FetchDescriptor<FireRisk>()).map(\.id.uuidString) == [legacyFireID])
+            #expect(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context) == nil)
+            let map = try await FireRiskRepo(modelContainer: container).getLatestMapData(asOf: now)
+            #expect(map.map(\.riskLevel) == [8])
+            #expect(map.first?.polygons.first?.contains(.init(latitude: 39.5, longitude: -104.5)) == true)
+
+            let repo = SpcMapBatchPersistenceRepo(modelContainer: container)
+            _ = try await repo.commitAcceptedFireBatch(data: fire, transport: .live, now: { now })
+            let marker = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container)))
+            acceptedID = marker.id
+            acceptedRows = marker.geometryRowIDs
+            try #require(acceptedRows.count == 1)
+            await #expect(throws: CancellationError.self) {
+                try await repo.commitAcceptedFireBatch(
+                    data: clear, transport: .live, now: { now }, failureInjection: .afterFireMutation
+                )
+            }
+        }
+        do {
+            let container = try reopen()
+            let context = ModelContext(container)
+            let marker = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context))
+            #expect(marker.id == acceptedID)
+            #expect(marker.geometryRowIDs == acceptedRows)
+            #expect(try Set(context.fetch(FetchDescriptor<FireRisk>()).map(\.id)) == acceptedRows)
+            #expect(try await FireRiskRepo(modelContainer: container).getLatestMapData(asOf: now).map(\.riskLevel) == [8])
+            _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+                data: clear, transport: .cacheRevalidated304, now: { now }
+            )
+        }
+        do {
+            let container = try reopen()
+            let context = ModelContext(container)
+            let empty = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context))
+            #expect(empty.id != acceptedID)
+            #expect(empty.isEffective(at: now))
+            #expect(empty.source == .acceptedAllClear(at: now))
+            #expect(empty.transportSource == HTTPResponse.Source.cacheRevalidated304.description)
+            #expect(empty.geometryRowIDs.isEmpty)
+            #expect(try context.fetchCount(FetchDescriptor<FireRisk>()) == 0)
+            #expect(try context.fetch(FetchDescriptor<HomeProjection>()).map(\.record) == [priorProjection])
+            _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+                data: emptyGeoJSONData(), transport: .live, now: { now }
+            )
+        }
+        let context = try ModelContext(reopen())
+        let undated = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context))
+        #expect(undated.issued == nil && undated.valid == nil && undated.expires == nil)
+        #expect(undated.latestDatedIssue == "202611240145".asUTCDate())
+        #expect(!undated.isEffective(at: now))
+        #expect(undated.isEffective(at: now, acceptingRevision: undated.id))
+        #expect(try context.fetchCount(FetchDescriptor<FireRisk>()) == 0)
     }
 
     enum InvalidDay1OrderingCandidate: Sendable {
@@ -644,7 +884,7 @@ struct SpcProviderSyncMapProductsTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = FeedStateStore(directoryURL: directory)
-        let batch = makeCoherentBatch(categoricalFeatures: [])
+        let batch = makeCoherentBatch(categoricalFeatures: [], fireData: makeFireData())
 
         let acceptedProvider = makeSpcProviderForMapSyncTests(
             container: container,
@@ -1843,12 +2083,14 @@ struct SpcProviderSyncMapProductsTests {
 private actor FireRecoveryHTTPClient: HTTPClient {
     private let body: Data
     private let revalidationFails: Bool
+    private let ordinaryFireGate: OutlookSyncGate?
     private(set) var explicitPaths: [String] = []
     private(set) var explicitCacheDirectives: [String?] = []
 
-    init(body: Data, revalidationFails: Bool) {
+    init(body: Data, revalidationFails: Bool, ordinaryFireGate: OutlookSyncGate? = nil) {
         self.body = body
         self.revalidationFails = revalidationFails
+        self.ordinaryFireGate = ordinaryFireGate
     }
 
     func get(_ url: URL, headers: [String: String], fallbackPolicy: HTTPFallbackPolicy) async throws -> HTTPResponse {
@@ -1858,8 +2100,9 @@ private actor FireRecoveryHTTPClient: HTTPClient {
             if revalidationFails { throw URLError(.notConnectedToInternet) }
             return .init(status: 200, headers: [:], data: body, source: .live)
         }
-        let source: HTTPResponse.Source = url.path.hasPrefix("/products/fire_wx/") ? .localCache : .live
-        return .init(status: 200, headers: [:], data: body, source: source)
+        let isFire = url.path.hasPrefix("/products/fire_wx/")
+        if isFire { await ordinaryFireGate?.wait() }
+        return .init(status: 200, headers: [:], data: body, source: isFire ? .localCache : .live)
     }
 
     func post(_ url: URL, headers: [String: String], body: Data?) async throws -> HTTPResponse {
@@ -1922,15 +2165,18 @@ private struct ScriptedMapSyncClient: SpcClient {
     let geoJsonByProduct: [GeoJSONProduct: Data]
     let transportSource: HTTPResponse.Source
     let categoricalGate: OutlookSyncGate?
+    let fireGate: OutlookSyncGate?
 
     init(
         geoJsonByProduct: [GeoJSONProduct: Data],
         transportSource: HTTPResponse.Source = .live,
-        categoricalGate: OutlookSyncGate? = nil
+        categoricalGate: OutlookSyncGate? = nil,
+        fireGate: OutlookSyncGate? = nil
     ) {
         self.geoJsonByProduct = geoJsonByProduct
         self.transportSource = transportSource
         self.categoricalGate = categoricalGate
+        self.fireGate = fireGate
     }
 
     func fetchRssData(for product: RssProduct) async throws -> Data {
@@ -1946,6 +2192,7 @@ private struct ScriptedMapSyncClient: SpcClient {
 
     func fetchGeoJsonResponse(for product: GeoJSONProduct) async throws -> HTTPResponse {
         if product == .categorical { await categoricalGate?.wait() }
+        if product == .fireRH { await fireGate?.wait() }
         return .init(status: 200, headers: [:], data: try await fetchGeoJsonData(for: product), source: transportSource)
     }
 }
@@ -2204,7 +2451,7 @@ private func makeMapSyncContainer() async throws -> ModelContainer {
     try await MainActor.run {
         let container = try TestStore.container(
             for: [ConvectiveOutlook.self, MD.self, Watch.self, StormRisk.self, SevereRisk.self, FireRisk.self,
-                  SPCAcceptedDay1Convective.self]
+                  SPCAcceptedDay1Convective.self, SPCAcceptedFire.self]
         )
         try TestStore.reset(ConvectiveOutlook.self, in: container)
         try TestStore.reset(MD.self, in: container)
@@ -2297,7 +2544,10 @@ private func makeTornadoData(issue: String?, valid: String? = nil, expire: Strin
     return (try? JSONEncoder().encode(makeFeatureCollection(features: [feature]))) ?? emptyGeoJSONData()
 }
 
-private func makeFireData(issue: String? = nil, valid: String? = nil, expire: String? = nil) -> Data {
+private func makeFireData(
+    issue: String? = nil, valid: String? = nil, expire: String? = nil,
+    squareAt: (Double, Double) = (-105, 39)
+) -> Data {
     let now = Date()
     let feature = makeFeature(
         properties: makeProperties(
@@ -2308,7 +2558,7 @@ private func makeFireData(issue: String? = nil, valid: String? = nil, expire: St
             expire: expire ?? spcTimestamp(now.addingTimeInterval(6 * 3600)),
             dn: 8
         ),
-        geometry: makeMultiPolygonGeometry(squareAtLonLat: (-105.0, 39.0), size: 1.5)
+        geometry: makeMultiPolygonGeometry(squareAtLonLat: squareAt, size: 1.5)
     )
     return (try? JSONEncoder().encode(makeFeatureCollection(features: [feature]))) ?? emptyGeoJSONData()
 }

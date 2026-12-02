@@ -44,7 +44,7 @@ extension SpcProvider: SpcSyncing {
             logger.debug("SPC map sync already in-flight; joining existing task")
             let outcome = await inFlight.value
             if revalidatingFire,
-               outcome.fire == .skipped || (outcome.fire == .accepted && outcome.fireTransportSource == .localCache) {
+               outcome.fire == .skipped || outcome.fireTransportSource == .localCache {
                 return await syncMapProductsOutcome(now: now, revalidatingFire: true)
             }
             return outcome
@@ -521,7 +521,6 @@ extension SpcProvider: SpcSyncing {
     private func stageMapProducts(now: @Sendable () -> Date, revalidatingFire: Bool) async -> StagedSpcMapProductBatch {
         let logger = self.logger
         let client = self.client
-        let fireEvaluationTime = now()
 
         let stagedProducts = await withTaskGroup(
             of: (GeoJSONProduct, StagedSpcMapProduct).self,
@@ -536,7 +535,7 @@ extension SpcProvider: SpcSyncing {
                 active += 1
                 group.addTask {
                     let staged = await self.fetchStagedMapProduct(
-                        product: product, client: client, fireEvaluationTime: fireEvaluationTime,
+                        product: product, client: client,
                         requiresRevalidation: revalidatingFire && product == .fireRH
                     )
                     return (product, staged)
@@ -565,12 +564,9 @@ extension SpcProvider: SpcSyncing {
 
         // Check Day 1 as a complete batch, including requests that cross VALID in flight.
         let evaluatedAt = now()
-        let validation = StagedSpcMapBatchValidation(
-            convective: validateConvectiveDomain(stagedProducts, now: evaluatedAt),
-            fire: validateFireDomain(stagedProducts[.fireRH], now: fireEvaluationTime)
-        )
+        let convective = validateConvectiveDomain(stagedProducts, now: evaluatedAt)
         logStagedMapBatchProducts(stagedProducts)
-        switch validation.convective {
+        switch convective {
         case .accepted(let anchorIssued, let anchorValid, let anchorExpires):
             logger.info(
                 "spc_map_convective_validation result=accepted reason=none productCount=\(stagedProducts.count, privacy: .public) anchorIssued=\(Self.isoTimestamp(anchorIssued), privacy: .public) anchorValid=\(Self.isoTimestamp(anchorValid), privacy: .public) anchorExpires=\(Self.isoTimestamp(anchorExpires), privacy: .public)"
@@ -588,23 +584,7 @@ extension SpcProvider: SpcSyncing {
                 "spc_map_convective_validation result=rejected reason=\(reason, privacy: .public) productCount=\(stagedProducts.count, privacy: .public)"
             )
         }
-        switch validation.fire {
-        case .accepted(let anchorIssued, let anchorValid, let anchorExpires):
-            logger.info(
-                "spc_map_fire_validation result=accepted reason=none anchorIssued=\(Self.isoTimestamp(anchorIssued), privacy: .public) anchorValid=\(Self.isoTimestamp(anchorValid), privacy: .public) anchorExpires=\(Self.isoTimestamp(anchorExpires), privacy: .public)"
-            )
-        case .acceptedAllClear(let syncTime):
-            logger.info(
-                "spc_map_fire_validation result=accepted_all_clear reason=none syncTime=\(Self.isoTimestamp(syncTime), privacy: .public)"
-            )
-        case .deferred:
-            break
-        case .rejected(let reason):
-            logger.warning(
-                "spc_map_fire_validation result=rejected reason=\(reason, privacy: .public)"
-            )
-        }
-        return StagedSpcMapProductBatch(products: stagedProducts, validation: validation, evaluatedAt: evaluatedAt)
+        return StagedSpcMapProductBatch(products: stagedProducts, convective: convective, evaluatedAt: evaluatedAt)
     }
 
     private func persistStagedMapProducts(
@@ -625,7 +605,7 @@ extension SpcProvider: SpcSyncing {
             convectiveOutcome = .rejected
             convectiveSource = nil
         } else {
-            switch batch.validation.convective {
+            switch batch.convective {
         case .accepted(let anchorIssued, let anchorValid, let anchorExpires):
             let stagedClient = StagedMapSyncClient(stagedProducts: batch.products)
             convectiveOutcome = await Self.runMapProductSync(
@@ -685,63 +665,9 @@ extension SpcProvider: SpcSyncing {
             now: now()
         )
 
-        let fireOutcome: SpcMapSyncDomainOutcome
-        let fireSource: SpcMapSourceIdentity?
-        if fireTransport == .cacheFallback {
-            logger.notice("spc_map_fire_persistence result=skipped reason=transport_fallback committed=false")
-            fireOutcome = .rejected
-            fireSource = nil
-        } else if revalidatingFire && fireTransport?.isNetworkBacked != true {
-            logger.notice("spc_map_fire_persistence result=skipped reason=revalidation_required committed=false")
-            fireOutcome = .rejected
-            fireSource = nil
-        } else {
-            switch batch.validation.fire {
-        case .accepted(let anchorIssued, let anchorValid, let anchorExpires):
-            let stagedClient = StagedMapSyncClient(stagedProducts: batch.products)
-            fireOutcome = await Self.runMapProductSync(
-                named: "accepted_fire_batch_transaction",
-                logger: logger,
-                operation: { [spcMapBatchPersistenceRepo] in
-                    try await spcMapBatchPersistenceRepo.commitAcceptedFireBatch(
-                        using: stagedClient,
-                        anchorIssued: anchorIssued,
-                        anchorValid: anchorValid,
-                        anchorExpires: anchorExpires
-                    )
-                }
-            )
-            let succeeded = fireOutcome == .accepted
-            logger.info(
-                "spc_map_fire_persistence result=\(succeeded ? "committed" : "failed", privacy: .public) committed=\(succeeded, privacy: .public) anchorIssued=\(Self.isoTimestamp(anchorIssued), privacy: .public) anchorValid=\(Self.isoTimestamp(anchorValid), privacy: .public) anchorExpires=\(Self.isoTimestamp(anchorExpires), privacy: .public)"
-            )
-            fireSource = succeeded
-                ? .forecast(issued: anchorIssued, valid: anchorValid, expires: anchorExpires)
-                : nil
-        case .acceptedAllClear(let syncTime):
-            fireOutcome = await Self.runMapProductSync(
-                named: "accepted_all_clear_fire_batch_transaction",
-                logger: logger,
-                operation: { [spcMapBatchPersistenceRepo] in
-                    try await spcMapBatchPersistenceRepo.commitAcceptedAllClearFireBatch(syncTime: syncTime)
-                }
-            )
-            let succeeded = fireOutcome == .accepted
-            logger.info(
-                "spc_map_fire_persistence result=\(succeeded ? "committed_all_clear" : "failed", privacy: .public) committed=\(succeeded, privacy: .public) syncTime=\(Self.isoTimestamp(syncTime), privacy: .public)"
-            )
-            fireSource = succeeded ? .acceptedAllClear(at: syncTime) : nil
-        case .deferred:
-            fireOutcome = .rejected
-            fireSource = nil
-        case .rejected(let reason):
-            logger.info(
-                "spc_map_fire_persistence result=skipped reason=\(reason, privacy: .public) committed=false"
-            )
-            fireOutcome = .rejected
-            fireSource = nil
-            }
-        }
+        let (fireOutcome, fireSource) = await persistFire(
+            batch.products[.fireRH], now: now, revalidatingFire: revalidatingFire
+        )
         await recordMapDomain(
             outcome: fireOutcome,
             source: fireTransport,
@@ -759,10 +685,34 @@ extension SpcProvider: SpcSyncing {
         )
     }
 
+    private func persistFire(
+        _ staged: StagedSpcMapProduct?, now: @Sendable () -> Date, revalidatingFire: Bool
+    ) async -> (SpcMapSyncDomainOutcome, SpcMapSourceIdentity?) {
+        guard let staged, let data = staged.data, case .accepted = staged.status,
+              let transport = staged.transportSource, !revalidatingFire || transport.isNetworkBacked else {
+            return (.rejected, nil)
+        }
+        do {
+            let source = try await spcMapBatchPersistenceRepo.commitAcceptedFireBatch(
+                data: data, transport: transport, now: now, failureInjection: mapBatchPersistenceFailureInjection
+            )
+            return (.accepted, source)
+        } catch SpcFireSourceRejection.futureValidity(let valid) {
+            return (.deferred(until: valid), nil)
+        } catch let rejection as SpcFireSourceRejection {
+            logger.notice("SPC Fire acceptance rejected reason=\(String(describing: rejection), privacy: .public)")
+            return (.rejected, nil)
+        } catch is CancellationError {
+            return (.failed, nil)
+        } catch {
+            logger.error("SPC Fire acceptance failed: \(error.localizedDescription, privacy: .public)")
+            return (.failed, nil)
+        }
+    }
+
     private func fetchStagedMapProduct(
         product: GeoJSONProduct,
         client: any SpcClient,
-        fireEvaluationTime: Date,
         requiresRevalidation: Bool
     ) async -> StagedSpcMapProduct {
         do {
@@ -795,9 +745,7 @@ extension SpcProvider: SpcSyncing {
             let metadata: StagedProductWindowMetadata?
             let status: StagedSpcMapProductValidation
             do {
-                metadata = try await preflightMetadata(
-                    for: product, decoded: decoded, fireEvaluationTime: fireEvaluationTime
-                )
+                metadata = product == .fireRH ? nil : try await preflightMetadata(for: product, decoded: decoded)
                 status = .accepted
             } catch {
                 let reason = (error as? StagedProductPreflightError)?.reason ?? "\(product.rawValue)_preflight_failed"
@@ -824,7 +772,7 @@ extension SpcProvider: SpcSyncing {
                 issued: issued,
                 valid: valid,
                 expires: expires,
-                data: materialPolygonCount == 0 ? Self.emptyFeatureCollectionData() : data,
+                data: product != .fireRH && materialPolygonCount == 0 ? Self.emptyFeatureCollectionData() : data,
                 transportSource: response.source,
                 status: status,
                 windowMetadata: metadata
@@ -946,51 +894,23 @@ extension SpcProvider: SpcSyncing {
         )
     }
 
-    private func validateFireDomain(
-        _ staged: StagedSpcMapProduct?,
-        now: Date
-    ) -> StagedSpcMapDomainValidation {
-        guard let staged else {
-            return .rejected(reason: "windrh_missing")
-        }
-        guard case .accepted = staged.status else {
-            return .rejected(reason: "windrh_rejected")
-        }
-
-        if staged.featureCount == 0 {
-            return .acceptedAllClear(syncTime: now)
-        }
-
-        guard let window = staged.windowMetadata else {
-            return .rejected(reason: "windrh_metadata_invalid")
-        }
-        return .accepted(
-            anchorIssued: window.issued,
-            anchorValid: window.valid,
-            anchorExpires: window.expires
-        )
-    }
-
     private func preflightMetadata(
         for product: GeoJSONProduct,
-        decoded: GeoJSONFeatureCollection,
-        fireEvaluationTime: Date
+        decoded: GeoJSONFeatureCollection
     ) async throws -> StagedProductWindowMetadata? {
-        if product != .fireRH {
-            guard decoded.type == "FeatureCollection", decoded.features.allSatisfy({ feature in
-                guard feature.type == "Feature" else { return false }
-                let geometry = feature.geometry
-                switch geometry.type {
-                case "MultiPolygon":
-                    return !geometry.coordinates.isEmpty && feature.materialPolygonCount == geometry.coordinates.count
-                case "GeometryCollection":
-                    return geometry.geometries.isEmpty && geometry.coordinates.isEmpty
-                default:
-                    return false
-                }
-            }) else {
-                throw StagedProductPreflightError(reason: "\(product.rawValue)_geometry_invalid")
+        guard decoded.type == "FeatureCollection", decoded.features.allSatisfy({ feature in
+            guard feature.type == "Feature" else { return false }
+            let geometry = feature.geometry
+            switch geometry.type {
+            case "MultiPolygon":
+                return !geometry.coordinates.isEmpty && feature.materialPolygonCount == geometry.coordinates.count
+            case "GeometryCollection":
+                return geometry.geometries.isEmpty && geometry.coordinates.isEmpty
+            default:
+                return false
             }
+        }) else {
+            throw StagedProductPreflightError(reason: "\(product.rawValue)_geometry_invalid")
         }
 
         guard decoded.features.isEmpty == false else {
@@ -1008,12 +928,6 @@ extension SpcProvider: SpcSyncing {
             }
             guard issued <= expires, valid <= expires else {
                 throw StagedProductPreflightError(reason: "\(product.rawValue)_window_invalid")
-            }
-            if product == .fireRH && expires <= fireEvaluationTime {
-                throw StagedProductPreflightError(reason: "\(product.rawValue)_expired")
-            }
-            if product == .fireRH && valid > fireEvaluationTime {
-                throw StagedProductPreflightError(reason: "\(product.rawValue)_future_only")
             }
             return StagedProductWindowMetadata(issued: issued, valid: valid, expires: expires)
         }
@@ -1041,7 +955,7 @@ extension SpcProvider: SpcSyncing {
         case .tornado:
             try await severeRiskRepo.validateSeverePayload(data, threat: .tornado)
         case .fireRH:
-            try await fireRiskRepo.validateFirePayload(data)
+            break // The Fire acceptance owner validates the complete candidate at commit.
         }
     }
 
@@ -1109,7 +1023,7 @@ private struct SourceTrackingSpcClient: SpcClient {
 
 private struct StagedSpcMapProductBatch: Sendable {
     let products: [GeoJSONProduct: StagedSpcMapProduct]
-    let validation: StagedSpcMapBatchValidation
+    let convective: StagedSpcMapDomainValidation
     let evaluatedAt: Date
 }
 
@@ -1130,11 +1044,6 @@ private struct StagedSpcMapProduct: Sendable {
 private enum StagedSpcMapProductValidation: Sendable {
     case accepted
     case rejected(reason: String)
-}
-
-private struct StagedSpcMapBatchValidation: Sendable {
-    let convective: StagedSpcMapDomainValidation
-    let fire: StagedSpcMapDomainValidation
 }
 
 private enum StagedSpcMapDomainValidation: Sendable {
