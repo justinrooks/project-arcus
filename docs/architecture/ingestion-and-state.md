@@ -28,29 +28,33 @@ A plan keeps the following requirements distinct:
 - **Lanes and forced lanes:** hot alerts, slow products, and weather. Lane coverage is a requirement for work consideration; forced coverage bypasses ordinary freshness admission, not authorization, validity, cancellation, or resource constraints.
 - **Location request:** current prepared context, preparation from the latest accepted observation, preparation with freshness/prompt requirements, or explicit resolved context.
 - **Remote-alert context:** targeted alert identity and applicable revision.
+- **Fire assessment and acquisition:** an optional exact observation for point-only work, distinct from an independent Fire acquisition offer subject to normal admission.
 - **Execution context:** independently scoped background budget/deadline ownership when applicable.
 
-See `HomeIngestionPlan.init(request:)` and `HomeIngestionLocationRequest` in [HomeRefreshTrigger.swift](../../Sources/App/HomeRefreshV2/HomeRefreshTrigger.swift) for the exact trigger matrix and location compatibility rules. Hot-alert consideration is included in every Home plan; a plan need not execute every admitted lane on the network.
+See `HomeIngestionPlan.init(request:)` and `HomeIngestionLocationRequest` in [HomeRefreshTrigger.swift](../../Sources/App/HomeRefreshV2/HomeRefreshTrigger.swift) for the exact trigger matrix and location compatibility rules. Ordinary Home plans include hot-alert consideration; point-only Fire assessment plans have no provider lanes. A plan need not execute every admitted lane on the network.
 
 ### Joining and pending work
 
-The coordinator actor runs one Home plan at a time and retains at most one merged pending follow-up. An active run may satisfy a new request only when its lane, force, location, remote-awareness, and execution-context compatibility checks allow joining. Otherwise work is queued or merged into the pending plan.
+The coordinator actor runs one Home plan at a time, with at most two merged pending follow-ups: ordinary work and foreground point-only Fire assessment. Ordinary work has priority; foreground point-only work retains its independent execution lifetime. Both use the same serial executor.
 
-Merging unions lane and force requirements and provenance. It reconciles location requirements, with the newest location-bearing request replacing the pending location requirement. If that replacement makes an earlier pending waiter unsatisfiable, terminate that waiter rather than leaving it suspended indefinitely. A newer supplied remote context replaces the pending remote context; do not mistake this for independent execution of every targeted request.
+An active run may satisfy a new request only when its pending-work class, lane, force, location, exact observation (when requested), Fire acquisition obligation, remote-awareness, and execution-context compatibility checks allow joining. An independent Fire acquisition offer must not be absorbed by a movement-only run that lacks that obligation. Otherwise work is queued or merged within its corresponding pending slot.
+
+Ordinary merging preserves independent Fire acquisition offers, unions lane and force requirements and provenance for ordinary lane-bearing plans, and reconciles location requirements. The newest location-bearing request replaces the pending location requirement. Point observations coalesce to the newest capture timestamp. Superseded, unsatisfiable waiters terminate within their own pending slot rather than remaining suspended. A newer supplied remote context replaces the pending remote context; do not mistake this for independent execution of every targeted request.
 
 Remote-targeted requests cannot join a run lacking remote context or a run that has passed its hot-alert absorption boundary. They may join an eligible remote-aware forced-hot run before that boundary. Receipt-specific acceptance still has its own validation and completion contract.
 
-The coordinator tracks an earliest eligible run number per waiter. Run completion resolves only eligible satisfied waiters; staged publication carries the executor's run identity. Visible submission identity, location identity, provider source identity, and run identity remain separate. See [coordinator tests](../../Tests/UnitTests/HomeIngestionCoordinatorTests.swift) for serialization, supersession, targeted joining, and publication identity characterization.
+The coordinator tracks an earliest eligible run number per waiter. When ordinary pending work starts ahead of a deferred foreground point-only plan, advance that plan's waiters to a later eligible run. Run completion resolves only eligible satisfied waiters; staged publication carries the executor's run identity. Visible submission identity, location identity, provider source identity, and run identity remain separate. See [coordinator tests](../../Tests/UnitTests/HomeIngestionCoordinatorTests.swift) for serialization, supersession, targeted joining, and publication identity characterization.
 
 ### Execution class and deadlines
 
-Foreground participation in merged pending work selects foreground execution and clears retained background deadline context. Do not retroactively promote an already active budget-constrained run: incompatible foreground ownership or different submitted deadlines can require a follow-up.
+Foreground participation in compatible ordinary lane-bearing pending work selects foreground execution and clears retained background deadline context. Foreground point-only assessment instead retains a separate pending slot without a background budget; it neither inherits background deadlines nor promotes unrelated background work. Do not retroactively promote an already active budget-constrained run: incompatible foreground ownership or different submitted deadlines can require a follow-up.
 
 The executor scopes HTTP execution mode across location resolution and provider work. Budget context is task-local and explicitly installed for each coordinator run. Background execution class does not itself imply a scheduled-refresh budget.
 
 | Pending owner combination | Execution-context merge policy |
 | --- | --- |
-| Foreground plus background | Foreground class; no retained background budget. |
+| Compatible ordinary foreground plus background lane-bearing work | Foreground class; no retained background budget. |
+| Foreground point-only plus ordinary work | Separate pending slots; retain each slot's execution context. |
 | Ordinary bounded background plus unbudgeted background | Retain the bounded context. |
 | Two ordinary bounded background contexts | Retain the earlier work deadline. |
 | Receipt-involving merge with differing deadlines, one owner unbudgeted | Preserve unbudgeted shared lifetime. |
@@ -64,8 +68,8 @@ Caller lifetime, shared execution lifetime, and OS-granted execution lifetime ar
 
 - Cancellation removes the actor-owned waiter and resumes its continuation with cancellation exactly once. A removed waiter is no longer eligible for subsequent progress/publication selection; callbacks already in flight cannot be recalled.
 - A canceled ordinary waiter does not automatically cancel coordinator-owned work. Fire-and-forget ownership and retained compatible waiters preserve useful shared execution.
-- Canceling the final eligible active background owner cancels unshared execution. Preserve the work if another active owner remains.
-- Ordinary queued work can remain after its waiter cancels. Receipt-specific cancellation can retire a queued follow-up when it has no retained pending waiter or fire-and-forget owner.
+- Canceling the final cancelable active owner (point-only, scheduled background or remote receipt) cancels unshared execution. Preserve the work if another active owner remains. Canceled active runs cannot absorb new requests.
+- Ordinary queued work can remain after its waiter cancels. Receipt-specific cancellation or cancellation of point-only pending work can retire its own orphaned slot when no pending waiter or fire-and-forget owner remains. Cancellation and supersession in one slot must not retire the other.
 - Completion and cancellation are resolved by actor-owned waiter removal. A completion already observed is not undone by later cancellation.
 
 Use structured provider-lane concurrency and explicit task ownership. Do not introduce unowned detached ingestion or enrichment work, unchecked sendability, or cross-actor ModelContext access to work around these boundaries.
