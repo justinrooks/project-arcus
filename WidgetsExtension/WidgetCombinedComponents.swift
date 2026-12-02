@@ -66,8 +66,8 @@ struct WidgetCombinedMediumView: View {
                 riskSummary(title: "Severe Risk", value: snapshot.severeRisk.label, tint: severeStyle.tint)
                 riskSummary(
                     title: "Fire Risk",
-                    value: snapshot.fireRisk?.label ?? "--",
-                    tint: snapshot.fireRisk.map { WidgetFireRiskVisualStyle.style(for: $0.severity).tint } ?? Color.secondary
+                    value: snapshot.scopedFireRisk?.label ?? "--",
+                    tint: snapshot.scopedFireRisk.map { WidgetFireRiskVisualStyle.style(for: $0.severity).tint } ?? Color.secondary
                 )
             }
         }
@@ -95,13 +95,13 @@ struct WidgetCombinedMediumView: View {
 
     private var accessibleContent: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(snapshot.selectedAlert?.title ?? "No local alerts")
+            Text(snapshot.selectedAlert?.title ?? emptyAlertTitle)
                 .font(.headline.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("Storm: \(snapshot.stormRisk.label) · Severe: \(snapshot.severeRisk.label) · Fire: \(snapshot.fireRisk?.label ?? "--")")
+            Text("Storm: \(snapshot.stormRisk.label) · Severe: \(snapshot.severeRisk.label) · Fire: \(snapshot.scopedFireRisk?.label ?? "--")")
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -109,10 +109,16 @@ struct WidgetCombinedMediumView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
 
+    private var emptyAlertTitle: String {
+        snapshot.alertFreshness?.state == .fresh
+            ? String(localized: "No local alerts") : String(localized: "Local alerts unavailable")
+    }
+
     private var primaryAwareness: some View {
-        let title = snapshot.selectedAlert?.title ?? "No local alerts"
+        let title = snapshot.selectedAlert?.title ?? emptyAlertTitle
         let tint = alertStyle?.tint ?? (snapshot.stormRisk.severity > 0 ? stormStyle.tint : severeStyle.tint)
-        let icon = alertStyle?.icon ?? (snapshot.stormRisk.severity > 0 ? stormStyle.icon : "checkmark.shield")
+        let fallbackIcon = snapshot.alertFreshness?.state == .fresh ? "checkmark.shield" : "questionmark.shield"
+        let icon = alertStyle?.icon ?? (snapshot.stormRisk.severity > 0 ? stormStyle.icon : fallbackIcon)
 
         return HStack(alignment: .center, spacing: 9) {
             Capsule()
@@ -189,12 +195,12 @@ struct WidgetCombinedMediumView: View {
             parts.append("Alert \(alert.title)")
             if snapshot.hiddenAlertCount > 0 { parts.append("Plus \(snapshot.hiddenAlertCount) more alerts") }
         } else {
-            parts.append("No local alerts")
+            parts.append(emptyAlertTitle)
             if let primarySubtitle { parts.append(primarySubtitle) }
         }
         parts.append("Storm Risk \(snapshot.stormRisk.label)")
         parts.append("Severe Risk \(snapshot.severeRisk.label)")
-        parts.append("Fire Risk \(snapshot.fireRisk?.label ?? "unavailable")")
+        parts.append("Fire Risk \(snapshot.scopedFireRisk?.label ?? "unavailable")")
         return parts.joined(separator: ". ")
     }
 

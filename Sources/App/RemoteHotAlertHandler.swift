@@ -340,7 +340,7 @@ actor RemoteAlertWidgetSnapshotRefreshDriver: RemoteHotAlertHandler.WidgetSnapsh
 
     func refreshFromLatestProjection(generatedAt: Date) async throws {
         guard let publication = try await projectionStore.latestWidgetPublication(),
-              publication.projection.lastHotAlertsLoadAt != nil else {
+              publication.projection?.lastHotAlertsLoadAt != nil else {
             return
         }
 

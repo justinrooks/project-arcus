@@ -3943,9 +3943,10 @@ struct HomeRefreshPipelineTests {
         let location = FakeLocationSession(currentContext: origin, preparedContext: origin)
         let spc = FakeSpcProvider()
         let recorder = FireDeliveryRecorder()
+        let widgets = RecordingWidgetSnapshotRefresher()
         let coordinator = fireAssessmentCoordinator(
             container: container, repo: repo, location: location, spc: spc,
-            snapshotStore: FailingHomeSnapshotReader()
+            snapshotStore: FailingHomeSnapshotReader(), widgetSnapshotRefresher: widgets
         )
 
         try await HomeFireAssessmentDelivery.$observer.withValue({ await recorder.record($0) }) {
@@ -3968,6 +3969,11 @@ struct HomeRefreshPipelineTests {
         #expect(delivered.map(\.result) == [.risk(.critical), .risk(.clear), .risk(.clear)])
         #expect(Set(delivered.map(\.revision)).count == 1)
         #expect(await spc.syncMapProductsCount() == 0)
+        #expect(widgets.refreshCallCount() == 3)
+        #expect(widgets.lastInput()?.publication?.fire?.source.observedAt == crossed.snapshot.timestamp)
+        #expect(widgets.lastInput()?.fireRisk == .clear)
+        #expect(widgets.lastInput()?.riskSnapshotTimestamp == nil)
+        #expect(widgets.lastInput()?.alertSnapshotTimestamp == nil)
     }
 
     @Test("duplicate Fire callbacks share an active read and canceled reads remain retryable")
@@ -4368,6 +4374,254 @@ struct HomeRefreshPipelineTests {
         #expect(await observation(scheduled: true) == nil)
     }
 
+    @Test("Fire-only commits publish one point and source to both readers, even with late writes",
+          arguments: [false, true])
+    func fireOnlyPublicationPreservesRegionalEvidence(hasRegional: Bool) async throws {
+        let container = try fireAssessmentContainer()
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = WeatherAwarenessSnapshotStore(directoryURL: directory)
+        let widgetFile = WidgetSnapshotStore(directoryURL: directory)
+        let widget = WidgetSnapshotRefreshCoordinator(store: widgetFile, reloadTimeline: { _ in })
+        let store = HomeProjectionStore(modelContainer: container)
+        let retention = HomeProjectionRetentionCoordinator.forStore(container)
+        defer { retention.setActiveProjectionKey(nil) }
+        let now = Date()
+        let acceptedAt = now - 30
+        let issue = spcTimestamp(now - 3600)
+        _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+            data: makeFireData(issue: issue, valid: issue, expire: spcTimestamp(now + 3600)),
+            transport: .live, now: { acceptedAt }
+        )
+        let first = makeContext(latitude: 39.51, longitude: -104.9999, timestamp: now.timeIntervalSince1970 - 10)
+        let second = makeContext(latitude: 39.51, longitude: -105.0001, timestamp: now.timeIntervalSince1970 - 5)
+        let warning = AlertDTO(
+            id: "retained-warning", messageId: nil, title: "Tornado Warning", headline: "Tornado Warning",
+            issued: now - 120, expires: now + 4000, ends: now + 4000, messageType: "Alert", sender: nil,
+            severity: "Severe", urgency: "Immediate", certainty: "Observed", description: "",
+            instruction: nil, response: nil, areaSummary: "", tornadoDetection: nil,
+            tornadoDamageThreat: nil, maxWindGust: nil, maxHailSize: nil, windThreat: nil,
+            hailThreat: nil, thunderstormDamageThreat: nil, flashFloodDetection: nil, flashFloodDamageThreat: nil
+        )
+        let regional: HomeProjectionRecord?
+        if hasRegional {
+            regional = try await store.commitCore(
+                .init(
+                    slowProducts: (.slight, .allClear, nil),
+                    convectiveSource: .forecast(issued: now - 120, valid: now - 120, expires: now + 7200),
+                    hotAlerts: ([warning], [])
+                ), for: first, loadedAt: now - 60
+            ).record
+        } else {
+            regional = nil
+        }
+        await store.configureAwarenessSnapshots(file)
+
+        let repo = FireRiskRepo(modelContainer: container)
+        func commit(_ context: LocationContext) async throws -> HomeFireProjectionCommit {
+            .init(assessment: try #require(await repo.assessDay1WindRH(context.snapshot, at: now)),
+                  acceptingRevision: nil, observationAuthority: nil, observationExpiresAt: now + 300)
+        }
+
+        let older = try await commit(first)
+        let newer = try await commit(second)
+        let gate = AsyncGate()
+        await store.setAwarenessPublicationCheckpointForTesting { _ in await gate.wait() }
+        let delayed = Task { try await store.commitFire(older, now: { now }) }
+        let suspended = await waitUntil { await gate.isWaiting() }
+        guard suspended else {
+            await gate.open()
+            _ = try await delayed.value
+            Issue.record("Expected the older awareness publication to suspend")
+            return
+        }
+        let lateWidget = await store.widgetPublicationAfterFireCommit()
+        await store.setAwarenessPublicationCheckpointForTesting(nil)
+        let winnerResult = await Task { try await store.commitFire(newer, now: { now }) }.result
+        let winningWidget = await store.widgetPublicationAfterFireCommit()
+        await gate.open()
+        _ = try await delayed.value
+        let winner = try winnerResult.get()
+
+        let currentWidget = try #require(winningWidget)
+        let oldWidget = try #require(lateWidget)
+        try widget.refresh(scope: .riskOrLocationProjection, input: .init(publication: currentWidget, generatedAt: now))
+        try widget.refresh(scope: .riskOrLocationProjection, input: .init(publication: oldWidget, generatedAt: now + 1))
+        guard case .snapshot(let saved) = widgetFile.load() else {
+            Issue.record("Expected a cold widget snapshot")
+            return
+        }
+        let source = try #require(saved.fireSource)
+        let cold = await file.read(now: now + 1)
+        guard case .assessment(let assessment) = cold else {
+            Issue.record("Expected a cold awareness assessment")
+            return
+        }
+        let acceptedSource = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container))
+        #expect(HomeVisibleRevision.Fire.current(winner, point: second.snapshot, source: acceptedSource, at: now)
+            == .point(winner))
+        #expect(oldWidget.fire?.risk == .critical)
+        #expect(winner?.risk == .clear)
+        #expect(winner?.observation.hasSameObservation(as: second.snapshot) == true)
+        #expect(saved.fireRisk?.severity == 0)
+        #expect(saved.scopedFireRisk?.label.contains("saved Fire location") == true)
+        #expect(WeatherAwarenessResponseFormatter.make(from: cold).contains("Fire Risk for a saved Fire location"))
+        #expect(saved.selectedAlert?.title == (hasRegional ? warning.title : nil))
+        #expect(assessment.events.map(\.id) == (hasRegional ? [warning.id] : []))
+        #expect(!assessment.hasCurrentQuietAlerts)
+        #expect(assessment.risks.fire == winner?.risk)
+        #expect(assessment.fireSource == source)
+        #expect(source.revision == winner?.revision)
+        #expect(source.observedAt == second.snapshot.timestamp)
+        #expect(source.acceptedAt == acceptedAt)
+        #expect(source.locationSummary == nil)
+        #expect(saved.freshness.timestamp == regional?.lastSlowProductsLoadAt)
+        #expect(assessment.risks.assessedAt == regional?.lastSlowProductsLoadAt)
+        #expect(assessment.risks.convectiveSourceToken == regional?.convectiveSourceToken)
+        #expect(saved.alertFreshness?.timestamp == regional?.lastHotAlertsLoadAt)
+        #expect(assessment.alertsAssessedAt == regional?.lastHotAlertsLoadAt)
+
+        let unresolved = makeContext(h3Cell: 654_321, timestamp: now.timeIntervalSince1970)
+        retention.setActiveProjectionKey(HomeProjection.projectionKey(for: unresolved))
+        await store.publishAcceptedAwareness()
+        #expect(await file.read(now: now + 1) == cold)
+
+        let timeline = WidgetCombinedTimeline.states(for: saved, now: now)
+        let atExpiry = try #require(timeline.first { $0.date == source.expiresAt })
+        #expect(atExpiry.snapshot.fireRisk == nil)
+        #expect(atExpiry.snapshot.selectedAlert?.title == (hasRegional ? warning.title : nil))
+        guard case .assessment(let expired) = await file.read(now: source.expiresAt) else {
+            Issue.record("Expected saved awareness after Fire expires")
+            return
+        }
+        #expect(expired.risks.fire == nil)
+        #expect(expired.fireSource == nil)
+    }
+
+    @Test("Replacing the Fire source retires both saved publications even when the new point save fails",
+          arguments: [false, true])
+    func fireSourceReplacementRetiresDownstreamEvidence(hasRegional: Bool) async throws {
+        let container = try fireAssessmentContainer()
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let awareness = WeatherAwarenessSnapshotStore(directoryURL: directory)
+        let widgetFile = WidgetSnapshotStore(directoryURL: directory)
+        let widget = WidgetSnapshotRefreshCoordinator(store: widgetFile, reloadTimeline: { _ in })
+        let store = HomeProjectionStore(modelContainer: container)
+        let repo = FireRiskRepo(modelContainer: container)
+        let now = Date()
+        let context = makeContext(latitude: 39.51, longitude: -104.99, timestamp: now.timeIntervalSince1970 - 20)
+        let issued = spcTimestamp(now - 3600)
+        _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+            data: makeFireData(issue: issued, valid: issued, expire: spcTimestamp(now + 3600)),
+            transport: .live, now: { now - 10 }
+        )
+        let warning = AlertDTO(
+            id: "retained-warning", messageId: nil, title: "Tornado Warning", headline: "Tornado Warning",
+            issued: now - 120, expires: now + 3600, ends: now + 3600, messageType: "Alert", sender: nil,
+            severity: "Severe", urgency: "Immediate", certainty: "Observed", description: "",
+            instruction: nil, response: nil, areaSummary: "", tornadoDetection: nil,
+            tornadoDamageThreat: nil, maxWindGust: nil, maxHailSize: nil, windThreat: nil,
+            hailThreat: nil, thunderstormDamageThreat: nil, flashFloodDetection: nil, flashFloodDamageThreat: nil
+        )
+        let regional = if hasRegional {
+            try await store.commitCore(.init(
+                slowProducts: (.enhanced, .allClear, nil),
+                convectiveSource: .forecast(issued: now - 120, valid: now - 120, expires: now + 3600),
+                hotAlerts: ([warning], [])
+            ), for: context, loadedAt: now - 60).record as HomeProjectionRecord?
+        } else {
+            nil as HomeProjectionRecord?
+        }
+        await store.configureAwarenessSnapshots(awareness)
+
+        let first = try #require(await repo.assessDay1WindRH(context.snapshot, at: now))
+        let commit = HomeFireProjectionCommit(
+            assessment: first, acceptingRevision: nil, observationAuthority: nil, observationExpiresAt: now + 300
+        )
+        let committed = try #require(await store.commitFire(commit, now: { now }))
+        let widgetA = try #require(await store.latestWidgetPublication())
+        try widget.refresh(scope: .fireProjection, input: .init(publication: widgetA, generatedAt: now))
+        let before = await awareness.read(now: now)
+        guard case .assessment(let firstAwareness) = before else {
+            Issue.record("Expected Fire revision A in cold awareness")
+            return
+        }
+        #expect(firstAwareness.risks.fire == .critical)
+        #expect(widgetA.fire?.source.revision == committed.revision)
+        guard case .snapshot(let firstWidget) = widgetFile.load() else {
+            Issue.record("Expected Fire revision A in cold widget data")
+            return
+        }
+        #expect(firstWidget.fireRisk?.severity == 8)
+
+        func provider(data: Data) -> SpcProvider {
+            makeSpcProviderForMapSyncTests(
+                container: container, client: FireMockClient(fireData: data),
+                onFireRevisionReplaced: {
+                    let latest = try? await store.latestWidgetPublication()
+                    #expect(latest?.fire == nil)
+                    #expect(latest?.projection == regional)
+                    await store.publishFireSourceReplacement(widgetRefresher: widget)
+                }
+            )
+        }
+
+        let rejected = await provider(data: Data()).syncMapProductsOutcome(now: { now })
+        #expect(rejected.fire == .rejected)
+        #expect(await awareness.read(now: now) == before)
+        #expect(try await store.latestWidgetPublication() == widgetA)
+        #expect(widgetFile.load() == .snapshot(firstWidget))
+
+        let gate = AsyncGate()
+        await store.setAwarenessPublicationCheckpointForTesting { _ in await gate.wait() }
+        let delayed = Task { try await store.commitFire(commit, now: { now }) }
+        let suspended = await waitUntil { await gate.isWaiting() }
+        let lateWidget = await store.widgetPublicationAfterFireCommit()
+        await store.setAwarenessPublicationCheckpointForTesting(nil)
+        guard suspended else {
+            await gate.open()
+            _ = try await delayed.value
+            Issue.record("Expected revision A's awareness write to suspend")
+            return
+        }
+
+        let replacement = spcTimestamp(now - 1800)
+        let accepted = await provider(data: makeFireData(
+            issue: replacement, valid: replacement, expire: spcTimestamp(now + 7200)
+        )).syncMapProductsOutcome(now: { now })
+        await gate.open()
+        _ = try await delayed.value
+        #expect(accepted.fire == .accepted)
+
+        let second = try #require(await repo.assessDay1WindRH(context.snapshot, at: now))
+        #expect(first.revision != second.revision)
+        let failedCommit = HomeFireProjectionCommit(
+            assessment: second, acceptingRevision: nil, observationAuthority: nil, observationExpiresAt: now
+        )
+        #expect(try await store.commitFire(failedCommit, now: { now }) == nil)
+        #expect(try await store.currentFireProjection(for: context.snapshot) == nil)
+        let late = try #require(lateWidget)
+        #expect(late.fire?.source.revision == first.revision)
+        try widget.refresh(scope: .fireProjection, input: .init(publication: late, generatedAt: now + 1))
+
+        guard case .snapshot(let cleared) = widgetFile.load() else {
+            Issue.record("Expected a replacement widget publication")
+            return
+        }
+        #expect(cleared.fireRisk == nil)
+        #expect(cleared.fireSource == nil)
+        #expect(cleared.locationSummary == firstWidget.locationSummary)
+        #expect(cleared.stormRisk == firstWidget.stormRisk)
+        #expect(cleared.severeRisk == firstWidget.severeRisk)
+        #expect(cleared.freshness == firstWidget.freshness)
+        #expect(cleared.alertFreshness == firstWidget.alertFreshness)
+        #expect(cleared.activeAlerts == firstWidget.activeAlerts)
+        #expect(await awareness.read(now: now + 1) == .select(
+            .init(regional: regional, fire: nil), now: now + 1
+        ))
+    }
+
     private func fireAssessmentContainer() throws -> ModelContainer {
         try TestStore.container(
             for: [HomeProjection.self, ConvectiveOutlook.self, MD.self, Watch.self,
@@ -4653,13 +4907,14 @@ struct HomeRefreshPipelineTests {
 
     private func fireAssessmentCoordinator(
         container: ModelContainer, repo: FireRiskRepo, location: any HomeContextPreparing, spc: any SpcSyncing,
-        feed: FeedStateStore? = nil, snapshotStore: any HomeSnapshotReading
+        feed: FeedStateStore? = nil, snapshotStore: any HomeSnapshotReading,
+        widgetSnapshotRefresher: (any WidgetSnapshotRefreshing)? = nil
     ) -> HomeIngestionCoordinator {
         HomeIngestionCoordinator(executor: HomeIngestionExecutor(environment: .init(
             logger: .appHomeRefresh, spcSync: spc, arcusAlertSync: FakeAlertProvider(activeAlerts: []),
             weatherClient: FakeWeatherClient(result: .failure), locationSession: location,
             snapshotStore: snapshotStore, projectionStore: HomeProjectionStore(modelContainer: container),
-            feedStateStore: feed, widgetSnapshotRefresher: nil, fireRiskRepo: repo
+            feedStateStore: feed, widgetSnapshotRefresher: widgetSnapshotRefresher, fireRiskRepo: repo
         )))
     }
 
@@ -6046,7 +6301,10 @@ struct HomeRefreshPipelineTests {
         #expect(projection.fireRisk == .clear)
         #expect(projection.lastSlowProductsLoadAt != previousTimestamp)
         #expect(widgetRecorder.refreshCallCount() == 1)
-        #expect(widgetRecorder.lastInput()?.fireRisk == .clear)
+        #expect(widgetRecorder.lastInput()?.stormRisk == .allClear)
+        #expect(widgetRecorder.lastInput()?.severeRisk == .allClear)
+        // The regional compatibility value has no committed Fire point or validity window.
+        #expect(widgetRecorder.lastInput()?.fireRisk == nil)
     }
 
     @Test("prime success followed by full failure does not resolve the location scope")

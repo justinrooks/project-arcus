@@ -26,6 +26,7 @@ actor SpcProvider {
     let mapBatchPersistenceFailureInjection: SpcMapBatchPersistenceFailureInjection
     let client: SpcClient
     let feedStateStore: FeedStateStore?
+    let onFireRevisionReplaced: @Sendable () async -> Void
     let beforeOutlookCommit: @Sendable () async -> Void
     let beforeOutlookPublication: @Sendable () async -> Void
     let outlookPublicationDateProvider: (@Sendable () async throws -> Date?)?
@@ -62,6 +63,7 @@ actor SpcProvider {
          mapBatchPersistenceFailureInjection: SpcMapBatchPersistenceFailureInjection = .none,
          client: SpcClient,
          feedStateStore: FeedStateStore? = nil,
+         onFireRevisionReplaced: @escaping @Sendable () async -> Void = {},
          beforeOutlookCommit: @escaping @Sendable () async -> Void = {},
          beforeOutlookPublication: @escaping @Sendable () async -> Void = {},
          outlookPublicationDateProvider: (@Sendable () async throws -> Date?)? = nil) {
@@ -76,6 +78,7 @@ actor SpcProvider {
         self.mapBatchPersistenceFailureInjection = mapBatchPersistenceFailureInjection
         self.client = client
         self.feedStateStore = feedStateStore
+        self.onFireRevisionReplaced = onFireRevisionReplaced
         self.beforeOutlookCommit = beforeOutlookCommit
         self.beforeOutlookPublication = beforeOutlookPublication
         self.outlookPublicationDateProvider = outlookPublicationDateProvider

@@ -656,7 +656,8 @@ struct RemoteAlertWidgetSnapshotRefreshDriverTests {
         #expect(call.input.snapshotTimestamp == projection.lastHotAlertsLoadAt)
         #expect(call.input.stormRisk == projection.stormRisk)
         #expect(call.input.severeRisk == projection.severeRisk)
-        #expect(call.input.fireRisk == projection.fireRisk)
+        // A fallback regional projection has no committed Fire point or source window.
+        #expect(call.input.fireRisk == nil)
         #expect(call.input.alerts == projection.activeAlerts)
         #expect(call.input.mesos == projection.activeMesos)
     }

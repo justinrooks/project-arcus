@@ -1,5 +1,20 @@
 import Foundation
 
+/// Reader-safe evidence for a dated Fire assessment. Coordinates stay in the Home store.
+struct PublishedFireSource: Codable, Sendable, Equatable {
+    let revision: UUID
+    let observedAt: Date
+    let locationSummary: String?
+    let acceptedAt: Date
+    let issuedAt: Date
+    let validFrom: Date
+    let expiresAt: Date
+
+    func isEffective(at now: Date) -> Bool {
+        observedAt <= now && acceptedAt <= now && issuedAt <= now && validFrom <= now && now < expiresAt
+    }
+}
+
 struct WidgetSnapshot: Codable, Sendable, Equatable {
     static let unavailableMessage = "Open SkyAware to update local risk."
 
@@ -7,6 +22,14 @@ struct WidgetSnapshot: Codable, Sendable, Equatable {
     let stormRisk: WidgetRiskDisplayState
     let severeRisk: WidgetRiskDisplayState
     let fireRisk: WidgetRiskDisplayState?
+    let fireSource: PublishedFireSource?
+
+    var scopedFireRisk: WidgetRiskDisplayState? {
+        guard let fireRisk, let fireSource else { return nil }
+        if let place = fireSource.locationSummary, place == locationSummary { return fireRisk }
+        let place = fireSource.locationSummary ?? String(localized: "saved Fire location")
+        return .init(label: String(localized: "\(fireRisk.label) · \(place)"), severity: fireRisk.severity)
+    }
     let selectedAlert: WidgetSelectedAlertRowDisplayState?
     let activeAlerts: [WidgetSelectedAlertRowDisplayState]
     let hiddenAlertCount: Int
@@ -33,6 +56,7 @@ struct WidgetSnapshot: Codable, Sendable, Equatable {
         stormRisk: WidgetRiskDisplayState,
         severeRisk: WidgetRiskDisplayState,
         fireRisk: WidgetRiskDisplayState? = nil,
+        fireSource: PublishedFireSource? = nil,
         selectedAlert: WidgetSelectedAlertRowDisplayState?,
         activeAlerts: [WidgetSelectedAlertRowDisplayState] = [],
         hiddenAlertCount: Int,
@@ -46,6 +70,7 @@ struct WidgetSnapshot: Codable, Sendable, Equatable {
         self.stormRisk = stormRisk
         self.severeRisk = severeRisk
         self.fireRisk = fireRisk
+        self.fireSource = fireSource
         self.selectedAlert = selectedAlert
         self.activeAlerts = activeAlerts
         self.hiddenAlertCount = max(0, hiddenAlertCount)
@@ -125,7 +150,8 @@ struct WidgetSnapshot: Codable, Sendable, Equatable {
             generatedAt: generatedAt,
             stormRisk: stormRisk,
             severeRisk: severeRisk,
-            fireRisk: fireRisk,
+            fireRisk: fireSource?.isEffective(at: now) == true ? fireRisk : nil,
+            fireSource: fireSource,
             selectedAlert: activeSelectedAlert,
             activeAlerts: normalizedActiveAlerts,
             hiddenAlertCount: activeHiddenAlertCount,
@@ -380,7 +406,7 @@ enum WidgetFreshnessPolicy {
 extension WidgetSnapshot {
     private enum CodingKeys: String, CodingKey {
         case generatedAt, stormRisk, severeRisk, fireRisk, selectedAlert, activeAlerts, hiddenAlertCount
-        case freshness, alertFreshness, availability, locationSummary, destination
+        case freshness, alertFreshness, availability, locationSummary, destination, fireSource
     }
 
     init(from decoder: Decoder) throws {
@@ -394,6 +420,7 @@ extension WidgetSnapshot {
             stormRisk: try container.decode(WidgetRiskDisplayState.self, forKey: .stormRisk),
             severeRisk: try container.decode(WidgetRiskDisplayState.self, forKey: .severeRisk),
             fireRisk: try container.decodeIfPresent(WidgetRiskDisplayState.self, forKey: .fireRisk),
+            fireSource: try container.decodeIfPresent(PublishedFireSource.self, forKey: .fireSource),
             selectedAlert: selectedAlert,
             activeAlerts: try container.decodeIfPresent(
                 [WidgetSelectedAlertRowDisplayState].self,

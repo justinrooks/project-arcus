@@ -387,7 +387,7 @@ struct WidgetSnapshotRefreshCoordinatorTests {
         #expect(try await projections.latestProjectionForWidgetSnapshotRefresh()?.projectionKey == a.record.projectionKey)
         let reader = recreatesStore ? HomeProjectionStore(modelContainer: container) : projections
         let selected = try #require(await reader.latestWidgetPublication())
-        #expect(selected.projection.projectionKey == b.record.projectionKey)
+        #expect(selected.projection?.projectionKey == b.record.projectionKey)
         if !recreatesStore { #expect(selected.order == b.widgetPublication.order) }
         let remote = RemoteAlertWidgetSnapshotRefreshDriver(projectionStore: reader, widgetSnapshotRefresher: remoteCoordinator)
         try await remote.refreshFromLatestProjection(generatedAt: generatedAt)

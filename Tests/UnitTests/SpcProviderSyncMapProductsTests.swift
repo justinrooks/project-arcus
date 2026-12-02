@@ -7,7 +7,7 @@ import Synchronization
 
 private final class FireFixtureBundleLocator {}
 
-private struct FireMockClient: SpcClient {
+struct FireMockClient: SpcClient {
     let fireData: Data
 
     func fetchRssData(for product: RssProduct) async throws -> Data {
@@ -2576,11 +2576,12 @@ func makeConvectiveMovementProviders(
     )
 }
 
-private func makeSpcProviderForMapSyncTests(
+func makeSpcProviderForMapSyncTests(
     container: ModelContainer,
     client: any SpcClient,
     persistenceFailureInjection: SpcMapBatchPersistenceFailureInjection = .none,
     feedStateStore: FeedStateStore? = nil,
+    onFireRevisionReplaced: @escaping @Sendable () async -> Void = {},
     beforeOutlookCommit: @escaping @Sendable () async -> Void = {},
     beforeOutlookPublication: @escaping @Sendable () async -> Void = {},
     outlookPublicationDateProvider: (@Sendable () async throws -> Date?)? = nil
@@ -2604,6 +2605,7 @@ private func makeSpcProviderForMapSyncTests(
         mapBatchPersistenceFailureInjection: persistenceFailureInjection,
         client: client,
         feedStateStore: feedStateStore,
+        onFireRevisionReplaced: onFireRevisionReplaced,
         beforeOutlookCommit: beforeOutlookCommit,
         beforeOutlookPublication: beforeOutlookPublication,
         outlookPublicationDateProvider: outlookPublicationDateProvider

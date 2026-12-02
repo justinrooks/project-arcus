@@ -127,6 +127,21 @@ func decodesLegacySnapshot_withoutFireRisk() throws {
         #expect(decoded.severeRisk == snapshot.severeRisk)
     }
 
+    @Test("A legacy Fire quiet value decodes but is unavailable at presentation")
+    func legacyFireWithoutProof() throws {
+        let now = iso("2026-05-01T12:00:00Z")
+        let legacy = WidgetSnapshot(
+            generatedAt: now, stormRisk: .placeholder, severeRisk: .placeholder,
+            fireRisk: .init(label: "No Elevated Fire Risk", severity: 0),
+            selectedAlert: nil, hiddenAlertCount: 0, freshness: .from(timestamp: now, now: now),
+            availability: .available
+        )
+        let data = try JSONEncoder().encode(legacy)
+        let decoded = try JSONDecoder().decode(WidgetSnapshot.self, from: data)
+        #expect(decoded.fireRisk?.severity == 0)
+        #expect(decoded.normalizedForWidgetPresentation(at: now).fireRisk == nil)
+    }
+
     @Test("decodes legacy snapshot without alert freshness")
     func decodesLegacySnapshot_withoutAlertFreshness() throws {
         let snapshot = WidgetSnapshot(
@@ -686,6 +701,24 @@ struct WidgetCombinedTimelineTests {
         assertCoherent(states, accepted: accepted)
     }
 
+    @Test("Fire keeps its exact expiry at the entry cap without dropping valid alerts")
+    func fireExpiryAtEntryCap() throws {
+        let expiry = now + 625
+        let alerts = (1...100).map { alert("Watch", end: Double($0 * 600)) }
+        let accepted = snapshot(alerts, fireSource: .init(
+            revision: UUID(), observedAt: now, locationSummary: "Bennett, CO", acceptedAt: now,
+            issuedAt: now - 60, validFrom: now - 60, expiresAt: expiry
+        ))
+        let states = WidgetCombinedTimeline.states(for: accepted, now: now)
+        let transition = try #require(states.first { $0.date == expiry })
+        #expect(states.count == WidgetCombinedTimeline.maximumEntryCount)
+        #expect(states.first?.snapshot.fireRisk?.severity == 8)
+        #expect(transition.snapshot.fireRisk == nil)
+        #expect(transition.snapshot.activeAlerts == Array(alerts.dropFirst()))
+        #expect(states.last?.date == now + 60_000)
+        #expect(states.last?.snapshot.activeAlerts.isEmpty == true)
+    }
+
     @Test("empty, unavailable and legacy snapshots do not invent expiration dates")
     func fallbackStates() {
         let legacy = WidgetSnapshot(
@@ -727,10 +760,14 @@ struct WidgetCombinedTimelineTests {
               validEnd: end.map { now.addingTimeInterval($0) })
     }
 
-    private func snapshot(_ alerts: [WidgetSelectedAlertRowDisplayState]) -> WidgetSnapshot {
+    private func snapshot(
+        _ alerts: [WidgetSelectedAlertRowDisplayState], fireSource: PublishedFireSource? = nil
+    ) -> WidgetSnapshot {
         WidgetSnapshot(
             generatedAt: now, stormRisk: .init(label: "No Risk", severity: 0),
-            severeRisk: .init(label: "No Threat", severity: 0), selectedAlert: alerts.first,
+            severeRisk: .init(label: "No Threat", severity: 0),
+            fireRisk: fireSource.map { _ in .init(label: "Critical Fire Risk", severity: 8) },
+            fireSource: fireSource, selectedAlert: alerts.first,
             activeAlerts: alerts, hiddenAlertCount: max(0, alerts.count - 1),
             freshness: .init(timestamp: now, state: .fresh),
             alertFreshness: .init(timestamp: now, state: .fresh), availability: .available

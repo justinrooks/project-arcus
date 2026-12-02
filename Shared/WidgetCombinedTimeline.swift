@@ -29,6 +29,14 @@ enum WidgetCombinedTimeline {
                 dates.append(max(boundary, earliest))
             }
         }
+        // Fire stops applying at its source boundary, independently of alert coalescing.
+        // Keep a slot for the exact Fire expiry without delaying it to the next alert entry.
+        if let expiry = snapshot.fireSource?.expiresAt, expiry > now, snapshot.fireRisk != nil,
+           !dates.contains(expiry) {
+            if dates.count == maximumEntryCount { dates.remove(at: dates.count - 2) }
+            dates.append(expiry)
+            dates.sort()
+        }
         // Always derive from the same accepted snapshot, rather than progressively truncating alerts.
         return dates.map { date in
             let normalized = snapshot.normalizedForWidgetPresentation(at: date)

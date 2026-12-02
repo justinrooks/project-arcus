@@ -882,7 +882,19 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             observationExpiresAt: latest.timestamp.addingTimeInterval(maxAge)
         )
         do {
-            _ = try await store.commitFire(commit, now: Date.init)
+            guard try await store.commitFire(commit, now: Date.init) != nil,
+                  plan.remoteAlertContext == nil,
+                  shouldRefreshHomeWidgetsForEnvironment(ProcessInfo.processInfo.environment),
+                  let refresher = environment.widgetSnapshotRefresher,
+                  let publication = await store.widgetPublicationAfterFireCommit() else { return }
+            do {
+                try refresher.refresh(
+                    scope: .fireProjection,
+                    input: .init(publication: publication, generatedAt: .now)
+                )
+            } catch {
+                environment.logger.error("Unable to publish the Fire widget snapshot")
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {

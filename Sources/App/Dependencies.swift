@@ -421,6 +421,14 @@ final class Dependencies: Sendable {
         
         logger.debug("Repositories initialized")
         
+        let widgetSnapshotRefresher: (any WidgetSnapshotRefreshing)?
+        if let widgetSnapshotStore = try? WidgetSnapshotStore() {
+            widgetSnapshotRefresher = WidgetSnapshotRefreshCoordinator(store: widgetSnapshotStore)
+        } else {
+            logger.error("Widget snapshot store unavailable; widget refresh writes are disabled")
+            widgetSnapshotRefresher = nil
+        }
+
         // Providers
         let spc = SpcProvider(outlookRepo: outlookRepo,
                               mesoRepo: mesoRepo,
@@ -430,7 +438,12 @@ final class Dependencies: Sendable {
                               fireRiskRepo: fireRiskRepo,
                               spcMapBatchPersistenceRepo: spcMapBatchPersistenceRepo,
                               client: spcClient,
-                              feedStateStore: feedStateStore)
+                              feedStateStore: feedStateStore,
+                              onFireRevisionReplaced: {
+                                  let refresher = shouldRefreshHomeWidgetsForEnvironment(ProcessInfo.processInfo.environment)
+                                      ? widgetSnapshotRefresher : nil
+                                  await homeProjectionStore.publishFireSourceReplacement(widgetRefresher: refresher)
+                              })
         let spcProvider = spc
         logger.debug("SPC provider initialized")
 
@@ -553,13 +566,6 @@ final class Dependencies: Sendable {
             arcusAlerts: arcus,
             arcusMesos: arcusMesoProvider
         )
-        let widgetSnapshotRefresher: (any WidgetSnapshotRefreshing)?
-        if let widgetSnapshotStore = try? WidgetSnapshotStore() {
-            widgetSnapshotRefresher = WidgetSnapshotRefreshCoordinator(store: widgetSnapshotStore)
-        } else {
-            logger.error("Widget snapshot store unavailable; widget refresh writes are disabled")
-            widgetSnapshotRefresher = nil
-        }
         let winterImpacts = WinterImpactsRuntime(
             defaults: UserDefaults.shared ?? .standard,
             origin: isUITestStaticHome ? nil : ArcusForgeConfiguration.configuredBaseURL(),

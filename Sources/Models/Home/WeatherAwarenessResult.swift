@@ -30,6 +30,7 @@ enum WeatherAwarenessResult: Sendable, Equatable {
         let alertFreshness: Freshness
         /// Time-valid events from the last accepted assessment, possibly stale.
         let events: [WeatherAwarenessSnapshot.Event]
+        let fireSource: PublishedFireSource?
 
         /// This is the only state that supports a current no-active-local-alerts statement.
         var hasCurrentQuietAlerts: Bool { alertFreshness == .current && events.isEmpty }
@@ -50,15 +51,23 @@ enum WeatherAwarenessResult: Sendable, Equatable {
         now: Date
     ) -> Self {
         guard let snapshot else { return .unavailable(.noCache) }
-        guard let location = snapshot.location,
-              !location.projectionKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return .unavailable(.missingAssessedLocation)
+        let fireSource = snapshot.fireSource.flatMap { $0.isEffective(at: now) ? $0 : nil }
+        let regional = snapshot.location.flatMap {
+            $0.projectionKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
         }
-        if let expectedProjectionKey, expectedProjectionKey != location.projectionKey {
+        guard let location = regional ?? snapshot.fireSource.map({
+            .init(projectionKey: "", displayLabel: $0.locationSummary, assessedAt: $0.observedAt)
+        }) else { return .unavailable(.missingAssessedLocation) }
+        if let expectedProjectionKey, expectedProjectionKey != regional?.projectionKey {
             return .unavailable(.locationMismatch)
         }
-        let risks = snapshot.risks
-        let hasRisk = risks.storm != nil || risks.severe != nil || risks.fire != nil
+        let saved = snapshot.risks
+        let risks = WeatherAwarenessSnapshot.Risks(
+            source: saved.source, convectiveSourceToken: saved.convectiveSourceToken,
+            assessedAt: saved.assessedAt, storm: saved.storm, severe: saved.severe,
+            fire: fireSource == nil ? nil : saved.fire
+        )
+        let hasRisk = risks.storm != nil || risks.severe != nil
         let riskFreshness: Freshness = hasRisk
             ? .assess(risks.assessedAt, now: now, maximumAge: riskMaximumAge) : .unavailable
         let alertFreshness = Freshness.assess(
@@ -72,7 +81,8 @@ enum WeatherAwarenessResult: Sendable, Equatable {
             alertFreshness: alertFreshness,
             events: alertFreshness == .unavailable ? [] : snapshot.events.filter {
                 $0.issuedAt <= now && $0.validStart <= now && now < $0.validEnd
-            }
+            },
+            fireSource: fireSource
         ))
     }
 }
