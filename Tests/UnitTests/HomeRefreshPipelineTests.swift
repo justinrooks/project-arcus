@@ -3792,6 +3792,104 @@ struct HomeRefreshPipelineTests {
         }
     }
 
+    @Test("activation queued during retained Fire movement keeps its acquisition opportunity")
+    func activationBehindMovementOffersFireAcquisition() async throws {
+        let container = try fireAssessmentContainer()
+        let repo = FireRiskRepo(modelContainer: container)
+        _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+            data: makeFireData(), transport: .live, now: Date.init
+        )
+        let point = makeContext(latitude: 39.5, longitude: -104.5)
+        let store = HomeProjectionStore(modelContainer: container)
+        _ = try await store.updateSlowProducts(
+            stormRisk: .allClear, severeRisk: .allClear, fireRisk: .critical, for: point, loadedAt: .now
+        )
+        let location = FakeLocationSession(currentContext: point, preparedContext: point)
+        let spc = FakeSpcProvider()
+        let gate = AsyncGate()
+        let coordinator = fireAssessmentCoordinator(
+            container: container, repo: repo, location: location, spc: spc,
+            snapshotStore: FailingHomeSnapshotReader(gate: gate)
+        )
+        let recorder = FireDeliveryRecorder()
+
+        await HomeFireAssessmentDelivery.$observer.withValue({ await recorder.record($0) }) {
+            let movement = Task { try await coordinator.enqueueAndWait(.foregroundLocationChange, locationContext: point) }
+            let movementReachedRead = await waitUntil { await gate.isWaiting() }
+            #expect(movementReachedRead)
+            #expect(await recorder.assessments.map(\.result) == [.risk(.critical)])
+            #expect(await spc.syncMapProductsCount() == 0)
+            let activation = Task { try await coordinator.enqueueAndWait(.foregroundActivate, locationContext: point) }
+            let submitted = await waitUntil { await coordinator.testWaiterCountForWaiterCharacterization() == 2 }
+            #expect(submitted)
+            await gate.open()
+            await #expect(throws: TestFailure.failedRead) { _ = try await movement.value }
+            await #expect(throws: TestFailure.failedRead) { _ = try await activation.value }
+        }
+        #expect(await spc.syncMapProductsCount() == 1)
+    }
+
+    @Test("foreground Fire keeps its execution opportunity beside expired background work", arguments: [false, true])
+    func foregroundFireSurvivesPendingBackgroundDeadline(foregroundFirst: Bool) async throws {
+        let container = try fireAssessmentContainer()
+        let repo = FireRiskRepo(modelContainer: container)
+        _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+            data: makeFireData(), transport: .live, now: Date.init
+        )
+        let point = makeContext(latitude: 39.5, longitude: -104.5)
+        let location = FakeLocationSession(currentContext: point, preparedContext: point)
+        let spc = FakeSpcProvider()
+        let gate = AsyncGate()
+        let coordinator = fireAssessmentCoordinator(
+            container: container, repo: repo, location: location, spc: spc,
+            snapshotStore: FailingHomeSnapshotReader(gate: gate)
+        )
+        let recorder = FireDeliveryRecorder()
+        let background = BackgroundRefreshExecutionContext(budget: .standard(start: .now))
+
+        await HomeFireAssessmentDelivery.$observer.withValue({ await recorder.record($0) }) {
+            let active = Task { try await coordinator.enqueueAndWait(.sessionTick) }
+            let activeReachedRead = await waitUntil { await gate.isWaiting() }
+            #expect(activeReachedRead)
+
+            func queueBackground() -> Task<HomeSnapshot, Error> {
+                Task {
+                    try await BackgroundRefreshExecutionContext.$current.withValue(background) {
+                        try await coordinator.enqueueAndWait(.backgroundLocationChange)
+                    }
+                }
+            }
+            func queueForeground() -> Task<HomeSnapshot, Error> {
+                Task {
+                    try await coordinator.enqueueAndWait(
+                        .init(trigger: .foregroundFireObservation, fireObservation: point.snapshot)
+                    )
+                }
+            }
+
+            let first = foregroundFirst ? queueForeground() : queueBackground()
+            let firstQueued = await waitUntil { await coordinator.testWaiterCountForWaiterCharacterization() == 2 }
+            #expect(firstQueued)
+            let second = foregroundFirst ? queueBackground() : queueForeground()
+            let secondQueued = await waitUntil { await coordinator.testWaiterCountForWaiterCharacterization() == 3 }
+            #expect(secondQueued)
+            await background.deadlineState.markExceeded()
+            await gate.open()
+
+            let foreground = foregroundFirst ? first : second
+            let bounded = foregroundFirst ? second : first
+            await #expect(throws: TestFailure.failedRead) { _ = try await active.value }
+            await #expect(throws: CancellationError.self) { _ = try await bounded.value }
+            do {
+                _ = try await foreground.value
+            } catch {
+                Issue.record("Foreground Fire inherited the background execution failure: \(error)")
+            }
+        }
+        #expect(await recorder.assessments.map(\.observation) == [point.snapshot])
+        #expect(await spc.syncMapProductsCount() == 0)
+    }
+
     @Test("accepted Fire point changes use retained geometry before optional Home reads")
     func retainedFireAssessmentFollowsAcceptedMovement() async throws {
         let container = try fireAssessmentContainer()

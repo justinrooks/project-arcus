@@ -251,7 +251,12 @@ struct HomeIngestionPlan: Sendable, Equatable {
         forcedLanes.formIntersection(lanes)
     }
 
+    var isForegroundFireObservationOnly: Bool {
+        lanes.isEmpty && executionClass == .foreground
+    }
+
     mutating func merge(with newer: Self) {
+        assert(isForegroundFireObservationOnly == newer.isForegroundFireObservationOnly)
         if let observation = newer.fireObservation,
            fireObservation.map({ $0.timestamp <= observation.timestamp }) ?? true {
             fireObservation = observation
@@ -294,6 +299,8 @@ struct HomeIngestionPlan: Sendable, Equatable {
     }
 
     func satisfies(_ request: Self) -> Bool {
+        isForegroundFireObservationOnly == request.isForegroundFireObservationOnly &&
+        (!request.independentlyOffersFireAcquisition || independentlyOffersFireAcquisition) &&
         (request.fireObservation.map { fireObservation?.hasSameObservation(as: $0) == true } ?? true) &&
         covers(lanes, request.lanes) &&
         covers(forcedLanes, request.forcedLanes) &&
