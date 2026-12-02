@@ -583,7 +583,8 @@ final class Dependencies: Sendable {
                 stormSetupQuerying: stormSetupClient,
                 airQualityQuerying: airQualityClient,
                 stormSetupPreferencesReader: stormSetupPreferencesReader,
-                wssi: wssi
+                wssi: wssi,
+                fireRiskRepo: fireRiskRepo
             )
         )
         let homeIngestionCoordinator = HomeIngestionCoordinator(executor: homeIngestionExecutor)
@@ -593,7 +594,8 @@ final class Dependencies: Sendable {
             watchEngine: watchEngine,
             riskChangeEngine: riskChangeEngine,
             notificationSettingsProvider: notificationSettingsProvider,
-            allowsBackgroundIngestion: allowsBackgroundPersistence
+            allowsBackgroundIngestion: allowsBackgroundPersistence,
+            acceptedFireObservation: { await locationSession.acceptedPointObservation() }
         )
 
         locationManager.setBackgroundLocationChangeHandler {

@@ -62,8 +62,8 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
         let continuation: CheckedContinuation<HomeSnapshot, Error>
         var earliestRunNumber = 0
 
-        var isCancelableBackgroundOwner: Bool {
-            requestedPlan.provenance == .background
+        var cancelsUnownedRun: Bool {
+            requestedPlan.lanes.isEmpty || requestedPlan.provenance == .background
                 || requestedPlan.provenance == [.background, .remoteHotAlertReceived]
         }
     }
@@ -71,7 +71,6 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
     private struct PendingRun {
         let plan: HomeIngestionPlan
         let executionContext: BackgroundRefreshExecutionContext?
-        let hasForegroundOwner: Bool
         let hasFireAndForgetOwner: Bool
     }
 
@@ -88,6 +87,8 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
     private var activeRunCanAbsorbRemoteHotAlert = false
     private var activeRunHasFireAndForgetOwner = false
     private var pendingRun: PendingRun?
+    // Foreground point-only work has its own lifetime within the same serial executor.
+    private var pendingForegroundFire: PendingRun?
     private var waiters: [UUID: Waiter] = [:]
 
     #if DEBUG
@@ -158,7 +159,7 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
     private func submit(_ requestedPlan: HomeIngestionPlan, waiter: Waiter?) {
         let submittedExecutionContext = BackgroundRefreshExecutionContext.current
         let hasFireAndForgetOwner = waiter == nil
-        if let activePlan,
+        if let activePlan, activeTask?.isCancelled == false,
            activePlan.satisfies(requestedPlan),
            activePlanCanSatisfy(requestedPlan),
            !(activeExecutionContext != nil && (requestedPlan.executionClass == .foreground
@@ -174,47 +175,7 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
         }
 
         if activeTask != nil {
-            if let pendingRun {
-                let mergedPlan = pendingRun.plan.merged(with: requestedPlan)
-                let hasForegroundOwner = pendingRun.hasForegroundOwner || requestedPlan.executionClass == .foreground
-                let hasReceiptBudget = (pendingRun.plan.provenance.contains(.remoteHotAlertReceived)
-                    && pendingRun.executionContext != nil)
-                    || (requestedPlan.provenance.contains(.remoteHotAlertReceived) && submittedExecutionContext != nil)
-                logger.debug(
-                    "Home ingestion request merged into pending follow-up requested={\(requestedPlan.logDescription)} pending={\(pendingRun.plan.logDescription)} merged={\(mergedPlan.logDescription)}"
-                )
-                self.pendingRun = .init(
-                    plan: mergedPlan,
-                    executionContext: mergedExecutionContext(
-                        pending: pendingRun.executionContext,
-                        submitted: submittedExecutionContext,
-                        executionClass: mergedPlan.executionClass,
-                        hasReceiptBudget: hasReceiptBudget
-                    ),
-                    hasForegroundOwner: hasForegroundOwner,
-                    hasFireAndForgetOwner: pendingRun.hasFireAndForgetOwner || hasFireAndForgetOwner
-                )
-                // Coalescing can replace an explicit location. Its pending callers must terminate rather than
-                // wait for a requirement that the sole follow-up run can no longer satisfy.
-                let supersededWaiterIDs = waiters.values.compactMap { waiter in
-                    waiter.earliestRunNumber > activeRunNumber && !mergedPlan.satisfies(waiter.requestedPlan)
-                        ? waiter.id : nil
-                }
-                for waiterID in supersededWaiterIDs {
-                    cancelWaiter(withID: waiterID)
-                }
-            } else {
-                logger.debug(
-                    "Home ingestion request queued as follow-up requested={\(requestedPlan.logDescription)}"
-                )
-                pendingRun = .init(
-                    plan: requestedPlan,
-                    executionContext: executionContext(for: requestedPlan, submitted: submittedExecutionContext),
-                    hasForegroundOwner: requestedPlan.executionClass == .foreground,
-                    hasFireAndForgetOwner: hasFireAndForgetOwner
-                )
-            }
-            store(waiter, earliestRunNumber: activeRunNumber + 1)
+            queueFollowUp(requestedPlan, waiter: waiter, submittedContext: submittedExecutionContext)
             return
         }
 
@@ -224,6 +185,53 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
             executionContext: executionContext(for: requestedPlan, submitted: submittedExecutionContext),
             hasFireAndForgetOwner: hasFireAndForgetOwner
         )
+    }
+
+    private func queueFollowUp(
+        _ requestedPlan: HomeIngestionPlan, waiter: Waiter?, submittedContext: BackgroundRefreshExecutionContext?
+    ) {
+        let isForegroundFire = requestedPlan.isForegroundFireObservationOnly
+        let existing = isForegroundFire ? pendingForegroundFire : pendingRun
+        let plan = existing?.plan.merged(with: requestedPlan) ?? requestedPlan
+        let context: BackgroundRefreshExecutionContext?
+        if let existing {
+            let hasReceiptBudget = (existing.plan.provenance.contains(.remoteHotAlertReceived)
+                && existing.executionContext != nil)
+                || (requestedPlan.provenance.contains(.remoteHotAlertReceived) && submittedContext != nil)
+            context = mergedExecutionContext(
+                pending: existing.executionContext, submitted: submittedContext,
+                executionClass: plan.executionClass, hasReceiptBudget: hasReceiptBudget
+            )
+        } else {
+            context = executionContext(for: plan, submitted: submittedContext)
+        }
+        let followUp = PendingRun(
+            plan: plan, executionContext: context,
+            hasFireAndForgetOwner: (existing?.hasFireAndForgetOwner ?? false) || waiter == nil
+        )
+        if isForegroundFire {
+            pendingForegroundFire = followUp
+        } else {
+            pendingRun = followUp
+        }
+        logger.debug(
+            "Home ingestion request queued follow-up requested={\(requestedPlan.logDescription)} pending={\(plan.logDescription)}"
+        )
+
+        // Supersede only waiters owned by this pending slot.
+        let supersededWaiterIDs = waiters.values.compactMap { queued in
+            queued.earliestRunNumber > activeRunNumber
+                && queued.requestedPlan.isForegroundFireObservationOnly == isForegroundFire
+                && !plan.satisfies(queued.requestedPlan) ? queued.id : nil
+        }
+        if plan.satisfies(requestedPlan) {
+            store(waiter, earliestRunNumber: activeRunNumber + 1)
+        } else {
+            waiter?.continuation.resume(throwing: CancellationError())
+        }
+        for waiterID in supersededWaiterIDs {
+            cancelWaiter(withID: waiterID)
+        }
     }
 
     private func mergedExecutionContext(
@@ -267,15 +275,23 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
         guard let waiter = waiters.removeValue(forKey: waiterID) else { return }
         waiter.continuation.resume(throwing: CancellationError())
         if waiter.earliestRunNumber == activeRunNumber,
-           waiter.isCancelableBackgroundOwner,
+           waiter.cancelsUnownedRun,
            activeRunHasNoOwners {
             activeTask?.cancel()
         }
-        // A queued receipt has no fire-and-forget ownership. Retire its orphaned follow-up.
-        if waiter.requestedPlan.provenance == [.background, .remoteHotAlertReceived],
-           let pendingRun, !pendingRun.hasFireAndForgetOwner,
-           !waiters.values.contains(where: { $0.earliestRunNumber > activeRunNumber }) {
-            self.pendingRun = nil
+        // Receipt and point-only waiters can retire their own orphaned follow-up.
+        let isForegroundFire = waiter.requestedPlan.isForegroundFireObservationOnly
+        if let pending = isForegroundFire ? pendingForegroundFire : pendingRun,
+           !pending.hasFireAndForgetOwner,
+           waiter.requestedPlan.provenance == [.background, .remoteHotAlertReceived] || pending.plan.lanes.isEmpty,
+           !waiters.values.contains(where: {
+               $0.earliestRunNumber > activeRunNumber && $0.requestedPlan.isForegroundFireObservationOnly == isForegroundFire
+           }) {
+            if isForegroundFire {
+                pendingForegroundFire = nil
+            } else {
+                pendingRun = nil
+            }
         }
         #if DEBUG
         notifyWaiterCountObservers()
@@ -406,25 +422,39 @@ actor HomeIngestionCoordinator: HomeIngestionCoordinating, HomeStormSetupManualR
         notifyWaiterCountObservers()
         #endif
 
+        let hasFollowUp = pendingRun != nil || pendingForegroundFire != nil
         switch result {
         case .success(let snapshot):
             logger.info(
-                "Home ingestion run finished plan={\(plan.logDescription)} result=success durationMs=\(durationMs, privacy: .public) waitsSatisfied=\(satisfiedWaiterIDs.count, privacy: .public) alerts=\(snapshot.alerts.count, privacy: .public) mesos=\(snapshot.mesos.count, privacy: .public) outlooks=\(snapshot.outlooks.count, privacy: .public) weather=\((snapshot.weather != nil), privacy: .public) pendingFollowUp=\((self.pendingRun != nil), privacy: .public)"
+                "Home ingestion run finished plan={\(plan.logDescription)} result=success durationMs=\(durationMs, privacy: .public) waitsSatisfied=\(satisfiedWaiterIDs.count, privacy: .public) alerts=\(snapshot.alerts.count, privacy: .public) mesos=\(snapshot.mesos.count, privacy: .public) outlooks=\(snapshot.outlooks.count, privacy: .public) weather=\((snapshot.weather != nil), privacy: .public) pendingFollowUp=\(hasFollowUp, privacy: .public)"
             )
         case .failure(let error):
             logger.error(
-                "Home ingestion run finished plan={\(plan.logDescription)} result=failure durationMs=\(durationMs, privacy: .public) waitsSatisfied=\(satisfiedWaiterIDs.count, privacy: .public) pendingFollowUp=\((self.pendingRun != nil), privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+                "Home ingestion run finished plan={\(plan.logDescription)} result=failure durationMs=\(durationMs, privacy: .public) waitsSatisfied=\(satisfiedWaiterIDs.count, privacy: .public) pendingFollowUp=\(hasFollowUp, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
             )
         }
 
-        guard let pendingRun else { return }
-
-        self.pendingRun = nil
-        logger.info("Starting queued follow-up home ingestion plan={\(pendingRun.plan.logDescription)}")
+        // Ordinary work keeps priority. Waiters for the other slot remain queued while this run executes.
+        guard let followUp = pendingRun ?? pendingForegroundFire else { return }
+        if pendingRun != nil {
+            pendingRun = nil
+            if pendingForegroundFire != nil {
+                let foregroundIDs = waiters.values.compactMap { waiter in
+                    waiter.earliestRunNumber > runNumber && waiter.requestedPlan.isForegroundFireObservationOnly
+                        ? waiter.id : nil
+                }
+                for id in foregroundIDs {
+                    waiters[id]?.earliestRunNumber = runNumber + 2
+                }
+            }
+        } else {
+            pendingForegroundFire = nil
+        }
+        logger.info("Starting queued follow-up home ingestion plan={\(followUp.plan.logDescription)}")
         startRun(
-            with: pendingRun.plan,
-            executionContext: pendingRun.executionContext,
-            hasFireAndForgetOwner: pendingRun.hasFireAndForgetOwner
+            with: followUp.plan,
+            executionContext: followUp.executionContext,
+            hasFireAndForgetOwner: followUp.hasFireAndForgetOwner
         )
     }
 

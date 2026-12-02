@@ -48,6 +48,28 @@ struct SpcProviderSyncMapProductsTests {
         }
     }
 
+    @Test("convective-only sync leaves Fire transport and feed state untouched")
+    func convectiveOnlyMapSyncDoesNotOfferFireAcquisition() async throws {
+        let container = try await makeMapSyncContainer()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let feed = FeedStateStore(directoryURL: directory)
+        let http = FireRecoveryHTTPClient(body: emptyGeoJSONData(), revalidationFails: false)
+        let provider = makeSpcProviderForMapSyncTests(
+            container: container, client: SpcHttpClient(http: http), feedStateStore: feed
+        )
+
+        let retained = await provider.syncMapProductsWithoutFire()
+        #expect(retained.convective == .accepted && retained.fire == .skipped)
+        #expect(await http.ordinaryFireRequests == 0)
+        #expect(await http.explicitPaths.isEmpty)
+        #expect(try await feed.record(for: "spc.map.fire") == nil)
+
+        let next = await provider.revalidateMapProductsForFireProjection()
+        #expect(next.fire == .accepted && next.fireAcceptingRevision != nil)
+        #expect(await http.explicitPaths == ["/products/fire_wx/day1fw_windrh.lyr.geojson"])
+    }
+
     @Test("Fire projection recovery revalidates after joining a rejected local-cache attempt")
     func fireProjectionRecoveryJoiningRejectedLocalCache() async throws {
         let gate = OutlookSyncGate()
@@ -2221,6 +2243,7 @@ private actor FireRecoveryHTTPClient: HTTPClient {
     private let body: Data
     private let revalidationFails: Bool
     private let ordinaryFireGate: OutlookSyncGate?
+    private(set) var ordinaryFireRequests = 0
     private(set) var explicitPaths: [String] = []
     private(set) var explicitCacheDirectives: [String?] = []
 
@@ -2238,7 +2261,10 @@ private actor FireRecoveryHTTPClient: HTTPClient {
             return .init(status: 200, headers: [:], data: body, source: .live)
         }
         let isFire = url.path.hasPrefix("/products/fire_wx/")
-        if isFire { await ordinaryFireGate?.wait() }
+        if isFire {
+            ordinaryFireRequests += 1
+            await ordinaryFireGate?.wait()
+        }
         return .init(status: 200, headers: [:], data: body, source: isFire ? .localCache : .live)
     }
 
@@ -2681,7 +2707,7 @@ private func makeTornadoData(issue: String?, valid: String? = nil, expire: Strin
     return (try? JSONEncoder().encode(makeFeatureCollection(features: [feature]))) ?? emptyGeoJSONData()
 }
 
-private func makeFireData(
+func makeFireData(
     issue: String? = nil, valid: String? = nil, expire: String? = nil,
     squareAt: (Double, Double) = (-105, 39)
 ) -> Data {
@@ -2700,7 +2726,7 @@ private func makeFireData(
     return (try? JSONEncoder().encode(makeFeatureCollection(features: [feature]))) ?? emptyGeoJSONData()
 }
 
-private func makeNoAreaData(
+func makeNoAreaData(
     label: String = "No Areas",
     label2: String = "No Areas",
     dn: Int = 0,
@@ -2722,7 +2748,7 @@ private func makeNoAreaData(
     return (try? JSONEncoder().encode(makeFeatureCollection(features: [feature]))) ?? emptyGeoJSONData()
 }
 
-private func spcTimestamp(_ date: Date) -> String {
+func spcTimestamp(_ date: Date) -> String {
     let formatter = DateFormatter()
     formatter.dateFormat = "yyyyMMddHHmm"
     formatter.timeZone = TimeZone(secondsFromGMT: 0)

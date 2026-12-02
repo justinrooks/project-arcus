@@ -174,6 +174,9 @@ protocol HomeContextPreparing: AnyObject, Sendable {
         placemarkTimeout: Double
     ) async -> LocationContext?
 
+    func fireObservation(
+        fallback: LocationSnapshot?, allowsScheduledReuse: Bool, requiresAlwaysAuthorization: Bool
+    ) async -> LocationSnapshot?
     func currentPreparedContext() async -> LocationContext?
     func prepareScheduledBackgroundLocationContext(
         uploadSource: LocationUploadSource?,
@@ -186,6 +189,12 @@ protocol HomeContextPreparing: AnyObject, Sendable {
 }
 
 extension HomeContextPreparing {
+    func fireObservation(
+        fallback: LocationSnapshot?, allowsScheduledReuse: Bool, requiresAlwaysAuthorization: Bool
+    ) async -> LocationSnapshot? {
+        fallback
+    }
+
     func prepareScheduledBackgroundLocationContext(
         uploadSource: LocationUploadSource?,
         uploadReason: LocationUploadReason?,
@@ -295,6 +304,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         let locationSession: any HomeContextPreparing
         let snapshotStore: any HomeSnapshotReading
         let projectionStore: (any HomeProjectionPersisting)?
+        let fireRiskRepo: FireRiskRepo?
         let feedStateStore: FeedStateStore?
         let widgetSnapshotRefresher: (any WidgetSnapshotRefreshing)?
         let stormSetupQuerying: (any StormSetupQuerying)?
@@ -326,7 +336,8 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             stormSetupDeadlineSleep: @escaping @Sendable (TimeInterval) async throws -> Void = {
                 try await Task.sleep(for: .seconds($0))
             },
-            wssi: WSSIForeground? = nil
+            wssi: WSSIForeground? = nil,
+            fireRiskRepo: FireRiskRepo? = nil
         ) {
             self.logger = logger
             self.wssi = wssi
@@ -336,6 +347,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             self.locationSession = locationSession
             self.snapshotStore = snapshotStore
             self.projectionStore = projectionStore
+            self.fireRiskRepo = fireRiskRepo
             self.feedStateStore = feedStateStore
             self.widgetSnapshotRefresher = widgetSnapshotRefresher
             self.stormSetupQuerying = stormSetupQuerying
@@ -357,6 +369,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
     private let stormSetupIngestion: HomeStormSetupIngestion
 
     private var freshness = HomeFreshnessState()
+    private var lastConvectiveMapSyncAt: Date?
 
     init(
         environment: Environment,
@@ -384,6 +397,10 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
     }
 
     func run(plan: HomeIngestionPlan, progress: HomeIngestionRunProgress = .none) async throws -> HomeSnapshot {
+        if plan.lanes.isEmpty {
+            try await deliverRequestedFireAssessment(for: plan)
+            return HomeSnapshot()
+        }
         let executionMode = httpExecutionMode(for: plan)
         if executionMode == .foreground, !Task.isCancelled,
            plan.lanes.contains(.slowProducts) || plan.provenance.contains(.foregroundActivate) {
@@ -477,14 +494,36 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             freshness.lastHotFeedSyncAt = nil
         }
         await progress.markHotAlertsCompleted()
+        let isForegroundPrime = plan.lanes == [.hotAlerts] && plan.provenance == .foregroundActivate
+        if !plan.lanes.contains(.slowProducts), !isForegroundPrime {
+            try await deliverRequestedFireAssessment(for: plan)
+        }
+
+        let requiresAlwaysAuthorization = executionMode == .background && plan.provenance.contains(.locationChange)
+        let isMovementOnly = plan.isLocationBearing && !plan.independentlyOffersFireAcquisition
+        let isAutomaticForeground = plan.executionClass == .foreground
+            && plan.provenance.contains(.foregroundActivate) && !plan.forcedLanes.contains(.slowProducts)
+        let retainedFire: FirePointAssessment?
+        if isMovementOnly || isForegroundPrime,
+           let observation = await environment.locationSession.fireObservation(
+               fallback: context?.snapshot, allowsScheduledReuse: plan.isScheduledBackgroundRefresh,
+               requiresAlwaysAuthorization: requiresAlwaysAuthorization
+           ) {
+            retainedFire = try await assessFire(for: observation)
+        } else {
+            retainedFire = nil
+        }
+        if let retainedFire {
+            try await deliverFireAssessment(retainedFire)
+        }
 
         var slowFeedSyncOutcome: SlowFeedSyncOutcome?
         var revalidatingFire = false
         if plan.lanes.contains(.slowProducts) {
             await loadSlowFeedFreshness(now: now)
-            let slowFeedAdmission = slowFeedAdmission(plan: plan, now: now)
-            if plan.executionClass == .foreground, plan.provenance.contains(.foregroundActivate),
-               !plan.forcedLanes.contains(.slowProducts),
+            let includingFire = !isMovementOnly || retainedFire == nil
+            let slowFeedAdmission = slowFeedAdmission(plan: plan, now: now, includingFire: includingFire)
+            if isAutomaticForeground, retainedFire == nil,
                let context, let store = environment.projectionStore {
                 do {
                     // Feed freshness does not certify an assessment for the resolved projection.
@@ -500,6 +539,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                     maps: slowFeedAdmission.maps,
                     outlooks: slowFeedAdmission.outlooks,
                     revalidatingFire: revalidatingFire,
+                    includingFire: includingFire,
                     executionMode: executionMode
                 )
                 try await throwIfBackgroundDeadlineExceeded()
@@ -507,6 +547,11 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                     await loadSlowFeedFreshness(now: Date())
                 } else {
                     if let mapOutcome = slowFeedSyncOutcome?.map {
+                        if mapOutcome.convective == .accepted {
+                            lastConvectiveMapSyncAt = now
+                        } else if mapOutcome.convective != .skipped {
+                            lastConvectiveMapSyncAt = nil
+                        }
                         if mapOutcome.isFullyAccepted {
                             freshness.lastMapProductSyncAt = now
                         } else if mapOutcome != .skipped {
@@ -523,6 +568,26 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                 await progress.report(.skipped(.lane(.slowProducts)))
                 environment.logger.debug("Skipping home ingestion slow-product sync reason=freshness")
             }
+        }
+
+        if plan.lanes.contains(.slowProducts),
+           let observation = await environment.locationSession.fireObservation(
+               fallback: context?.snapshot, allowsScheduledReuse: plan.isScheduledBackgroundRefresh,
+               requiresAlwaysAuthorization: requiresAlwaysAuthorization
+           ),
+           retainedFire?.observation.hasSameObservation(as: observation) != true {
+            let mapOutcome = slowFeedSyncOutcome?.map
+            let acceptingRevision: UUID?
+            if let mapOutcome, mapOutcome.fire == .accepted,
+               mapOutcome.fireTransportSource == .live || mapOutcome.fireTransportSource == .revalidated,
+               case .acceptedAllClear(let acceptedAt) = mapOutcome.fireSource, acceptedAt >= startedAt {
+                acceptingRevision = mapOutcome.fireAcceptingRevision
+            } else {
+                acceptingRevision = nil
+            }
+            try await deliverFireAssessment(
+                for: observation, acceptingRevision: acceptingRevision
+            )
         }
 
         let weatherAttempt = await refreshWeatherIfNeeded(
@@ -750,6 +815,50 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             await progress.publish(.init(runID: progress.runID, stage: .stormSetupFinished(context.refreshKey, decision)))
         }
         return decision
+    }
+
+    private func deliverRequestedFireAssessment(for plan: HomeIngestionPlan) async throws {
+        guard let requested = plan.fireObservation,
+              let observation = await environment.locationSession.fireObservation(
+                  fallback: nil, allowsScheduledReuse: false, requiresAlwaysAuthorization: plan.executionClass == .background
+              ),
+              observation.hasSameObservation(as: requested) else { return }
+        try await deliverFireAssessment(for: observation)
+    }
+
+    private func assessFire(
+        for observation: LocationSnapshot, acceptingRevision: UUID? = nil
+    ) async throws -> FirePointAssessment? {
+        guard let repo = environment.fireRiskRepo else { return nil }
+        try await checkFireAssessmentAdmission()
+        do {
+            return try await repo.assessDay1WindRH(observation, at: .now, acceptingRevision: acceptingRevision)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            environment.logger.error("Unable to assess retained Fire Risk")
+            return nil
+        }
+    }
+
+    private func deliverFireAssessment(
+        for observation: LocationSnapshot, acceptingRevision: UUID? = nil
+    ) async throws {
+        guard let assessment = try await assessFire(for: observation, acceptingRevision: acceptingRevision)
+        else { return }
+        try await deliverFireAssessment(assessment)
+    }
+
+    private func deliverFireAssessment(_ assessment: FirePointAssessment) async throws {
+        try await checkFireAssessmentAdmission()
+        await environment.projectionStore?.commitCore(fireAssessment: assessment)
+    }
+
+    private func checkFireAssessmentAdmission() async throws {
+        try await throwIfBackgroundDeadlineExceeded()
+        try Task.checkCancellation()
+        if let budget = BackgroundRefreshExecutionContext.current?.budget,
+           ContinuousClock().now >= budget.workDeadline { throw CancellationError() }
     }
 
     private func resolveContext(
@@ -1007,12 +1116,14 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             let fire = try await feedStateStore.record(for: "spc.map.fire")
             let outlook = try await feedStateStore.record(for: "spc.outlook")
             let convectiveAccepted = Self.acceptedFeedDate(convective, now: now)
+            lastConvectiveMapSyncAt = convectiveAccepted
             let fireAccepted = Self.acceptedFeedDate(fire, now: now)
             freshness.lastMapProductSyncAt = convectiveAccepted.flatMap { convectiveDate in
                 fireAccepted.map { min(convectiveDate, $0) }
             }
             freshness.lastOutlookSyncAt = Self.acceptedFeedDate(outlook, now: now)
         } catch {
+            lastConvectiveMapSyncAt = nil
             freshness.lastMapProductSyncAt = nil
             freshness.lastOutlookSyncAt = nil
             environment.logger.error("Unable to load slow feed state: \(String(describing: error), privacy: .public)")
@@ -1028,13 +1139,15 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         return acceptedAt
     }
 
-    private func slowFeedAdmission(plan: HomeIngestionPlan, now: Date) -> (maps: Bool, outlooks: Bool) {
+    private func slowFeedAdmission(
+        plan: HomeIngestionPlan, now: Date, includingFire: Bool
+    ) -> (maps: Bool, outlooks: Bool) {
         guard plan.lanes.contains(.slowProducts) else { return (false, false) }
 
         let forceSlowProducts = plan.forcedLanes.contains(.slowProducts)
         let maps = mapProductRefreshPolicy.shouldSync(
             now: now,
-            lastSync: freshness.lastMapProductSyncAt,
+            lastSync: includingFire ? freshness.lastMapProductSyncAt : lastConvectiveMapSyncAt,
             force: forceSlowProducts
         )
         let outlooks = outlookRefreshPolicy.shouldSync(
@@ -1088,13 +1201,16 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         maps: Bool,
         outlooks: Bool,
         revalidatingFire: Bool,
+        includingFire: Bool,
         executionMode: HTTPExecutionMode
     ) async -> SlowFeedSyncOutcome {
         await HTTPExecutionMode.$current.withValue(executionMode) {
             async let mapOutcome: SpcMapSyncOutcome? = if revalidatingFire {
                 await environment.spcSync.revalidateMapProductsForFireProjection()
-            } else if maps {
+            } else if maps, includingFire {
                 await environment.spcSync.syncMapProductsOutcome()
+            } else if maps {
+                await environment.spcSync.syncMapProductsWithoutFire()
             } else {
                 nil
             }

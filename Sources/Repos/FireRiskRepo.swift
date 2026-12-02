@@ -33,6 +33,33 @@ struct FirePointAssessment: Sendable, Equatable {
     let result: Result
 }
 
+enum SPCDay1WindRHCoverage {
+    private static let polygons: [GeoPolygonEntity] = {
+        guard let url = Bundle.main.url(forResource: "SPCFireDay1Coverage", withExtension: "deflate"),
+              let compressed = NSData(contentsOf: url),
+              let data = try? compressed.decompressed(using: .zlib),
+              let polygons = try? JSONDecoder().decode([[[[Double]]]].self, from: data as Data)
+        else { return [] }
+
+        return polygons.compactMap { polygon in
+            let rings = polygon.map { ring in
+                ring.compactMap { position -> Coordinate2D? in
+                    guard position.count == 2 else { return nil }
+                    return .init(latitude: position[1], longitude: position[0])
+                }
+            }
+            guard let exterior = rings.first, zip(rings, polygon).allSatisfy({ ring, source in
+                ring.count == source.count && ring.count >= 4 && ring.first == ring.last
+            }) else { return nil }
+            return GeoPolygonEntity(title: "", coordinates: exterior, interiorCoordinates: Array(rings.dropFirst()))
+        }
+    }()
+
+    static func contains(_ point: CLLocationCoordinate2D) -> Bool {
+        polygons.contains { $0.bbox?.contains(point) == true && $0.contains(point) }
+    }
+}
+
 @ModelActor
 actor FireRiskRepo {
     private let logger = Logger.reposFireRisk
@@ -60,6 +87,22 @@ actor FireRiskRepo {
         _ observation: LocationSnapshot, at time: Date, acceptingRevision: UUID? = nil,
         coverage: FirePointAssessment.Coverage? = nil
     ) throws -> FirePointAssessment? {
+        try assess(observation, at: time, acceptingRevision: acceptingRevision, coverage: coverage, inWindRHDomain: false)
+    }
+
+    func assessDay1WindRH(
+        _ observation: LocationSnapshot, at time: Date, acceptingRevision: UUID? = nil
+    ) throws -> FirePointAssessment? {
+        try assess(
+            observation, at: time, acceptingRevision: acceptingRevision, coverage: nil,
+            inWindRHDomain: SPCDay1WindRHCoverage.contains(observation.coordinates)
+        )
+    }
+
+    private func assess(
+        _ observation: LocationSnapshot, at time: Date, acceptingRevision: UUID?,
+        coverage: FirePointAssessment.Coverage?, inWindRHDomain: Bool
+    ) throws -> FirePointAssessment? {
         let point = observation.coordinates
         guard CLLocationCoordinate2DIsValid(point), observation.timestamp <= time else { return nil }
 
@@ -84,7 +127,8 @@ actor FireRiskRepo {
                 level = .clear
             }
 
-            let confirmed = coverage == .init(revision: revision.id, point: .init(point))
+            // The fixed geographic domain is only affirmative when this exact accepted revision is effective.
+            let confirmed = inWindRHDomain || coverage == .init(revision: revision.id, point: .init(point))
             return FirePointAssessment(
                 observation: observation, evaluatedAt: time, revision: revision.id, source: source,
                 acceptedAt: revision.acceptedAt, issued: revision.issued, validFrom: revision.valid,

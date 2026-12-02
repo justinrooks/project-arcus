@@ -14,6 +14,7 @@ actor BackgroundLocationChangeHandler {
     private let watchEngine: WatchEngine
     private let riskChangeEngine: RiskChangeEngine
     private let notificationSettingsProvider: NotificationSettingsProviding
+    private let acceptedFireObservation: @Sendable () async -> LocationSnapshot?
     private let allowsBackgroundIngestion: @Sendable () async -> Bool
     private var activeTask: Task<Void, Never>?
 
@@ -22,13 +23,15 @@ actor BackgroundLocationChangeHandler {
         watchEngine: WatchEngine,
         riskChangeEngine: RiskChangeEngine,
         notificationSettingsProvider: NotificationSettingsProviding,
-        allowsBackgroundIngestion: @escaping @Sendable () async -> Bool = { true }
+        allowsBackgroundIngestion: @escaping @Sendable () async -> Bool = { true },
+        acceptedFireObservation: @escaping @Sendable () async -> LocationSnapshot? = { nil }
     ) {
         self.coordinator = coordinator
         self.watchEngine = watchEngine
         self.riskChangeEngine = riskChangeEngine
         self.notificationSettingsProvider = notificationSettingsProvider
         self.allowsBackgroundIngestion = allowsBackgroundIngestion
+        self.acceptedFireObservation = acceptedFireObservation
     }
 
     func handleLocationChange() async {
@@ -40,6 +43,11 @@ actor BackgroundLocationChangeHandler {
 
         if let activeTask {
             logger.debug("Background location-change sync already in flight; joining existing task")
+            if let observation = await acceptedFireObservation(), !Task.isCancelled {
+                _ = try? await coordinator.enqueueAndWait(
+                    .init(trigger: .backgroundFireObservation, fireObservation: observation)
+                )
+            }
             await activeTask.value
             return
         }
