@@ -82,9 +82,10 @@ struct HomeView: View {
         let acceptedLocation = usesLegacyFire ? nil : locationSession.acceptedLocationForPresentation
         let fire = usesLegacyFire ? .legacy : HomeVisibleRevision.Fire.current(
             fireProjections.count == 1 ? fireProjections.first?.record : nil,
-            point: point, source: fireSource, at: now
+            point: point, source: fireSource, at: now,
+            stationarySince: selectedTab == .today ? locationSession.fireStationaryEvidenceStart(for: point) : nil
         )
-        let fireDeadline = [locationSession.acceptedPointExpiresAt, fireSource?.expires]
+        let fireDeadline = [locationSession.acceptedPointExpiresAt, fireSource?.expires, fire.observationExpiresAt]
             .compactMap { $0 }
             .filter { $0 > now }
             .min()

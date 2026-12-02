@@ -197,7 +197,8 @@ struct HomeRefreshPipelineTests {
     }
 
     private final class PresenceAuthorization: CLLocationManager {
-        override var authorizationStatus: CLAuthorizationStatus { .authorizedWhenInUse }
+        var simulatedStatus: CLAuthorizationStatus = .authorizedWhenInUse
+        override var authorizationStatus: CLAuthorizationStatus { simulatedStatus }
     }
 
     private actor PresenceRecorder: LocationPresenceEnqueuing {
@@ -4845,6 +4846,175 @@ struct HomeRefreshPipelineTests {
         }
         let persisted = try ModelContext(container).fetch(FetchDescriptor<HomeFireProjection>()).map(\.record)
         #expect(persisted == winner.map { [$0] } ?? [])
+    }
+
+    @Test("Today retains applicable Fire during a stationary handoff and retires superseded proof")
+    func todayFireAssessmentHandoff() async throws {
+        let container = try fireAssessmentContainer()
+        let maps = SpcMapBatchPersistenceRepo(modelContainer: container)
+        let store = HomeProjectionStore(modelContainer: container)
+        let provider = LocationProvider(geocoder: FireFixtureGeocoder())
+        let spc = FakeSpcProvider()
+        let now = Date()
+        let issue = spcTimestamp(now - 3600)
+        let expiry = spcTimestamp(now + 3600)
+        // The points are on opposite sides of the polygon's west edge in one H3 cell.
+        let inside = CLLocationCoordinate2D(latitude: 39.51, longitude: -104.9999)
+        let outside = CLLocationCoordinate2D(latitude: 39.51, longitude: -105.0001)
+        let cell = try SwiftyH3Hasher().h3Cell(for: .init(latitude: inside.latitude, longitude: inside.longitude))
+        let outsideCell = try SwiftyH3Hasher().h3Cell(for: .init(latitude: outside.latitude, longitude: outside.longitude))
+        try #require(cell == outsideCell)
+        let context = makeContext(latitude: inside.latitude, longitude: inside.longitude, h3Cell: cell,
+                                  timestamp: (now - 10).timeIntervalSince1970)
+        let clock = PresenceScenario()
+        clock.now = now
+        let authorization = PresenceAuthorization()
+        let manager = LocationManager(manager: authorization, onUpdate: { _ in .accepted })
+        let session = LocationSession(
+            locationClient: makeLocationClient(provider: provider),
+            locationManager: manager,
+            locationContextResolver: PresenceContextResolver(context: context, offline: true),
+            locationUploadCoordinator: NoOpLocationUploadCoordinator(),
+            presenceNow: { clock.now }
+        )
+        let coordinator = fireAssessmentCoordinator(
+            container: container, repo: FireRiskRepo(modelContainer: container), location: session, spc: spc,
+            snapshotStore: FailingHomeSnapshotReader(), projectionStore: store
+        )
+        let regional = try await store.commitCore(
+            .init(weather: .some(sampleWeather()), slowProducts: (.allClear, .allClear, nil), hotAlerts: ([], [])),
+            for: context, loadedAt: now - 20
+        ).record
+        let visible = HomeVisibleRevision.derive(previous: nil, observed: regional, projectionKey: regional.projectionKey)
+        let pipeline = HomeRefreshPipeline()
+        var resolution = SummaryResolutionState()
+        resolution.begin(task: .stormRisk, sections: [.fireRisk])
+
+        func expectToday(
+            _ risk: FireRiskLevel?, hero: SummaryAwarenessSource, at time: Date = .now, isResolving: Bool = true
+        ) throws {
+            let read = ModelContext(container)
+            let committed = try read.fetch(FetchDescriptor<HomeFireProjection>()).first?.record
+            let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: read)
+            let point = session.acceptedCurrentPoint(at: time)
+            let presentation = HomeView.presentationSnapshot(
+                now: time, visibleRevision: visible, startupProjection: regional, currentContext: context,
+                pipeline: pipeline, isUITestStaticMode: false, acceptedLocation: session.acceptedLocationForPresentation,
+                fire: .current(committed, point: point, source: source, at: time,
+                               stationarySince: session.fireStationaryEvidenceStart(for: point))
+            )
+            let panel = PrimaryAwarenessPanel(
+                stormRisk: presentation.stormRisk, severeRisk: presentation.severeRisk, fireRisk: presentation.fireRisk,
+                alerts: presentation.alerts, todayContentState: .quietRefreshing, resolutionState: resolution,
+                showsOfflineToken: false, onOpenMapLayer: { _ in }, onOpenAlerts: {}
+            )
+            let primary = SummaryAwarenessPrimaryState.resolve(
+                stormRisk: presentation.stormRisk, severeRisk: presentation.severeRisk, fireRisk: presentation.fireRisk,
+                alerts: presentation.alerts, todayContentState: .quietRefreshing, isStormRiskResolving: false,
+                isSevereRiskResolving: false, isFireRiskResolving: isResolving, isOffline: false
+            )
+            #expect(presentation.fireRisk == risk)
+            let cardValue = risk == .clear ? "None" : risk?.status ?? "Unavailable"
+            #expect(panel.fireValue == cardValue)
+            #expect(primary.source == hero)
+            let location = try #require(session.acceptedLocationForPresentation)
+            #expect(presentation.locationSnapshot?.hasSameObservation(as: location) == true)
+            #expect(presentation.stormRisk == .allClear)
+            #expect(presentation.severeRisk == .allClear)
+            #expect(presentation.weather == regional.weather)
+            #expect(presentation.alerts == regional.activeAlerts)
+        }
+
+        func accept(_ coordinates: CLLocationCoordinate2D, at time: Date, accuracy: Double = 25) async throws {
+            let result = await provider.send(update: .init(
+                coordinates: coordinates, timestamp: time, accuracy: accuracy, forceAcceptance: true
+            ))
+            try #require(result == .accepted)
+            try #require(await waitUntil { session.currentSnapshot?.timestamp == time })
+        }
+
+        func reassess(commits: Bool = true, whilePending inspect: () throws -> Void) async throws {
+            let point = try #require(session.acceptedCurrentPoint(at: .now))
+            let gate = AsyncGate()
+            let run = Task {
+                try await HomeFireAssessmentDelivery.$observer.withValue({ _ in await gate.wait() }) {
+                    try await coordinator.enqueueAndWait(.init(trigger: .foregroundFireObservation, fireObservation: point))
+                }
+            }
+            do {
+                try #require(await waitUntil { await gate.isWaiting() })
+                try inspect()
+            } catch {
+                await gate.open()
+                _ = try? await run.value
+                throw error
+            }
+            await gate.open()
+            _ = try await run.value
+            let committed = try await store.currentFireProjection(for: point)
+            #expect((committed?.observation.hasSameObservation(as: point) == true) == commits)
+        }
+
+        try await accept(inside, at: now - 10)
+        let originalPoint = try #require(session.acceptedCurrentPoint(at: .now))
+        try expectToday(nil, hero: .loading)
+        _ = try await maps.commitAcceptedFireBatch(
+            data: makeFireData(issue: issue, valid: issue, expire: expiry), transport: .live, now: { now }
+        )
+        try await reassess { try expectToday(nil, hero: .loading) }
+        try expectToday(.critical, hero: .fireRisk)
+
+        try await accept(inside, at: now - 9, accuracy: 12)
+        await #expect(throws: SpcFireSourceRejection.self) {
+            _ = try await maps.commitAcceptedFireBatch(data: Data(), transport: .cacheFallback, now: { now })
+        }
+        await store.failNextSaveForTesting()
+        try await reassess(commits: false) {
+            try expectToday(.critical, hero: .fireRisk)
+            let deadline = originalPoint.timestamp + LocationSession.foregroundMaximumAcceptedLocationAge
+            try expectToday(nil, hero: .loading, at: deadline)
+        }
+        try expectToday(.critical, hero: .fireRisk)
+        try await reassess { try expectToday(.critical, hero: .fireRisk) }
+
+        try await accept(outside, at: now - 8)
+        try expectToday(nil, hero: .loading)
+        try await accept(inside, at: now - 7)
+        try await reassess { try expectToday(nil, hero: .loading) }
+        try await accept(outside, at: now - 6)
+        try await reassess { try expectToday(nil, hero: .loading) }
+        try expectToday(.clear, hero: .synthesizedQuietState) // The eligible coverage proves a clear result outside the polygon.
+
+        _ = try await maps.commitAcceptedFireBatch(
+            data: makeNoAreaData(issue: issue, valid: issue, expire: expiry), transport: .live, now: { now }
+        )
+        try await reassess { try expectToday(nil, hero: .loading) }
+        try expectToday(.clear, hero: .synthesizedQuietState)
+        try await accept(outside, at: now - 4)
+        try await reassess { try expectToday(.clear, hero: .synthesizedQuietState) }
+        try expectToday(.clear, hero: .synthesizedQuietState)
+
+        _ = try await maps.commitAcceptedFireBatch(
+            data: makeFireData(issue: issue, valid: issue, expire: expiry, squareAt: (-105.5, 39)),
+            transport: .live, now: { now }
+        )
+        try await reassess { try expectToday(nil, hero: .loading) }
+        try expectToday(.critical, hero: .fireRisk)
+
+        clock.now = now - 3
+        authorization.simulatedStatus = .denied
+        manager.locationManagerDidChangeAuthorization(authorization)
+        try #require(await waitUntil { session.authorizationStatus == .denied })
+        #expect(session.acceptedCurrentPoint(at: .now) == nil)
+        clock.now = now - 2
+        authorization.simulatedStatus = .authorizedWhenInUse
+        manager.locationManagerDidChangeAuthorization(authorization)
+        try #require(await waitUntil { session.authorizationStatus == .authorizedWhenInUse })
+        try await accept(outside, at: now - 1)
+        try await reassess { try expectToday(nil, hero: .loading) }
+        try expectToday(.critical, hero: .fireRisk)
+        try expectToday(nil, hero: .unavailable, at: now + 300, isResolving: false)
+        #expect(await spc.syncMapProductsCount() == 0)
     }
 
     @Test("Today hydrates the acknowledged Fire slice independently of weather and Day 1")
