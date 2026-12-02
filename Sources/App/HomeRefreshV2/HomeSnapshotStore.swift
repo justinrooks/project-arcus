@@ -22,7 +22,7 @@ protocol HomeSnapshotReading: Sendable {
 actor HomeSnapshotStore: HomeSnapshotReading {
     struct ForecastReadFailure: LocalizedError {
         let underlying: any Error
-        let hotSnapshot: HomeSnapshot
+        let hotSnapshot: HomeSnapshot?
 
         var errorDescription: String? { underlying.localizedDescription }
     }
@@ -52,7 +52,12 @@ actor HomeSnapshotStore: HomeSnapshotReading {
         readsConvectiveRisk: Bool = true
     ) async throws -> HomeSnapshot {
         guard let context else {
-            let collection = try await spcOutlook.getConvectiveOutlookSnapshot()
+            let collection: ConvectiveOutlookCollectionSnapshot
+            do {
+                collection = try await spcOutlook.getConvectiveOutlookSnapshot()
+            } catch {
+                throw try forecastReadFailure(error)
+            }
             let outlooks = collection.outlooks
             logOutlookCounts(outlooks)
             let latestOutlook = outlooks.max(by: { $0.published < $1.published })
@@ -82,12 +87,10 @@ actor HomeSnapshotStore: HomeSnapshotReading {
             (resolvedCollection, resolvedStormRisk, resolvedSevereRisk, resolvedFireRisk) =
                 try await (collection, stormRisk, severeRisk, fireRisk)
         } catch {
-            try Task.checkCancellation()
-            guard refreshMesos, !(error is CancellationError), (error as? URLError)?.code != .cancelled else {
-                throw error
-            }
+            let failure = try forecastReadFailure(error)
+            guard refreshMesos else { throw failure }
             let (resolvedMesos, resolvedAlerts) = try await (mesoCollection, alerts)
-            guard resolvedMesos.isAccepted else { throw error }
+            guard resolvedMesos.isAccepted else { throw failure }
             throw ForecastReadFailure(
                 underlying: error,
                 hotSnapshot: HomeSnapshot(
@@ -120,6 +123,14 @@ actor HomeSnapshotStore: HomeSnapshotReading {
             hasAcceptedOutlookCollection: resolvedCollection.isAccepted,
             freshness: freshness
         )
+    }
+
+    private func forecastReadFailure(_ error: any Error) throws -> ForecastReadFailure {
+        try Task.checkCancellation()
+        guard !(error is CancellationError), (error as? URLError)?.code != .cancelled else {
+            throw error
+        }
+        return ForecastReadFailure(underlying: error, hotSnapshot: nil)
     }
 
     private func logOutlookCounts(_ outlooks: [ConvectiveOutlookDTO]) {
