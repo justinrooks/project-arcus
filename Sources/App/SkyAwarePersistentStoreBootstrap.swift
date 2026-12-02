@@ -40,9 +40,14 @@ enum SkyAwarePersistenceSchemaV8: VersionedSchema {
     ]
 }
 
-enum SkyAwarePersistenceSchema: VersionedSchema {
+enum SkyAwarePersistenceSchemaV9: VersionedSchema {
     static let versionIdentifier = Schema.Version(9, 0, 0)
     static let models: [any PersistentModel.Type] = SkyAwarePersistenceSchemaV8.models + [SPCAcceptedFire.self]
+}
+
+enum SkyAwarePersistenceSchema: VersionedSchema {
+    static let versionIdentifier = Schema.Version(10, 0, 0)
+    static let models: [any PersistentModel.Type] = SkyAwarePersistenceSchemaV9.models + [HomeFireProjection.self]
 }
 
 enum SkyAwarePersistenceMigrationPlan: SchemaMigrationPlan {
@@ -53,6 +58,7 @@ enum SkyAwarePersistenceMigrationPlan: SchemaMigrationPlan {
         SkyAwarePersistenceSchemaV6.self,
         SkyAwarePersistenceSchemaV7.self,
         SkyAwarePersistenceSchemaV8.self,
+        SkyAwarePersistenceSchemaV9.self,
         SkyAwarePersistenceSchema.self
     ]
     static let stages: [MigrationStage] = [
@@ -61,7 +67,8 @@ enum SkyAwarePersistenceMigrationPlan: SchemaMigrationPlan {
         .lightweight(fromVersion: SkyAwarePersistenceSchemaV5.self, toVersion: SkyAwarePersistenceSchemaV6.self),
         .lightweight(fromVersion: SkyAwarePersistenceSchemaV6.self, toVersion: SkyAwarePersistenceSchemaV7.self),
         .lightweight(fromVersion: SkyAwarePersistenceSchemaV7.self, toVersion: SkyAwarePersistenceSchemaV8.self),
-        .lightweight(fromVersion: SkyAwarePersistenceSchemaV8.self, toVersion: SkyAwarePersistenceSchema.self)
+        .lightweight(fromVersion: SkyAwarePersistenceSchemaV8.self, toVersion: SkyAwarePersistenceSchemaV9.self),
+        .lightweight(fromVersion: SkyAwarePersistenceSchemaV9.self, toVersion: SkyAwarePersistenceSchema.self)
     ]
 }
 

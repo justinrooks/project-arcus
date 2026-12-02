@@ -13,6 +13,7 @@ extension HomeView {
         let stormRisk: StormRiskLevel?
         let severeRisk: SevereWeatherThreat?
         let fireRisk: FireRiskLevel?
+        let hasCurrentPointFireRisk: Bool
         let weather: SummaryWeather?
         let airQuality: AirQualityCurrentResponse?
         let mesos: [MdDTO]
@@ -42,8 +43,23 @@ extension HomeView {
             pipelineStormSetupCurrentResponse: StormSetupCurrentResponse?,
             stormSetupRefreshKey: LocationContext.RefreshKey?,
             isUITestStaticMode: Bool,
-            now: Date
+            now: Date,
+            fire: HomeVisibleRevision.Fire = .legacy
         ) {
+            let firePoint: LocationSnapshot?
+            if case .point(let assessment?) = fire, assessment.risk != nil {
+                firePoint = assessment.observation
+            } else {
+                firePoint = nil
+            }
+            // A point-only commit can arrive before regional context. Keep cached regional
+            // data in its own scope until selection catches up to the new cell.
+            let visibleRevision = visibleRevision.flatMap { revision in
+                firePoint.map { $0.h3Cell == revision.core.h3Cell } == false ? nil : revision
+            }
+            let currentContext = currentContext.flatMap { context in
+                firePoint.map { $0.h3Cell == context.h3Cell } == false ? nil : context
+            }
             let projection = visibleRevision?.core
             let currentRefreshKey = currentContext?.refreshKey
             let isResolved = currentRefreshKey == resolvedLocationScopedRefreshKey && currentRefreshKey != nil
@@ -59,6 +75,9 @@ extension HomeView {
 
             self.projection = projection
             var displaySnapshot = projection?.locationSnapshot
+            if let firePoint, firePoint.timestamp > (projection?.locationTimestamp ?? .distantPast) {
+                displaySnapshot = firePoint
+            }
             if var accepted = displaySnapshot, let observed = currentContext?.snapshot,
                accepted.h3Cell == observed.h3Cell, accepted.timestamp == observed.timestamp,
                accepted.coordinates.latitude == observed.coordinates.latitude,
@@ -70,7 +89,9 @@ extension HomeView {
             self.locationSnapshot = displaySnapshot ?? (isUITestStaticMode ? pipelineSnap : nil)
             let acceptedDisplay = visibleRevision?.locationDisplay ?? projection
             let acceptedName = acceptedDisplay?.placemarkSummary
-            if let projection, let currentContext,
+            if let firePoint, firePoint.timestamp > (acceptedDisplay?.locationTimestamp ?? .distantPast) {
+                locationDisplayName = displaySnapshot?.placemarkSummary ?? "Current location"
+            } else if let projection, let currentContext,
                HomeProjection.projectionKey(for: currentContext) == projection.projectionKey,
                currentContext.snapshot.timestamp >= (visibleRevision?.locationDisplay?.locationTimestamp ?? projection.locationTimestamp) {
                 // The current observation is authoritative even before its weather is accepted.
@@ -85,7 +106,14 @@ extension HomeView {
             }
             self.stormRisk = visibleRevision?.stormRisk ?? (isUITestStaticMode ? pipelineStormRisk : nil)
             self.severeRisk = visibleRevision?.severeRisk ?? (isUITestStaticMode ? pipelineSevereRisk : nil)
-            self.fireRisk = visibleRevision?.fireRisk ?? (isUITestStaticMode ? pipelineFireRisk : nil)
+            switch fire {
+            case .legacy:
+                self.fireRisk = visibleRevision?.fireRisk ?? (isUITestStaticMode ? pipelineFireRisk : nil)
+                self.hasCurrentPointFireRisk = false
+            case .point(let assessment):
+                self.fireRisk = assessment?.risk
+                self.hasCurrentPointFireRisk = assessment?.risk != nil
+            }
             self.weather = visibleRevision?.weather ?? (isUITestStaticMode ? pipelineWeather : nil)
             self.airQuality = visibleRevision?.airQuality ?? (isUITestStaticMode ? pipelineAirQuality : nil)
             self.mesos = isUITestStaticMode && !pipelineMesos.isEmpty

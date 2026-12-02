@@ -23,7 +23,7 @@ enum LocationStartupState: Equatable {
 @MainActor
 @Observable
 final class LocationSession: Sendable {
-    private static let foregroundMaximumAcceptedLocationAge: TimeInterval = 5 * 60
+    static let foregroundMaximumAcceptedLocationAge: TimeInterval = 5 * 60
 
     private var isUITestStaticHome: Bool {
         ProcessInfo.processInfo.environment["UI_TESTS_STATIC_HOME"] == "1"
@@ -181,6 +181,8 @@ final class LocationSession: Sendable {
         else { return nil }
         return fallback
     }
+
+    var fireObservationAuthority: LocationObservationAuthority? { locationClient.observationAuthority }
 
     var acceptedPointExpiresAt: Date? {
         currentSnapshot?.timestamp.addingTimeInterval(Self.foregroundMaximumAcceptedLocationAge)

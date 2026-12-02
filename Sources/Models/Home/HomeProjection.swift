@@ -180,6 +180,64 @@ extension HomeProjectionRecord {
     }
 }
 
+struct HomeFireProjectionRecord: Sendable, Equatable {
+    let observation: LocationSnapshot
+    let revision: UUID
+    let risk: FireRiskLevel?
+    let acceptingProcess: UUID?
+
+    func applies(
+        to point: LocationSnapshot?, source: SPCAcceptedFire?, at time: Date,
+        processID: UUID = HomeFireProjection.processID
+    ) -> Bool {
+        guard let point, point.hasSameObservation(as: observation), let source, source.id == revision else {
+            return false
+        }
+        return source.isEffective(at: time, acceptingRevision: acceptingProcess == processID
+            ? revision : nil)
+    }
+}
+
+/// Fire can commit before regional context resolves. Keep its point evidence independent of the
+/// mutable location metadata and other accepted domains on a regional Home projection.
+@Model
+final class HomeFireProjection {
+    static let processID = UUID()
+
+    private var latitude: Double
+    private var longitude: Double
+    private var observedAt: Date
+    private var accuracy: Double
+    private var h3Cell: Int64
+    private var revision: UUID
+    private var riskRawValue: Int?
+    private var acceptingProcess: UUID?
+
+    init(assessment: FirePointAssessment, h3Cell: Int64, acceptingRevision: UUID?) {
+        let observation = assessment.observation
+        latitude = observation.coordinates.latitude
+        longitude = observation.coordinates.longitude
+        observedAt = observation.timestamp
+        accuracy = observation.accuracy
+        self.h3Cell = h3Cell
+        revision = assessment.revision
+        if case .risk(let level) = assessment.result { riskRawValue = level.rawValue }
+        acceptingProcess = acceptingRevision == revision ? Self.processID : nil
+    }
+
+    var record: HomeFireProjectionRecord {
+        .init(
+            observation: .init(
+                coordinates: .init(latitude: latitude, longitude: longitude),
+                timestamp: observedAt, accuracy: accuracy, h3Cell: h3Cell
+            ),
+            revision: revision,
+            risk: riskRawValue.flatMap(FireRiskLevel.init(rawValue:)),
+            acceptingProcess: acceptingProcess
+        )
+    }
+}
+
 @Model
 final class HomeProjection {
     var id: UUID

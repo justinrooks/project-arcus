@@ -177,6 +177,7 @@ protocol HomeContextPreparing: AnyObject, Sendable {
     func fireObservation(
         fallback: LocationSnapshot?, allowsScheduledReuse: Bool, requiresAlwaysAuthorization: Bool
     ) async -> LocationSnapshot?
+    var fireObservationAuthority: LocationObservationAuthority? { get }
     func currentPreparedContext() async -> LocationContext?
     func prepareScheduledBackgroundLocationContext(
         uploadSource: LocationUploadSource?,
@@ -189,6 +190,8 @@ protocol HomeContextPreparing: AnyObject, Sendable {
 }
 
 extension HomeContextPreparing {
+    var fireObservationAuthority: LocationObservationAuthority? { nil }
+
     func fireObservation(
         fallback: LocationSnapshot?, allowsScheduledReuse: Bool, requiresAlwaysAuthorization: Bool
     ) async -> LocationSnapshot? {
@@ -514,7 +517,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             retainedFire = nil
         }
         if let retainedFire {
-            try await deliverFireAssessment(retainedFire)
+            try await deliverFireAssessment(retainedFire, for: plan, fallback: context?.snapshot)
         }
 
         var slowFeedSyncOutcome: SlowFeedSyncOutcome?
@@ -527,7 +530,11 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                let context, let store = environment.projectionStore {
                 do {
                     // Feed freshness does not certify an assessment for the resolved projection.
-                    revalidatingFire = try await store.projection(for: context)?.fireRisk == nil
+                    if environment.fireRiskRepo != nil {
+                        revalidatingFire = try await store.currentFireProjection(for: context.snapshot) == nil
+                    } else {
+                        revalidatingFire = try await store.projection(for: context)?.fireRisk == nil
+                    }
                 } catch {
                     environment.logger.error("Unable to check Fire Risk for the resolved Home projection")
                 }
@@ -575,7 +582,8 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                fallback: context?.snapshot, allowsScheduledReuse: plan.isScheduledBackgroundRefresh,
                requiresAlwaysAuthorization: requiresAlwaysAuthorization
            ),
-           retainedFire?.observation.hasSameObservation(as: observation) != true {
+           retainedFire?.observation.hasSameObservation(as: observation) != true
+               || slowFeedSyncOutcome?.map?.fire == .accepted {
             let mapOutcome = slowFeedSyncOutcome?.map
             let acceptingRevision: UUID?
             if let mapOutcome, mapOutcome.fire == .accepted,
@@ -586,7 +594,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                 acceptingRevision = nil
             }
             try await deliverFireAssessment(
-                for: observation, acceptingRevision: acceptingRevision
+                for: observation, plan: plan, fallback: context?.snapshot, acceptingRevision: acceptingRevision
             )
         }
 
@@ -823,7 +831,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                   fallback: nil, allowsScheduledReuse: false, requiresAlwaysAuthorization: plan.executionClass == .background
               ),
               observation.hasSameObservation(as: requested) else { return }
-        try await deliverFireAssessment(for: observation)
+        try await deliverFireAssessment(for: observation, plan: plan, fallback: nil)
     }
 
     private func assessFire(
@@ -842,16 +850,44 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
     }
 
     private func deliverFireAssessment(
-        for observation: LocationSnapshot, acceptingRevision: UUID? = nil
+        for observation: LocationSnapshot, plan: HomeIngestionPlan, fallback: LocationSnapshot?,
+        acceptingRevision: UUID? = nil
     ) async throws {
         guard let assessment = try await assessFire(for: observation, acceptingRevision: acceptingRevision)
         else { return }
-        try await deliverFireAssessment(assessment)
+        try await deliverFireAssessment(assessment, for: plan, fallback: fallback, acceptingRevision: acceptingRevision)
     }
 
-    private func deliverFireAssessment(_ assessment: FirePointAssessment) async throws {
+    private func deliverFireAssessment(
+        _ assessment: FirePointAssessment, for plan: HomeIngestionPlan, fallback: LocationSnapshot?,
+        acceptingRevision: UUID? = nil
+    ) async throws {
+        let session = environment.locationSession
+        guard let store = environment.projectionStore,
+              let latest = await session.fireObservation(
+                  fallback: fallback, allowsScheduledReuse: plan.isScheduledBackgroundRefresh,
+                  requiresAlwaysAuthorization: plan.executionClass == .background
+                      && (plan.lanes.isEmpty || plan.provenance.contains(.locationChange))
+              ), latest.hasSameObservation(as: assessment.observation) else { return }
         try await checkFireAssessmentAdmission()
-        await environment.projectionStore?.commitCore(fireAssessment: assessment)
+        let maxAge = if plan.isScheduledBackgroundRefresh,
+                        let fallback, latest.hasSameObservation(as: fallback) {
+            BackgroundLocationContextReusePolicy.maximumReuseAge
+        } else {
+            await LocationSession.foregroundMaximumAcceptedLocationAge
+        }
+        let commit = HomeFireProjectionCommit(
+            assessment: assessment, acceptingRevision: acceptingRevision,
+            observationAuthority: await session.fireObservationAuthority,
+            observationExpiresAt: latest.timestamp.addingTimeInterval(maxAge)
+        )
+        do {
+            _ = try await store.commitFire(commit, now: Date.init)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            environment.logger.error("Unable to save the Fire point projection")
+        }
     }
 
     private func checkFireAssessmentAdmission() async throws {

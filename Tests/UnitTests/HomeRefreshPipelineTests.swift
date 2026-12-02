@@ -3967,14 +3967,15 @@ struct HomeRefreshPipelineTests {
             await gate.open()
             _ = try await first.value
             _ = try await duplicate.value
-            #expect(location.fireObservationReadCount == 1)
+            // One assessment plus one commit-time observation check for both waiters.
+            #expect(location.fireObservationReadCount == 2)
 
             let cancelGate = AsyncGate()
             location.fireObservationGate = cancelGate
             location.latestFireObservation = moved.snapshot
             let retry = HomeIngestionRequest(trigger: .foregroundFireObservation, fireObservation: moved.snapshot)
             let cancelled = Task { try await coordinator.enqueueAndWait(retry) }
-            let started = await waitUntil { location.fireObservationReadCount == 2 }
+            let started = await waitUntil { location.fireObservationReadCount == 3 }
             cancelled.cancel()
             await #expect(throws: CancellationError.self) { _ = try await cancelled.value }
             await cancelGate.open()
@@ -4235,15 +4236,27 @@ struct HomeRefreshPipelineTests {
         let now = Date()
         let issued = spcTimestamp(now - 3600)
         let expires = spcTimestamp(now + 3600)
+        let restored = makeContext(latitude: 39.5, longitude: -104.5, timestamp: now.timeIntervalSince1970 - 1)
         do {
             let container = try reopen()
             let data = undated ? Data(#"{"type":"FeatureCollection","features":[]}"#.utf8)
                 : makeNoAreaData(issue: issued, valid: issued, expire: expires)
-            _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+            let accepted = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
                 data: data, transport: .live, now: Date.init
             )
+            if undated {
+                let repo = FireRiskRepo(modelContainer: container)
+                let assessment = try #require(await repo.assessDay1WindRH(
+                    restored.snapshot, at: .now, acceptingRevision: accepted.acceptingRevision
+                ))
+                let store = HomeProjectionStore(modelContainer: container)
+                let acknowledgement = try await store.commitFire(.init(
+                    assessment: assessment, acceptingRevision: accepted.acceptingRevision,
+                    observationAuthority: nil, observationExpiresAt: now + 300
+                ))
+                #expect(acknowledgement?.risk == .clear)
+            }
         }
-        let restored = makeContext(latitude: 39.5, longitude: -104.5, timestamp: now.timeIntervalSince1970 - 1)
         let didHydrate = AsyncStream<Void>.makeStream()
         let location = LocationSession(
             locationClient: .init(snapshot: { restored.snapshot }, updates: {
@@ -4264,6 +4277,13 @@ struct HomeRefreshPipelineTests {
         #expect(observation.placemarkSummary == nil)
 
         let container = try reopen()
+        if undated {
+            let read = ModelContext(container)
+            let projection = try #require(read.fetch(FetchDescriptor<HomeFireProjection>()).first?.record)
+            let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: read)
+            #expect(projection.applies(to: restored.snapshot, source: source, at: .now))
+            #expect(!projection.applies(to: restored.snapshot, source: source, at: .now, processID: UUID()))
+        }
         let spc = FakeSpcProvider()
         let recorder = FireDeliveryRecorder()
         let coordinator = fireAssessmentCoordinator(
@@ -4318,8 +4338,268 @@ struct HomeRefreshPipelineTests {
     private func fireAssessmentContainer() throws -> ModelContainer {
         try TestStore.container(
             for: [HomeProjection.self, ConvectiveOutlook.self, MD.self, Watch.self,
-                  StormRisk.self, SevereRisk.self, FireRisk.self, SPCAcceptedDay1Convective.self, SPCAcceptedFire.self]
+                  StormRisk.self, SevereRisk.self, FireRisk.self, SPCAcceptedDay1Convective.self,
+                  SPCAcceptedFire.self, HomeFireProjection.self]
         )
+    }
+
+    enum FireCommitInterruption: CaseIterable {
+        case sameKeyMove, returnToOrigin, replacement, expiry, observationExpiry, cancellation
+    }
+
+    private struct FireFixtureGeocoder: LocationGeocoding {
+        func reverseGeocode(_ coord: CLLocationCoordinate2D) async throws -> String { "Denver, CO" }
+    }
+
+    @Test("Fire rejects supersession between spatial assessment and durable save",
+          arguments: FireCommitInterruption.allCases)
+    func fireProjectionCommitFences(interruption: FireCommitInterruption) async throws {
+        let container = try fireAssessmentContainer()
+        let maps = SpcMapBatchPersistenceRepo(modelContainer: container)
+        let fire = FireRiskRepo(modelContainer: container)
+        let store = HomeProjectionStore(modelContainer: container)
+        let provider = LocationProvider(geocoder: FireFixtureGeocoder())
+        let now = Date()
+        let issue = spcTimestamp(now - 3600)
+        let sourceExpiry = spcTimestamp(now + 3600)
+        _ = try await maps.commitAcceptedFireBatch(
+            data: makeFireData(issue: issue, valid: issue, expire: sourceExpiry),
+            transport: .live, now: { now - 10 }
+        )
+        // Points lie on opposite sides of the fixture's west edge and within one real H3 cell.
+        let a = CLLocationCoordinate2D(latitude: 39.51, longitude: -104.9999)
+        let b = CLLocationCoordinate2D(latitude: 39.51, longitude: -105.0001)
+        func accept(_ point: CLLocationCoordinate2D, at time: Date) async throws -> LocationSnapshot {
+            let result = await provider.send(update: .init(
+                coordinates: point, timestamp: time, accuracy: 25, forceAcceptance: true
+            ))
+            try #require(result == .accepted)
+            return try #require(await provider.snapshot())
+        }
+        func assess(_ point: LocationSnapshot) async throws -> FirePointAssessment {
+            try #require(await fire.assessDay1WindRH(point, at: now))
+        }
+        func commit(_ assessment: FirePointAssessment) -> HomeFireProjectionCommit {
+            .init(assessment: assessment, acceptingRevision: nil, observationAuthority: provider.observationAuthority,
+                  observationExpiresAt: interruption == .observationExpiry ? now : now + 7200)
+        }
+        func saveWinner(_ assessment: FirePointAssessment) async throws -> HomeFireProjectionRecord {
+            let acknowledgement = try await store.commitFire(commit(assessment), now: { now })
+            return try #require(acknowledgement)
+        }
+
+        let first = try await accept(a, at: now - 3)
+        let candidate = try await assess(first)
+        #expect(candidate.result == .risk(.critical))
+        let staged = commit(candidate)
+        let release = AsyncGate()
+        let saveTime = interruption == .expiry ? now + 3600 : now
+        let delayed = Task {
+            try await HomeFireAssessmentDelivery.$observer.withValue({ _ in await release.wait() }) {
+                try await store.commitFire(staged, now: { saveTime })
+            }
+        }
+        var winner: HomeFireProjectionRecord?
+        do {
+            try #require(await waitUntil { await release.isWaiting() })
+            switch interruption {
+            case .sameKeyMove, .returnToOrigin:
+                let moved = try await accept(b, at: now - 2)
+                try #require(moved.h3Cell == first.h3Cell)
+                let movedAssessment = try await assess(moved)
+                #expect(movedAssessment.result == .risk(.clear))
+                winner = try await saveWinner(movedAssessment)
+                if interruption == .returnToOrigin {
+                    let returned = try await accept(a, at: now - 1)
+                    let newAssessment = try await assess(returned)
+                    winner = try await saveWinner(newAssessment)
+                }
+            case .replacement:
+                _ = try await maps.commitAcceptedFireBatch(
+                    data: makeNoAreaData(issue: issue, valid: issue, expire: sourceExpiry),
+                    transport: .live, now: { now - 1 }
+                )
+                let replacement = try await assess(first)
+                #expect(replacement.revision != candidate.revision)
+                winner = try await saveWinner(replacement)
+            case .expiry, .observationExpiry:
+                break
+            case .cancellation:
+                delayed.cancel()
+            }
+        } catch {
+            await release.open()
+            _ = try? await delayed.value
+            throw error
+        }
+        await release.open()
+        if interruption == .cancellation {
+            await #expect(throws: CancellationError.self) { _ = try await delayed.value }
+        } else {
+            #expect(try await delayed.value == nil)
+        }
+        let persisted = try ModelContext(container).fetch(FetchDescriptor<HomeFireProjection>()).map(\.record)
+        #expect(persisted == winner.map { [$0] } ?? [])
+    }
+
+    @Test("Today hydrates the acknowledged Fire slice independently of weather and Day 1")
+    func fireOnlyProjectionHydratesAndPreservesOtherDomains() async throws {
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("fire-projection.store")
+        let now = Date()
+        let hasher = SwiftyH3Hasher()
+        let context = makeContext(
+            latitude: 39.5, longitude: -104.5,
+            h3Cell: try hasher.h3Cell(for: .init(latitude: 39.5, longitude: -104.5)),
+            timestamp: now.timeIntervalSince1970 - 3
+        )
+        let crossed = makeContext(
+            latitude: 39.55, longitude: -104.5,
+            h3Cell: try hasher.h3Cell(for: .init(latitude: 39.55, longitude: -104.5)),
+            timestamp: now.timeIntervalSince1970 - 2
+        )
+        try #require(crossed.h3Cell != context.h3Cell)
+        let stable: HomeProjectionRecord
+        do {
+            let schema = Schema(versionedSchema: SkyAwarePersistenceSchemaV9.self)
+            let legacy = try ModelContainer(for: schema, configurations: .init(schema: schema, url: url))
+            stable = try await HomeProjectionStore(modelContainer: legacy).commitCore(
+                .init(weather: .some(sampleWeather()), slowProducts: (.allClear, .allClear, nil),
+                      hotAlerts: ([], [])),
+                for: context, loadedAt: now - 20
+            ).record
+        }
+        func reopen() throws -> ModelContainer {
+            let schema = Schema(versionedSchema: SkyAwarePersistenceSchema.self)
+            return try ModelContainer(for: schema, migrationPlan: SkyAwarePersistenceMigrationPlan.self,
+                                      configurations: .init(schema: schema, url: url))
+        }
+        func reduce(_ container: ModelContainer, at point: LocationSnapshot, time: Date) throws -> HomeVisibleRevision.Fire {
+            let read = ModelContext(container)
+            let projection = try read.fetch(FetchDescriptor<HomeFireProjection>()).first?.record
+            let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: read)
+            return .current(projection, point: point, source: source, at: time)
+        }
+        let visible = HomeVisibleRevision.derive(
+            previous: nil, observed: stable, projectionKey: stable.projectionKey, allowsLegacyFirePromotion: false
+        )
+        func present(_ fire: HomeVisibleRevision.Fire, with context: LocationContext?) -> HomeView.HomePresentationSnapshot {
+            HomeView.presentationSnapshot(
+                now: .now, visibleRevision: context == nil ? nil : visible, startupProjection: stable,
+                currentContext: context, pipeline: HomeRefreshPipeline(), isUITestStaticMode: false, fire: fire
+            )
+        }
+        let issue = spcTimestamp(now - 3600)
+        let expires = spcTimestamp(now + 3600)
+        var committed: HomeFireProjectionRecord?
+        do {
+            let container = try reopen()
+            let store = HomeProjectionStore(modelContainer: container)
+            let maps = SpcMapBatchPersistenceRepo(modelContainer: container)
+            let location = FakeLocationSession(currentContext: context, preparedContext: nil)
+            let spc = FakeSpcProvider()
+            let coordinator = fireAssessmentCoordinator(
+                container: container, repo: FireRiskRepo(modelContainer: container), location: location, spc: spc,
+                snapshotStore: FailingHomeSnapshotReader()
+            )
+            #expect(try reduce(container, at: context.snapshot, time: .now) == .point(nil))
+            _ = try await maps.commitAcceptedFireBatch(
+                data: makeNoAreaData(issue: issue, valid: issue, expire: expires), transport: .live, now: { now }
+            )
+            _ = try await coordinator.enqueueAndWait(.init(trigger: .foregroundFireObservation, fireObservation: context.snapshot))
+            let clear = try #require(await store.currentFireProjection(for: context.snapshot))
+            #expect(clear.risk == .clear)
+            let clearPresentation = try present(reduce(container, at: context.snapshot, time: .now), with: context)
+            #expect(clearPresentation.fireRisk == .clear)
+            let coldClear = try present(reduce(reopen(), at: context.snapshot, time: .now), with: context)
+            #expect(coldClear.fireRisk == clearPresentation.fireRisk)
+
+            _ = try await maps.commitAcceptedFireBatch(
+                data: makeFireData(issue: issue, valid: issue, expire: expires), transport: .live, now: { now }
+            )
+            #expect(try reduce(container, at: context.snapshot, time: .now) == .point(nil))
+            _ = try await coordinator.enqueueAndWait(.init(trigger: .foregroundFireObservation, fireObservation: context.snapshot))
+            let critical = try #require(await store.currentFireProjection(for: context.snapshot))
+            #expect(critical.risk == .critical)
+            let criticalPresentation = try present(reduce(container, at: context.snapshot, time: .now), with: context)
+            #expect(criticalPresentation.fireRisk == .critical)
+            #expect(criticalPresentation.stormRisk == clearPresentation.stormRisk)
+            #expect(criticalPresentation.severeRisk == clearPresentation.severeRisk)
+            #expect(criticalPresentation.weather == clearPresentation.weather)
+
+            location.latestFireObservation = crossed.snapshot
+            _ = try await coordinator.enqueueAndWait(.init(trigger: .foregroundFireObservation, fireObservation: crossed.snapshot))
+            let moved = try #require(await store.currentFireProjection(for: crossed.snapshot))
+            committed = moved
+            #expect(moved.risk == critical.risk)
+            #expect(moved.observation.hasSameObservation(as: crossed.snapshot))
+            #expect(try reduce(container, at: context.snapshot, time: .now) == .point(nil))
+            #expect(try reduce(container, at: crossed.snapshot, time: .now) == .point(moved))
+            let pendingContext = present(.point(moved), with: context)
+            #expect(pendingContext.locationSnapshot?.hasSameObservation(as: crossed.snapshot) == true)
+            #expect(pendingContext.fireRisk == .critical)
+            #expect(pendingContext.weather == nil)
+            #expect(try await store.projection(for: context) == stable)
+            #expect(await spc.syncMapProductsCount() == 0)
+
+            // A failed same-point save must leave the applicable committed record intact.
+            let candidate = try #require(await FireRiskRepo(modelContainer: container).assessDay1WindRH(crossed.snapshot, at: .now))
+            await store.failNextSaveForTesting()
+            await #expect(throws: (any Error).self) {
+                _ = try await store.commitFire(.init(
+                    assessment: candidate, acceptingRevision: nil, observationAuthority: nil,
+                    observationExpiresAt: now + 60
+                ))
+            }
+            #expect(try reduce(container, at: crossed.snapshot, time: .now) == .point(moved))
+        }
+        let cold = try reopen()
+        #expect(try reduce(cold, at: crossed.snapshot, time: .now) == .point(committed))
+        let hydrated = try present(reduce(cold, at: crossed.snapshot, time: .now), with: nil)
+        #expect(hydrated.fireRisk == .critical)
+        #expect(hydrated.locationSnapshot?.hasSameObservation(as: crossed.snapshot) == true)
+        #expect(HomeView.readinessState(
+            startupState: .failed("context-resolution"), hasContext: false, hasResolvedLocalData: false,
+            stormRisk: hydrated.stormRisk, severeRisk: hydrated.severeRisk, fireRisk: hydrated.fireRisk,
+            hasCurrentPointFireRisk: hydrated.hasCurrentPointFireRisk
+        ) == .loadingLocalData)
+        #expect(try reduce(cold, at: crossed.snapshot, time: now + 3600) == .point(nil))
+        #expect(try await HomeProjectionStore(modelContainer: cold).projection(for: context) == stable)
+    }
+
+    @Test("Fire projection disk round trip preserves every risk level and unknown coverage",
+          arguments: FireRiskLevel.allCases.map { Optional($0) } + [nil])
+    func fireProjectionDiskRiskValues(level: FireRiskLevel?) async throws {
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let schema = Schema(versionedSchema: SkyAwarePersistenceSchema.self)
+        let configuration = ModelConfiguration(schema: schema, url: directory.appendingPathComponent("fire-risk.store"))
+        let now = Date()
+        let point = makeContext(timestamp: now.timeIntervalSince1970 - 1).snapshot
+        let revision = UUID()
+        let expected: HomeFireProjectionRecord
+        do {
+            let container = try ModelContainer(for: schema, configurations: configuration)
+            let context = ModelContext(container)
+            let assessment = FirePointAssessment(
+                observation: point, evaluatedAt: now, revision: revision,
+                source: .acceptedAllClear(at: now), acceptedAt: now, issued: nil, validFrom: nil, expires: nil,
+                result: level.map { .risk($0) } ?? .noMatchUnknownCoverage
+            )
+            let model = HomeFireProjection(
+                assessment: assessment, h3Cell: try #require(point.h3Cell), acceptingRevision: revision
+            )
+            context.insert(model)
+            try context.save()
+            expected = model.record
+        }
+        let reopened = try ModelContainer(for: schema, configurations: configuration)
+        let restored = try #require(ModelContext(reopened).fetch(FetchDescriptor<HomeFireProjection>()).first?.record)
+        #expect(restored == expected)
+        #expect(restored.risk == level)
+        #expect(restored.observation.hasSameObservation(as: point))
+        #expect(restored.acceptingProcess == HomeFireProjection.processID)
     }
 
     private func fireAssessmentCoordinator(

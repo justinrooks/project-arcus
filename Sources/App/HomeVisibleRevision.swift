@@ -4,6 +4,17 @@ import Foundation
 /// A location-scoped, persisted Home picture. Core fields always come from one accepted projection.
 /// Alerts and optional enrichment may advance independently without changing that core picture.
 struct HomeVisibleRevision: Sendable, Equatable {
+    enum Fire: Sendable, Equatable {
+        case legacy
+        case point(HomeFireProjectionRecord?)
+
+        static func current(
+            _ committed: HomeFireProjectionRecord?, point: LocationSnapshot?, source: SPCAcceptedFire?, at time: Date
+        ) -> Self {
+            .point(committed.flatMap { $0.applies(to: point, source: source, at: time) ? $0 : nil })
+        }
+    }
+
     let core: HomeProjectionRecord
     let alerts: HomeProjectionRecord?
     let enrichment: HomeProjectionRecord?
@@ -40,6 +51,7 @@ struct HomeVisibleRevision: Sendable, Equatable {
         observed: HomeProjectionRecord?,
         projectionKey: String?,
         allowsAlertOnlyPresentation: Bool = true,
+        allowsLegacyFirePromotion: Bool = true,
         acceptedPointH3Cell: Int64? = nil,
         now: Date = .now
     ) -> HomeVisibleRevision? {
@@ -69,7 +81,7 @@ struct HomeVisibleRevision: Sendable, Equatable {
             let newerWeather = observed.lastWeatherLoadAt.map { $0 > (previous.core.lastWeatherLoadAt ?? .distantPast) } ?? false
             let newerRisks = observed.lastSlowProductsLoadAt.map { $0 > (previous.core.lastSlowProductsLoadAt ?? .distantPast) } ?? false
             // Fire can complete the durable assessment while an effective Day 1 revision is retained.
-            let fillsMissingFire = previous.fireRisk == nil && observed.fireRisk != nil
+            let fillsMissingFire = allowsLegacyFirePromotion && previous.fireRisk == nil && observed.fireRisk != nil
                 && observed.lastSlowProductsLoadAt != nil
                 && observed.lastSlowProductsLoadAt == previous.core.lastSlowProductsLoadAt
                 && observed.convectiveSourceToken != nil

@@ -260,6 +260,13 @@ enum HomeFireAssessmentDelivery {
 }
 #endif
 
+struct HomeFireProjectionCommit: Sendable {
+    let assessment: FirePointAssessment
+    let acceptingRevision: UUID?
+    let observationAuthority: LocationObservationAuthority?
+    let observationExpiresAt: Date
+}
+
 protocol HomeProjectionPersisting: Sendable {
     func projection(for context: LocationContext) async throws -> HomeProjectionRecord?
     func widgetPublication(for context: LocationContext) async throws -> WidgetSnapshotPublication?
@@ -300,7 +307,10 @@ protocol HomeProjectionPersisting: Sendable {
         loadedAt: Date
     ) async throws -> HomeProjectionRecord
 
-    func commitCore(fireAssessment: FirePointAssessment) async
+    func commitFire(
+        _ commit: HomeFireProjectionCommit, now: @Sendable () -> Date
+    ) async throws -> HomeFireProjectionRecord?
+    func currentFireProjection(for observation: LocationSnapshot) async throws -> HomeFireProjectionRecord?
 
     func commitCore(
         _ commit: HomeProjectionCoreCommit,
@@ -310,7 +320,11 @@ protocol HomeProjectionPersisting: Sendable {
 }
 
 extension HomeProjectionPersisting {
-    func commitCore(fireAssessment: FirePointAssessment) async {}
+    func commitFire(
+        _ commit: HomeFireProjectionCommit, now: @Sendable () -> Date
+    ) async throws -> HomeFireProjectionRecord? { nil }
+
+    func currentFireProjection(for observation: LocationSnapshot) async throws -> HomeFireProjectionRecord? { nil }
 
     func day1Risk(for context: LocationContext, newlyAcceptedSource: SpcMapSourceIdentity?) async -> HomeDay1RiskQuery {
         .unsupported
@@ -749,11 +763,61 @@ actor HomeProjectionStore {
         return record
     }
 
-    func commitCore(fireAssessment: FirePointAssessment) async {
-        // #978 will fence and persist this candidate. Compatibility writes still use the existing core commit.
+    func commitFire(
+        _ commit: HomeFireProjectionCommit, now: @Sendable () -> Date = Date.init
+    ) async throws -> HomeFireProjectionRecord? {
+        let assessment = commit.assessment
         #if DEBUG
-        await HomeFireAssessmentDelivery.observer?(fireAssessment)
+        await HomeFireAssessmentDelivery.observer?(assessment)
         #endif
+        guard modelContainer.schema.entities.contains(where: { $0.name == "HomeFireProjection" }),
+              let h3Cell = assessment.observation.h3Cell else { return nil }
+
+        return try SpcMapBatchPersistenceRepo.fireCommitLock.withLock {
+            let context = ModelContext(modelContainer)
+            context.autosaveEnabled = false
+            guard let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context),
+                  source.id == assessment.revision else { return nil }
+
+            func save(ifLatest latest: LocationSnapshot?) throws -> HomeFireProjectionRecord? {
+                if let latest, latest.timestamp >= assessment.observation.timestamp,
+                   !latest.hasSameObservation(as: assessment.observation) { return nil }
+
+                try Task.checkCancellation()
+                let previous = try context.fetch(FetchDescriptor<HomeFireProjection>())
+                guard !previous.contains(where: { $0.record.observation.timestamp > assessment.observation.timestamp })
+                else { return nil }
+                for prior in previous { context.delete(prior) }
+                let projection = HomeFireProjection(
+                    assessment: assessment, h3Cell: h3Cell, acceptingRevision: commit.acceptingRevision
+                )
+                context.insert(projection)
+                let savedAt = now()
+                guard assessment.evaluatedAt <= savedAt, savedAt < commit.observationExpiresAt,
+                      source.isEffective(at: savedAt, acceptingRevision: commit.acceptingRevision),
+                      BackgroundRefreshExecutionContext.current.map({
+                          ContinuousClock().now < $0.budget.workDeadline
+                      }) ?? true else { return nil }
+                try Task.checkCancellation()
+                try saveProjection(named: "Fire Projection Save", in: context)
+                return projection.record
+            }
+
+            if let authority = commit.observationAuthority {
+                return try authority.withLatest { try save(ifLatest: $0) }
+            }
+            return try save(ifLatest: nil)
+        }
+    }
+
+    func currentFireProjection(for observation: LocationSnapshot) async throws -> HomeFireProjectionRecord? {
+        try SpcMapBatchPersistenceRepo.fireCommitLock.withLock {
+            let context = ModelContext(modelContainer)
+            let projections = try context.fetch(FetchDescriptor<HomeFireProjection>())
+            guard projections.count == 1, let record = projections.first?.record else { return nil }
+            let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: context)
+            return record.applies(to: observation, source: source, at: .now) ? record : nil
+        }
     }
 
     func commitCore(
@@ -1164,7 +1228,8 @@ actor HomeProjectionStore {
         return projection
     }
 
-    private func saveProjection(named name: StaticString) throws {
+    private func saveProjection(named name: StaticString, in context: ModelContext? = nil) throws {
+        let context = context ?? modelContext
         let interval = performanceSignposter.beginInterval(name)
         defer { performanceSignposter.endInterval(name, interval) }
         do {
@@ -1174,10 +1239,10 @@ actor HomeProjectionStore {
                 throw HomeProjectionStoreTestingError.injectedSaveFailure
             }
 #endif
-            try modelContext.save()
+            try context.save()
             recordSave()
         } catch {
-            modelContext.rollback()
+            context.rollback()
             throw error
         }
     }
