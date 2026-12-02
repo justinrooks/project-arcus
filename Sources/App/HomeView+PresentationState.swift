@@ -13,7 +13,7 @@ extension HomeView {
         let stormRisk: StormRiskLevel?
         let severeRisk: SevereWeatherThreat?
         let fireRisk: FireRiskLevel?
-        let hasCurrentPointFireRisk: Bool
+        let hasAcceptedLocation: Bool
         let weather: SummaryWeather?
         let airQuality: AirQualityCurrentResponse?
         let mesos: [MdDTO]
@@ -44,21 +44,18 @@ extension HomeView {
             stormSetupRefreshKey: LocationContext.RefreshKey?,
             isUITestStaticMode: Bool,
             now: Date,
+            acceptedLocation: LocationSnapshot? = nil,
             fire: HomeVisibleRevision.Fire = .legacy
         ) {
-            let firePoint: LocationSnapshot?
-            if case .point(let assessment?) = fire, assessment.risk != nil {
-                firePoint = assessment.observation
-            } else {
-                firePoint = nil
+            func appliesToAcceptedLocation(_ h3Cell: Int64) -> Bool {
+                acceptedLocation?.h3Cell.map { $0 == h3Cell } ?? true
             }
-            // A point-only commit can arrive before regional context. Keep cached regional
-            // data in its own scope until selection catches up to the new cell.
+            // Movement is known before regional context finishes resolving.
             let visibleRevision = visibleRevision.flatMap { revision in
-                firePoint.map { $0.h3Cell == revision.core.h3Cell } == false ? nil : revision
+                appliesToAcceptedLocation(revision.core.h3Cell) ? revision : nil
             }
             let currentContext = currentContext.flatMap { context in
-                firePoint.map { $0.h3Cell == context.h3Cell } == false ? nil : context
+                appliesToAcceptedLocation(context.h3Cell) ? context : nil
             }
             let projection = visibleRevision?.core
             let currentRefreshKey = currentContext?.refreshKey
@@ -74,23 +71,26 @@ extension HomeView {
             )
 
             self.projection = projection
-            var displaySnapshot = projection?.locationSnapshot
-            if let firePoint, firePoint.timestamp > (projection?.locationTimestamp ?? .distantPast) {
-                displaySnapshot = firePoint
-            }
-            if var accepted = displaySnapshot, let observed = currentContext?.snapshot,
-               accepted.h3Cell == observed.h3Cell, accepted.timestamp == observed.timestamp,
-               accepted.coordinates.latitude == observed.coordinates.latitude,
-               accepted.coordinates.longitude == observed.coordinates.longitude,
-               observed.placemarkSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-                accepted.placemarkSummary = observed.placemarkSummary
-                displaySnapshot = accepted
-            }
-            self.locationSnapshot = displaySnapshot ?? (isUITestStaticMode ? pipelineSnap : nil)
+            self.hasAcceptedLocation = acceptedLocation != nil
             let acceptedDisplay = visibleRevision?.locationDisplay ?? projection
             let acceptedName = acceptedDisplay?.placemarkSummary
-            if let firePoint, firePoint.timestamp > (acceptedDisplay?.locationTimestamp ?? .distantPast) {
-                locationDisplayName = displaySnapshot?.placemarkSummary ?? "Current location"
+            var displaySnapshot = acceptedLocation ?? projection?.locationSnapshot
+            if let point = displaySnapshot {
+                let displayCandidates = [currentContext?.snapshot, acceptedDisplay?.locationSnapshot]
+                let matchingName = displayCandidates.compactMap { candidate -> String? in
+                    guard let candidate, point.h3Cell == candidate.h3Cell, point.timestamp == candidate.timestamp,
+                          point.coordinates.latitude == candidate.coordinates.latitude,
+                          point.coordinates.longitude == candidate.coordinates.longitude,
+                          let name = candidate.placemarkSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !name.isEmpty else { return nil }
+                    return name
+                }.first
+                if let matchingName { displaySnapshot?.placemarkSummary = matchingName }
+            }
+            self.locationSnapshot = displaySnapshot ?? (isUITestStaticMode ? pipelineSnap : nil)
+            if acceptedLocation != nil {
+                let name = displaySnapshot?.placemarkSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+                locationDisplayName = name?.isEmpty == false ? name : "Current location"
             } else if let projection, let currentContext,
                HomeProjection.projectionKey(for: currentContext) == projection.projectionKey,
                currentContext.snapshot.timestamp >= (visibleRevision?.locationDisplay?.locationTimestamp ?? projection.locationTimestamp) {
@@ -109,10 +109,8 @@ extension HomeView {
             switch fire {
             case .legacy:
                 self.fireRisk = visibleRevision?.fireRisk ?? (isUITestStaticMode ? pipelineFireRisk : nil)
-                self.hasCurrentPointFireRisk = false
             case .point(let assessment):
                 self.fireRisk = assessment?.risk
-                self.hasCurrentPointFireRisk = assessment?.risk != nil
             }
             self.weather = visibleRevision?.weather ?? (isUITestStaticMode ? pipelineWeather : nil)
             self.airQuality = visibleRevision?.airQuality ?? (isUITestStaticMode ? pipelineAirQuality : nil)
@@ -134,7 +132,9 @@ extension HomeView {
             self.locationTimeZone = HomeView.resolveLocationTimeZone(
                 selectedProjection: projection,
                 currentContext: currentContext,
-                newestStartupProjection: newestStartupProjection
+                newestStartupProjection: newestStartupProjection.flatMap {
+                    appliesToAcceptedLocation($0.h3Cell) ? $0 : nil
+                }
             )
             self.isCurrentContextResolvedInPipeline = isResolved
             self.isCurrentContextCommittedAlertSnapshot = currentAlertsAreCommitted

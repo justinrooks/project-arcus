@@ -79,6 +79,7 @@ struct HomeView: View {
         let point = locationSession.acceptedCurrentPoint(at: now)
         let fireSource = acceptedFireSources.count == 1 ? acceptedFireSources.first : nil
         let usesLegacyFire = isUITestStaticMode || isPreviewMode
+        let acceptedLocation = usesLegacyFire ? nil : locationSession.acceptedLocationForPresentation
         let fire = usesLegacyFire ? .legacy : HomeVisibleRevision.Fire.current(
             fireProjections.count == 1 ? fireProjections.first?.record : nil,
             point: point, source: fireSource, at: now
@@ -89,7 +90,7 @@ struct HomeView: View {
             .min()
         return HomeProjectionObservation(
             projectionKey: currentProjectionKey,
-            acceptedPointH3Cell: point?.h3Cell,
+            acceptedPointH3Cell: acceptedLocation?.h3Cell ?? point?.h3Cell,
             allowsLegacyFirePromotion: usesLegacyFire
         ) { visibleRevision, startup in
             let presentation = Self.presentationSnapshot(
@@ -99,6 +100,7 @@ struct HomeView: View {
                 currentContext: locationSession.currentContext,
                 pipeline: refreshPipeline,
                 isUITestStaticMode: isUITestStaticMode,
+                acceptedLocation: acceptedLocation,
                 fire: fire
             )
             let readinessState = readinessState(presentation: presentation)
@@ -161,6 +163,7 @@ struct HomeView: View {
         currentContext: LocationContext?,
         pipeline: HomeRefreshPipeline,
         isUITestStaticMode: Bool,
+        acceptedLocation: LocationSnapshot? = nil,
         fire: HomeVisibleRevision.Fire = .legacy
     ) -> HomePresentationSnapshot {
         // Production presents accepted revisions; avoid observing discarded static-test payloads.
@@ -183,6 +186,7 @@ struct HomeView: View {
             stormSetupRefreshKey: isUITestStaticMode ? pipeline.stormSetupRefreshKey : nil,
             isUITestStaticMode: isUITestStaticMode,
             now: now,
+            acceptedLocation: acceptedLocation,
             fire: fire
         )
     }
@@ -302,7 +306,7 @@ struct HomeView: View {
             stormRisk: presentation.stormRisk,
             severeRisk: presentation.severeRisk,
             fireRisk: presentation.fireRisk,
-            hasCurrentPointFireRisk: presentation.hasCurrentPointFireRisk
+            hasAcceptedLocation: presentation.hasAcceptedLocation
         )
     }
 

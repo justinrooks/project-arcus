@@ -3665,13 +3665,12 @@ struct HomeRefreshPipelineTests {
 
     @Test("foreground activation assesses missing Fire with fresh SPC feeds",
           arguments: [(HTTPResponse.Source.live, false), (.cacheRevalidated304, false),
-                      (.localCache, false), (.cacheFallback, false), (.live, true)])
-    func foregroundActivationAssessesFireAtNewScope(scenario: (HTTPResponse.Source, Bool)) async throws {
+                      (.localCache, false), (.cacheFallback, false), (.live, true)], [false, true])
+    func foregroundActivationAssessesFireAtNewScope(
+        scenario: (HTTPResponse.Source, Bool), usesGuardedFire: Bool
+    ) async throws {
         let (transport, defersDay1) = scenario
-        let container = try TestStore.container(
-            for: [HomeProjection.self, ConvectiveOutlook.self, MD.self, Watch.self,
-                  StormRisk.self, SevereRisk.self, FireRisk.self, SPCAcceptedDay1Convective.self, SPCAcceptedFire.self]
-        )
+        let container = try fireAssessmentContainer()
         let directory = try makeFeedStateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let feed = FeedStateStore(directoryURL: directory)
@@ -3690,13 +3689,17 @@ struct HomeRefreshPipelineTests {
         }
         let store = HomeProjectionStore(modelContainer: container)
         let alerts = FakeAlertProvider(activeAlerts: [])
-        let origin = makeContext(latitude: 38, longitude: -104.5)
-        let destination = makeContext(latitude: 38.02, longitude: -104.5, h3Cell: 654_321)
+        let capturedAt = Date().timeIntervalSince1970 - 3
+        let origin = makeContext(latitude: 38, longitude: -104.5, timestamp: capturedAt)
+        let destination = makeContext(
+            latitude: 38.02, longitude: -104.5, h3Cell: 654_321, timestamp: capturedAt + 1
+        )
         let locationGate = AsyncGate()
         let location = FakeLocationSession(currentContext: origin, preparedContext: destination, prepareGate: locationGate)
         let logger = Logger(subsystem: "SkyAwareTests", category: "HomeRefreshPipelineTests")
         let seed = await providers.effective.syncMapProductsOutcome()
         try #require(seed.isFullyAccepted)
+        let seedSource = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container))
         _ = try await store.updateSlowProducts(
             stormRisk: .allClear, severeRisk: .allClear, fireRisk: .clear,
             convectiveSource: seed.convectiveSource, fireSource: seed.fireSource, for: origin, loadedAt: .now
@@ -3729,12 +3732,14 @@ struct HomeRefreshPipelineTests {
             ),
             projectionStore: store,
             feedStateStore: feed,
-            widgetSnapshotRefresher: nil
+            widgetSnapshotRefresher: nil,
+            fireRiskRepo: usesGuardedFire ? FireRiskRepo(modelContainer: container) : nil
         ))
         try #require(await store.projection(for: origin)?.fireRisk == .clear)
         let accepted = try #require(await feed.record(for: "spc.map.fire"))
         let acceptedConvective = try #require(await feed.record(for: "spc.map.convective"))
         try #require(await store.projection(for: destination)?.fireRisk == nil)
+        #expect(try await store.currentFireProjection(for: destination.snapshot) == nil)
 
         let pipeline = HomeRefreshPipeline()
         let environment = HomeRefreshPipeline.Environment(
@@ -3744,6 +3749,9 @@ struct HomeRefreshPipelineTests {
         await pipeline.handleScenePhaseChange(.active, environment: environment)
         let started = await waitUntil { !location.prepareCalls.isEmpty }
         location.currentContext = destination
+        if usesGuardedFire {
+            location.fireObservationAuthority = LocationObservationAuthority(destination.snapshot)
+        }
         await pipeline.handleContextRefreshKeyChange(destination.refreshKey, scenePhase: .active, environment: environment)
         await locationGate.open()
         try #require(started)
@@ -3752,21 +3760,41 @@ struct HomeRefreshPipelineTests {
 
         let projection = try #require(await store.projection(for: destination))
         let visible = HomeVisibleRevision.derive(
-            previous: previousVisible, observed: projection, projectionKey: HomeProjection.projectionKey(for: destination)
+            previous: previousVisible, observed: projection, projectionKey: HomeProjection.projectionKey(for: destination),
+            allowsLegacyFirePromotion: !usesGuardedFire
+        )
+        let read = ModelContext(container)
+        let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: read)
+        let committedFire = try read.fetch(FetchDescriptor<HomeFireProjection>()).first?.record
+        if usesGuardedFire && transport.isNetworkBacked {
+            #expect(committedFire?.risk == .clear)
+            #expect(committedFire?.observation.hasSameObservation(as: destination.snapshot) == true)
+            #expect(committedFire?.revision == source?.id)
+            #expect(source?.id != seedSource?.id)
+        } else {
+            #expect(committedFire == nil)
+            if !transport.isNetworkBacked { #expect(source?.id == seedSource?.id) }
+        }
+        let fire = usesGuardedFire ? HomeVisibleRevision.Fire.current(
+            committedFire, point: destination.snapshot, source: source, at: .now
+        ) : .legacy
+        let today = HomeView.presentationSnapshot(
+            now: .now, visibleRevision: visible, startupProjection: projection, currentContext: destination,
+            pipeline: pipeline, isUITestStaticMode: false, acceptedLocation: destination.snapshot, fire: fire
         )
         #expect(projection.stormRisk == .allClear)
         #expect(projection.severeRisk == .allClear)
         #expect(pipeline.lastResolvedLocationScopedRefreshKey == destination.refreshKey)
         let hero = SummaryAwarenessPrimaryState.resolve(
-            stormRisk: visible?.stormRisk, severeRisk: visible?.severeRisk, fireRisk: visible?.fireRisk,
-            alerts: [], todayContentState: .current, isStormRiskResolving: false,
+            stormRisk: today.stormRisk, severeRisk: today.severeRisk, fireRisk: today.fireRisk,
+            alerts: today.alerts, todayContentState: .current, isStormRiskResolving: false,
             isSevereRiskResolving: false, isFireRiskResolving: false, isOffline: false
         )
 
         let after = try #require(await feed.record(for: "spc.map.fire"))
         if transport.isNetworkBacked {
             #expect(projection.fireRisk == .clear)
-            #expect(visible?.fireRisk == .clear)
+            #expect(today.fireRisk == .clear)
             #expect(hero == .quiet)
             #expect(after.generation == accepted.generation + 1)
             if defersDay1 {
@@ -3782,13 +3810,14 @@ struct HomeRefreshPipelineTests {
             }
         } else {
             #expect(projection.fireRisk == nil)
-            #expect(visible?.fireRisk == nil)
+            #expect(today.fireRisk == nil)
             #expect(hero == .unavailable)
             #expect(after.generation == accepted.generation)
             #expect(after.lastCanonicalAcceptanceAt == accepted.lastCanonicalAcceptanceAt)
             #expect(after.lastFailure != nil)
             _ = try await executor.run(plan: .init(request: .init(trigger: .foregroundActivate, locationContext: destination)))
             #expect(try await store.projection(for: destination)?.fireRisk == nil)
+            #expect(try await store.currentFireProjection(for: destination.snapshot) == nil)
         }
     }
 
@@ -4312,6 +4341,9 @@ struct HomeRefreshPipelineTests {
             await location.fireObservation(fallback: fallback.snapshot, allowsScheduledReuse: scheduled,
                                            requiresAlwaysAuthorization: always)
         }
+        location.currentSnapshot = fallback.snapshot
+        #expect(location.acceptedCurrentPoint(at: clock.now) == nil)
+        #expect(location.acceptedLocationForPresentation?.hasSameObservation(as: fallback.snapshot) == true)
         #expect(await observation(scheduled: false) == nil)
         #expect(await observation(scheduled: true) == fallback.snapshot)
         #expect(await observation(scheduled: true, always: true) == nil)
@@ -4330,6 +4362,7 @@ struct HomeRefreshPipelineTests {
         latest = fallback.snapshot
         location.accuracyAuthorization = .reducedAccuracy
         #expect(await observation(scheduled: true) == nil)
+        #expect(location.acceptedLocationForPresentation == nil)
         location.accuracyAuthorization = .fullAccuracy
         location.authorizationStatus = .denied
         #expect(await observation(scheduled: true) == nil)
@@ -4484,10 +4517,13 @@ struct HomeRefreshPipelineTests {
         let visible = HomeVisibleRevision.derive(
             previous: nil, observed: stable, projectionKey: stable.projectionKey, allowsLegacyFirePromotion: false
         )
-        func present(_ fire: HomeVisibleRevision.Fire, with context: LocationContext?) -> HomeView.HomePresentationSnapshot {
+        func present(
+            _ fire: HomeVisibleRevision.Fire, with context: LocationContext?, point: LocationSnapshot
+        ) -> HomeView.HomePresentationSnapshot {
             HomeView.presentationSnapshot(
                 now: .now, visibleRevision: context == nil ? nil : visible, startupProjection: stable,
-                currentContext: context, pipeline: HomeRefreshPipeline(), isUITestStaticMode: false, fire: fire
+                currentContext: context, pipeline: HomeRefreshPipeline(), isUITestStaticMode: false,
+                acceptedLocation: point, fire: fire
             )
         }
         let issue = spcTimestamp(now - 3600)
@@ -4510,9 +4546,13 @@ struct HomeRefreshPipelineTests {
             _ = try await coordinator.enqueueAndWait(.init(trigger: .foregroundFireObservation, fireObservation: context.snapshot))
             let clear = try #require(await store.currentFireProjection(for: context.snapshot))
             #expect(clear.risk == .clear)
-            let clearPresentation = try present(reduce(container, at: context.snapshot, time: .now), with: context)
+            let clearPresentation = try present(
+                reduce(container, at: context.snapshot, time: .now), with: context, point: context.snapshot
+            )
             #expect(clearPresentation.fireRisk == .clear)
-            let coldClear = try present(reduce(reopen(), at: context.snapshot, time: .now), with: context)
+            let coldClear = try present(
+                reduce(reopen(), at: context.snapshot, time: .now), with: context, point: context.snapshot
+            )
             #expect(coldClear.fireRisk == clearPresentation.fireRisk)
 
             _ = try await maps.commitAcceptedFireBatch(
@@ -4522,7 +4562,9 @@ struct HomeRefreshPipelineTests {
             _ = try await coordinator.enqueueAndWait(.init(trigger: .foregroundFireObservation, fireObservation: context.snapshot))
             let critical = try #require(await store.currentFireProjection(for: context.snapshot))
             #expect(critical.risk == .critical)
-            let criticalPresentation = try present(reduce(container, at: context.snapshot, time: .now), with: context)
+            let criticalPresentation = try present(
+                reduce(container, at: context.snapshot, time: .now), with: context, point: context.snapshot
+            )
             #expect(criticalPresentation.fireRisk == .critical)
             #expect(criticalPresentation.stormRisk == clearPresentation.stormRisk)
             #expect(criticalPresentation.severeRisk == clearPresentation.severeRisk)
@@ -4536,10 +4578,17 @@ struct HomeRefreshPipelineTests {
             #expect(moved.observation.hasSameObservation(as: crossed.snapshot))
             #expect(try reduce(container, at: context.snapshot, time: .now) == .point(nil))
             #expect(try reduce(container, at: crossed.snapshot, time: .now) == .point(moved))
-            let pendingContext = present(.point(moved), with: context)
+            let pendingContext = present(.point(moved), with: context, point: crossed.snapshot)
             #expect(pendingContext.locationSnapshot?.hasSameObservation(as: crossed.snapshot) == true)
             #expect(pendingContext.fireRisk == .critical)
             #expect(pendingContext.weather == nil)
+            let expiredFire = try reduce(container, at: crossed.snapshot, time: now + 3600)
+            let pendingAfterExpiry = present(expiredFire, with: context, point: crossed.snapshot)
+            #expect(pendingAfterExpiry.fireRisk == nil)
+            #expect(pendingAfterExpiry.locationSnapshot?.hasSameObservation(as: crossed.snapshot) == true)
+            #expect(pendingAfterExpiry.locationDisplayName == pendingContext.locationDisplayName)
+            #expect(pendingAfterExpiry.projection == nil)
+            #expect(pendingAfterExpiry.weather == nil)
             #expect(try await store.projection(for: context) == stable)
             #expect(await spc.syncMapProductsCount() == 0)
 
@@ -4556,13 +4605,13 @@ struct HomeRefreshPipelineTests {
         }
         let cold = try reopen()
         #expect(try reduce(cold, at: crossed.snapshot, time: .now) == .point(committed))
-        let hydrated = try present(reduce(cold, at: crossed.snapshot, time: .now), with: nil)
+        let hydrated = try present(reduce(cold, at: crossed.snapshot, time: .now), with: nil, point: crossed.snapshot)
         #expect(hydrated.fireRisk == .critical)
         #expect(hydrated.locationSnapshot?.hasSameObservation(as: crossed.snapshot) == true)
         #expect(HomeView.readinessState(
             startupState: .failed("context-resolution"), hasContext: false, hasResolvedLocalData: false,
             stormRisk: hydrated.stormRisk, severeRisk: hydrated.severeRisk, fireRisk: hydrated.fireRisk,
-            hasCurrentPointFireRisk: hydrated.hasCurrentPointFireRisk
+            hasAcceptedLocation: hydrated.hasAcceptedLocation
         ) == .loadingLocalData)
         #expect(try reduce(cold, at: crossed.snapshot, time: now + 3600) == .point(nil))
         #expect(try await HomeProjectionStore(modelContainer: cold).projection(for: context) == stable)
@@ -7168,6 +7217,7 @@ private final class FakeLocationSession: HomeLocationContextPreparing, HomeConte
 
     var currentContext: LocationContext?
     var latestFireObservation: LocationSnapshot?
+    var fireObservationAuthority: LocationObservationAuthority?
 
     var fireObservationGate: AsyncGate?
     private(set) var fireObservationReadCount = 0
