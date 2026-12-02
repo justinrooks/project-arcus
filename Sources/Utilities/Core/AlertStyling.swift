@@ -70,23 +70,36 @@ enum WarningPolygonKind: Int, Sendable {
     }
 }
 
-// TODO: There's likely a better place for this than its own file. Move it when we figure it out.
-func styleForType(_ type: AlertType, _ watchType: String?) -> (String, Color) {
+func styleForType(_ type: AlertType, _ eventTitle: String?) -> (String, Color) {
     switch type {
     case .watch:
-        if let watchType {
-            switch watchType {
-            case "Tornado Watch": return ("tornado", .tornadoRed)
-            case "Tornado Warning": return ("tornado", .tornadoRed)
-            case "Severe Thunderstorm Watch": return ("cloud.bolt.fill", .severeTstormWarn)
-            case "Severe Thunderstorm Warning": return ("cloud.bolt.fill", .severeTstormWarn)
-            case "Flash Flood Warning": return ("flood.fill", .hailBlue) // TODO: Create a flood color
-            default: return ("exclamationmark.triangle", .red)
-            }
-        } else {
+        let event = eventTitle?.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        switch event {
+        case "tornado watch", "tornado warning":
+            return ("tornado", .tornadoRed)
+        case "severe thunderstorm watch", "severe thunderstorm warning":
+            return ("cloud.bolt.fill", .severeTstormWarn)
+        case "flash flood warning":
+            return ("water.waves", .hailBlue)
+        case "flash flood watch", "flood warning", "flood watch":
+            return ("water.waves", .floodBlue)
+        case "blizzard warning", "snow squall warning", "winter storm warning", "ice storm warning",
+             "lake effect snow warning", "winter storm watch":
+            return ("cloud.snow.fill", .blue)
+        case "extreme wind warning", "high wind warning", "high wind watch":
+            return ("wind", .windTeal)
+        case "fire warning", "red flag warning", "fire weather watch":
+            return ("flame.fill", .fireWeather)
+        case "blowing dust warning", "dust storm warning":
+            return ("sun.dust.fill", .brown)
+        case "ashfall warning", "earthquake warning", "volcano warning", "nuclear power plant warning":
+            // Use a general hazard symbol where a weather glyph would misidentify the event.
+            return ("exclamationmark.triangle", .red)
+        default:
             return ("exclamationmark.triangle", .red)
         }
-    case .mesoscale: return ("waveform.path.ecg.magnifyingglass", .mesoPurple)
+    case .mesoscale:
+        return ("waveform.path.ecg.magnifyingglass", .mesoPurple)
     }
 }
 

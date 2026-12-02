@@ -5,25 +5,60 @@ import UIKit
 
 @Suite("Alert styling")
 struct AlertStylingTests {
-    @Test("Uses tornado styling for tornado warnings")
-    func stylesTornadoWarning() {
-        let style = styleForType(.watch, "Tornado Warning")
+    private static let supportedEvents: [(String, String, Color)] = [
+        ("Tornado Warning", "tornado", Color.tornadoRed),
+        ("Tornado Watch", "tornado", Color.tornadoRed),
+        ("Severe Thunderstorm Warning", "cloud.bolt.fill", Color.severeTstormWarn),
+        ("Severe Thunderstorm Watch", "cloud.bolt.fill", Color.severeTstormWarn),
+        ("Flash Flood Warning", "water.waves", Color.hailBlue),
+        ("Flash Flood Watch", "water.waves", Color.floodBlue),
+        ("Flood Warning", "water.waves", Color.floodBlue),
+        ("Flood Watch", "water.waves", Color.floodBlue),
+        ("Blizzard Warning", "cloud.snow.fill", Color.blue),
+        ("Snow Squall Warning", "cloud.snow.fill", Color.blue),
+        ("Winter Storm Warning", "cloud.snow.fill", Color.blue),
+        ("Ice Storm Warning", "cloud.snow.fill", Color.blue),
+        ("Lake Effect Snow Warning", "cloud.snow.fill", Color.blue),
+        ("Winter Storm Watch", "cloud.snow.fill", Color.blue),
+        ("Extreme Wind Warning", "wind", Color.windTeal),
+        ("High Wind Warning", "wind", Color.windTeal),
+        ("High Wind Watch", "wind", Color.windTeal),
+        ("Fire Warning", "flame.fill", Color.fireWeather),
+        ("Red Flag Warning", "flame.fill", Color.fireWeather),
+        ("Fire Weather Watch", "flame.fill", Color.fireWeather),
+        ("Blowing Dust Warning", "sun.dust.fill", Color.brown),
+        ("Dust Storm Warning", "sun.dust.fill", Color.brown),
+        ("Ashfall Warning", "exclamationmark.triangle", Color.red),
+        ("Earthquake Warning", "exclamationmark.triangle", Color.red),
+        ("Volcano Warning", "exclamationmark.triangle", Color.red),
+        ("Nuclear Power Plant Warning", "exclamationmark.triangle", Color.red),
+    ]
 
-        #expect(style.0 == "tornado")
+    @Test("Supported NWS alerts use their intended symbol and accent", arguments: supportedEvents)
+    func stylesSupportedEvent(title: String, symbol: String, accent: Color) {
+        let normalizedVariant = "  \(title.uppercased().replacingOccurrences(of: " ", with: "  "))\n"
+        for event in [title, normalizedVariant] {
+            let style = styleForType(.watch, event)
+            #expect(style.0 == symbol)
+            #expect(style.1 == accent)
+            #expect(UIImage(systemName: style.0) != nil)
+        }
     }
 
-    @Test("Uses severe thunderstorm styling for severe thunderstorm warnings")
-    func stylesSevereThunderstormWarning() {
-        let style = styleForType(.watch, "Severe Thunderstorm Warning")
-
-        #expect(style.0 == "cloud.bolt.fill")
+    @Test("Unrecognized and unclassified events retain the generic alert style", arguments: [
+        "Unknown Warning", "Unknown Watch", "Winter Weather Advisory", "Flood Statement", "", nil
+    ] as [String?])
+    func stylesFallback(title: String?) {
+        let style = styleForType(.watch, title)
+        #expect(style.0 == "exclamationmark.triangle")
+        #expect(style.1 == .red)
     }
 
-    @Test("Uses flood styling for flash flood warnings")
-    func stylesFlashFloodWarning() {
-        let style = styleForType(.watch, "Flash Flood Warning")
-
-        #expect(style.0 == "flood.fill")
+    @Test("Mesoscale styling is independent of the supplied title")
+    func stylesMesoscale() {
+        let style = styleForType(.mesoscale, "Winter Storm Warning")
+        #expect(style.0 == "waveform.path.ecg.magnifyingglass")
+        #expect(style.1 == .mesoPurple)
     }
 
     @Test("Warning polygon styling uses tornado red")
