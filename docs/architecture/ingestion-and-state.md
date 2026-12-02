@@ -104,6 +104,25 @@ Distinguish authoritative empty from unavailable, invalid, skipped, expired, can
 
 Transport fallback does not establish a new accepted projection or freshness by itself. Individual repositories may have bounded merge/reconciliation behavior for cached inputs; do not infer identical mutation semantics across every provider. Source provenance and admission timing are separate from domain validity.
 
+### Forecast assessment ownership
+
+The [point-assessment contract](location-and-lifecycle.md#point-assessment-contract) governs location applicability. Shared ingestion coordinates admission, coalescing and execution budgets. Each forecast domain owns its accepted revision. [WSSI](feature-data-contracts.md#wssi-and-winter-impacts) accepts each product/day slot independently. [SPC Day 1](#accepted-day-1-revision-and-local-assessment) accepts categorical, hail, wind and tornado geometry as one revision and produces two local outputs, Storm Risk and Severe Risk. Fire accepts independently of the convective batch.
+
+| Event | Authority |
+| --- | --- |
+| Location capture | The accepted observation carries the coordinates and capture time used to identify and order location evidence. |
+| Source validity | The product's source window determines when the forecast applies. Issuance identifies the forecast cycle. |
+| Source acceptance | The domain store validates and commits source evidence. Its acceptance time records when the app accepted the revision and stays fixed when retained data is evaluated again. |
+| Local evaluation | The domain evaluator applies eligible accepted evidence to the observation's coordinates and the evaluation time. |
+| Projection commit | For Home-backed outputs, the projection store owns the durable location projection. An acknowledgement identifies the committed state available to downstream consumers. WSSI reads accepted slot snapshots and evaluates them directly. |
+| Local publication | The ingestion and presentation paths expose applicable results to their consumers. The time a result becomes visible or a derived snapshot is written is distinct from location capture, the source window and source acceptance. See [Widgets](feature-data-contracts.md#widgets) and [accepted awareness](feature-data-contracts.md#app-intents-and-accepted-awareness). |
+
+### Fire point-assessment pilot
+
+Fire is the first pilot for reassessing retained forecast geometry on accepted movement, forecast changes and relaunch. Its independent acceptance lets Fire update while Day 1 convective risk retains its own revision. This preserves usable data when one domain fails and requires each domain to carry its own applicability proof through local evaluation, commit and publication. Existing ingestion continues to coordinate acquisition.
+
+Today’s Fire recovery in [#972](https://github.com/justinrooks/project-arcus/pull/972) requests network-backed revalidation on automatic foreground refresh when the resolved Today projection lacks Fire. Newly accepted Fire can update Today while an effective Day 1 revision is retained. The [current Fire point query](../../Sources/Repos/FireRiskRepo.swift) returns a risk level from active rows. The pilot adds durable revision and coverage evidence so a retained Fire assessment can distinguish confirmed clear from unavailable evidence. The planned commit and publication checks bind the result to the latest accepted observation, applicable Fire revision and evaluation time. Movement within a single Home projection key can then update Fire from retained geometry without acquiring a new forecast.
+
 ## Domain persistence
 
 ### SPC map products
