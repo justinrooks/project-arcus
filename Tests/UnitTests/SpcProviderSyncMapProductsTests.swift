@@ -109,9 +109,11 @@ struct SpcProviderSyncMapProductsTests {
         let feedState = FeedStateStore(directoryURL: directory)
         let fire = makeFireData(issue: "202611240055", valid: "202611240100", expire: "202611241200")
         let batch = makeCoherentBatch(categoricalFeatures: [], fireData: fire)
-        func provider(gate: OutlookSyncGate? = nil) -> SpcProvider {
-            makeSpcProviderForMapSyncTests(
-                container: container, client: ScriptedMapSyncClient(geoJsonByProduct: batch, fireGate: gate),
+        func provider(gate: OutlookSyncGate? = nil, fireData: Data? = nil) -> SpcProvider {
+            var products = batch
+            products[.fireRH] = fireData ?? fire
+            return makeSpcProviderForMapSyncTests(
+                container: container, client: ScriptedMapSyncClient(geoJsonByProduct: products, fireGate: gate),
                 feedStateStore: feedState
             )
         }
@@ -146,6 +148,15 @@ struct SpcProviderSyncMapProductsTests {
         #expect(expired.convective == .accepted)
         #expect(expired.fire == .rejected)
         #expect(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container))?.id == marker.id)
+
+        let next = makeNoAreaData(issue: "202611241200", valid: "202611241200", expire: "202611251200")
+        let nextOutcome = await provider(fireData: next).syncMapProductsOutcome(now: now)
+        #expect(nextOutcome.fire == .accepted)
+        let rolledOver = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container)))
+        #expect(rolledOver.id != marker.id)
+        #expect(rolledOver.valid == expires)
+        #expect(rolledOver.isEffective(at: expires))
+        #expect(rolledOver.geometryRowIDs.isEmpty)
     }
 
     @Test("Fire rejects malformed geometry, older sources and unqualified corrections")
@@ -2541,7 +2552,8 @@ func makeConvectiveMovementProviders(
     now: Date,
     feedStateStore: FeedStateStore,
     coherentUpcoming: Bool,
-    effectiveTransport: HTTPResponse.Source = .live
+    effectiveTransport: HTTPResponse.Source = .live,
+    effectiveFireData: Data = emptyGeoJSONData()
 ) -> (effective: SpcProvider, futureOnly: SpcProvider, valid: Date?) {
     let issued = spcTimestamp(now.addingTimeInterval(-7200))
     let expires = spcTimestamp(now.addingTimeInterval(7200))
@@ -2552,7 +2564,7 @@ func makeConvectiveMovementProviders(
         .hail: emptyGeoJSONData(),
         .wind: emptyGeoJSONData(),
         .tornado: makeTornadoData(issue: issued, valid: issued, expire: expires),
-        .fireRH: emptyGeoJSONData()
+        .fireRH: effectiveFireData
     ]
     let futureHazard = makeTornadoData(issue: incomingIssue, valid: incomingValid, expire: expires)
     let futureOnly: [GeoJSONProduct: Data] = [

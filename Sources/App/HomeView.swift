@@ -90,8 +90,7 @@ struct HomeView: View {
             .min()
         return HomeProjectionObservation(
             projectionKey: currentProjectionKey,
-            acceptedPointH3Cell: acceptedLocation?.h3Cell ?? point?.h3Cell,
-            allowsLegacyFirePromotion: usesLegacyFire
+            acceptedPointH3Cell: acceptedLocation?.h3Cell ?? point?.h3Cell
         ) { visibleRevision, startup in
             let presentation = Self.presentationSnapshot(
                 now: now,
@@ -742,18 +741,15 @@ struct HomeProjectionObservation: View {
 
     private let projectionKey: String?
     private let acceptedPointH3Cell: Int64?
-    private let allowsLegacyFirePromotion: Bool
     private let content: (HomeVisibleRevision?, HomeProjectionRecord?) -> AnyView
 
     init<Content: View>(
         projectionKey: String?,
         acceptedPointH3Cell: Int64? = nil,
-        allowsLegacyFirePromotion: Bool = true,
         @ViewBuilder content: @escaping (HomeVisibleRevision?, HomeProjectionRecord?) -> Content
     ) {
         self.projectionKey = projectionKey
         self.acceptedPointH3Cell = acceptedPointH3Cell
-        self.allowsLegacyFirePromotion = allowsLegacyFirePromotion
         self.content = { revision, startup in
             AnyView(content(revision, startup))
         }
@@ -779,7 +775,6 @@ struct HomeProjectionObservation: View {
             observed: projectionKey == nil ? snapshot.latestObserved : snapshot.current,
             projectionKey: projectionKey ?? snapshot.latestObserved?.projectionKey,
             allowsAlertOnlyPresentation: projectionKey != nil,
-            allowsLegacyFirePromotion: allowsLegacyFirePromotion,
             acceptedPointH3Cell: acceptedPointH3Cell
         )
     }

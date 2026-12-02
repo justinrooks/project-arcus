@@ -51,7 +51,6 @@ struct HomeVisibleRevision: Sendable, Equatable {
         observed: HomeProjectionRecord?,
         projectionKey: String?,
         allowsAlertOnlyPresentation: Bool = true,
-        allowsLegacyFirePromotion: Bool = true,
         acceptedPointH3Cell: Int64? = nil,
         now: Date = .now
     ) -> HomeVisibleRevision? {
@@ -80,15 +79,7 @@ struct HomeVisibleRevision: Sendable, Equatable {
         if let previous = previousCore {
             let newerWeather = observed.lastWeatherLoadAt.map { $0 > (previous.core.lastWeatherLoadAt ?? .distantPast) } ?? false
             let newerRisks = observed.lastSlowProductsLoadAt.map { $0 > (previous.core.lastSlowProductsLoadAt ?? .distantPast) } ?? false
-            // Fire can complete the durable assessment while an effective Day 1 revision is retained.
-            let fillsMissingFire = allowsLegacyFirePromotion && previous.fireRisk == nil && observed.fireRisk != nil
-                && observed.lastSlowProductsLoadAt != nil
-                && observed.lastSlowProductsLoadAt == previous.core.lastSlowProductsLoadAt
-                && observed.convectiveSourceToken != nil
-                && observed.convectiveSourceToken == previous.core.convectiveSourceToken
-                && observed.lastWeatherLoadAt == previous.core.lastWeatherLoadAt
-                && observed.updatedAt > previous.core.updatedAt
-            core = (newerWeather || newerRisks || fillsMissingFire) && observed.updatedAt >= previous.core.updatedAt
+            core = (newerWeather || newerRisks) && observed.updatedAt >= previous.core.updatedAt
                 ? observed : previous.core
         } else {
             core = observed

@@ -502,13 +502,18 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         let isMovementOnly = plan.isLocationBearing && !plan.independentlyOffersFireAcquisition
         let isAutomaticForeground = plan.executionClass == .foreground
             && plan.provenance.contains(.foregroundActivate) && !plan.forcedLanes.contains(.slowProducts)
+        let initialFireObservation: LocationSnapshot?
+        if isMovementOnly || isAutomaticForeground {
+            initialFireObservation = await environment.locationSession.fireObservation(
+                fallback: context?.snapshot, allowsScheduledReuse: plan.isScheduledBackgroundRefresh,
+                requiresAlwaysAuthorization: requiresAlwaysAuthorization
+            )
+        } else {
+            initialFireObservation = nil
+        }
         let retainedFire: FirePointAssessment?
-        if isMovementOnly || isForegroundPrime,
-           let observation = await environment.locationSession.fireObservation(
-               fallback: context?.snapshot, allowsScheduledReuse: plan.isScheduledBackgroundRefresh,
-               requiresAlwaysAuthorization: requiresAlwaysAuthorization
-           ) {
-            retainedFire = try await assessFire(for: observation)
+        if let initialFireObservation {
+            retainedFire = try await assessFire(for: initialFireObservation)
         } else {
             retainedFire = nil
         }
@@ -523,17 +528,12 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             await loadSlowFeedFreshness(now: now)
             let includingFire = !isMovementOnly || retainedFire == nil
             let slowFeedAdmission = slowFeedAdmission(plan: plan, now: now, includingFire: includingFire)
-            if isAutomaticForeground, retainedFire == nil,
-               let context, let store = environment.projectionStore {
+            if isAutomaticForeground, retainedFire == nil, context != nil, environment.fireRiskRepo != nil,
+               let initialFireObservation, let store = environment.projectionStore {
                 do {
-                    // Feed freshness does not certify an assessment for the resolved projection.
-                    if environment.fireRiskRepo != nil {
-                        revalidatingFire = try await store.currentFireProjection(for: context.snapshot) == nil
-                    } else {
-                        revalidatingFire = try await store.projection(for: context)?.fireRisk == nil
-                    }
+                    revalidatingFire = try await store.currentFireProjection(for: initialFireObservation) == nil
                 } catch {
-                    environment.logger.error("Unable to check Fire Risk for the resolved Home projection")
+                    environment.logger.error("Unable to check the committed Fire assessment")
                 }
             }
             if slowFeedAdmission.maps || slowFeedAdmission.outlooks || revalidatingFire {
@@ -604,7 +604,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         )
         let weatherRefresh = weatherAttempt.result
         var slowProductDecision = slowProductPersistenceDecision(
-            plan: plan, mapSyncOutcome: slowFeedSyncOutcome?.map, revalidatingFire: revalidatingFire
+            plan: plan, mapSyncOutcome: slowFeedSyncOutcome?.map
         )
         let day1Query: HomeDay1RiskQuery
         if let context, plan.lanes.contains(.slowProducts), let store = environment.projectionStore {
@@ -638,13 +638,6 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                 readsConvectiveRisk: readsConvectiveRisk
             )
         }
-        if revalidatingFire, case .forecast(_, _, let expires) = slowProductDecision.fireSource, expires <= .now {
-            // The point query can return clear after the accepted forecast has expired.
-            slowProductDecision.updatesFire = false
-            slowProductDecision.reconcilesRejectedDomains = true
-            slowProductDecision.shouldRefreshRiskWidgets = slowProductDecision.readsConvectiveRisk
-                && slowProductDecision.updatesConvective
-        }
         if hotFeedSyncOutcome == .completeLocationScopedAcceptance, snapshot.hasAcceptedMesoCollection == false {
             hotFeedSyncOutcome = .incomplete
             freshness.lastHotFeedSyncAt = nil
@@ -666,7 +659,8 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                 loadedAt: now,
                 slowProductDecision: slowProductDecision,
                 day1Risk: day1Risk,
-                committedFire: slowFeedSyncOutcome?.map?.fire.authorizesProjection == false ? nil : committedFire,
+                committedFire: plan.executionClass == .background
+                    && slowFeedSyncOutcome?.map?.fire.authorizesProjection == false ? nil : committedFire,
                 acceptsHotFeedSnapshot: hotFeedSyncOutcome?.advancesFreshness == true
             )
             await recordHotFeedAttempt(
@@ -1590,8 +1584,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
 
     private func slowProductPersistenceDecision(
         plan: HomeIngestionPlan,
-        mapSyncOutcome: SpcMapSyncOutcome?,
-        revalidatingFire: Bool
+        mapSyncOutcome: SpcMapSyncOutcome?
     ) -> SlowProductPersistenceDecision {
         let shouldUpdateSlowProjection = plan.lanes.contains(.slowProducts)
         guard shouldUpdateSlowProjection else {
@@ -1630,12 +1623,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         }
 
         let updatesConvective = mapSyncOutcome.convective.authorizesProjection
-        let updatesFire = if revalidatingFire {
-            mapSyncOutcome.fire == .accepted && mapSyncOutcome.fireSource != nil
-                && (mapSyncOutcome.fireTransportSource == .live || mapSyncOutcome.fireTransportSource == .revalidated)
-        } else {
-            mapSyncOutcome.fire.authorizesProjection
-        }
+        let updatesFire = mapSyncOutcome.fire.authorizesProjection
         let decision = SlowProductPersistenceDecision(
             updatesConvective: updatesConvective,
             updatesFire: updatesFire,
