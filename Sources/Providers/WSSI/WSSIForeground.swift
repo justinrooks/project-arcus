@@ -158,6 +158,9 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
     private var refreshStatus: WSSIAcceptedAssessment.RefreshStatus = .notAttempted
     private var assessmentGeneration: UInt64 = 0
     private var assessmentObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    private var activityObservers: [UUID: AsyncStream<Bool>.Continuation] = [:]
+    private var publishedActivity = false
+    private var refreshActivity: (id: UUID, preferenceRevision: UInt64?, hasStarted: Bool)?
     private var task: Task<Void, Never>?
     private var isBackgroundRefresh = false
     private var offeredWhileCancelling = false
@@ -185,6 +188,7 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
     func setEnabled(_ value: Bool, preferenceRevision: UInt64? = nil) {
         if let preferenceRevision { appliedPreferenceRevision = preferenceRevision }
         invalidateAssessments()
+        defer { publishActivity() }
         guard enabled != value else { return }
         enabled = value
         admission = UUID()
@@ -200,6 +204,7 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
         if let task {
             if isBackgroundRefresh { task.cancel() }
             offeredWhileCancelling = task.isCancelled
+            publishActivity()
             return
         }
         startRefresh(background: nil)
@@ -218,6 +223,7 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
                         try await waitForBackgroundDeadline(budget.workDeadline)
                         try Task.checkCancellation()
                         refresh.cancel()
+                        await self.publishActivity()
                     } catch {
                         // The refresh or the enclosing BG task finished first.
                     }
@@ -227,6 +233,7 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
             }
         } onCancel: {
             refresh.cancel()
+            Task { await self.publishActivity() }
         }
     }
 
@@ -235,10 +242,19 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
         isBackgroundRefresh = context != nil
         let admitted = admission
         let preferenceRevision = preferenceAdmission?.snapshot().revision
+        let refreshID = UUID()
+        refreshActivity = (refreshID, preferenceRevision, false)
+        let onWorkloadStart: @Sendable () async -> Void = { [weak self] in
+            await self?.workloadDidStart(for: refreshID)
+        }
         let refresh = Task {
             let outcome = await BackgroundRefreshExecutionContext.$current.withValue(context) {
                 await HTTPExecutionMode.$current.withValue(context == nil ? .foreground : .background) {
-                    await sync.refresh(enabled: !Task.isCancelled && preferenceIsCurrent && preferenceRevision == preferenceAdmission?.snapshot().revision)
+                    await sync.refresh(
+                        enabled: !Task.isCancelled && preferenceIsCurrent
+                            && preferenceRevision == preferenceAdmission?.snapshot().revision,
+                        onWorkloadStart: onWorkloadStart
+                    )
                 }
             }
             let withinBudget = context.map { ContinuousClock.now < $0.budget.workDeadline } ?? true
@@ -252,14 +268,54 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
             // Report refresh completion independently of accepted-store commits.
             assessmentDidChange()
             task = nil
+            refreshActivity = nil
             isBackgroundRefresh = false
             if offeredWhileCancelling {
                 offeredWhileCancelling = false
                 offerRefresh()
             }
+            publishActivity()
         }
         task = refresh
+        publishActivity()
         return refresh
+    }
+
+    private func workloadDidStart(for id: UUID) {
+        guard refreshActivity?.id == id else { return }
+        refreshActivity?.hasStarted = true
+        publishActivity()
+    }
+
+    /// A queued replacement becomes active only after the previous workload drains.
+    private var isRefreshActive: Bool {
+        guard let refreshActivity, refreshActivity.hasStarted, task?.isCancelled == false, enabled else { return false }
+        guard let preference = preferenceAdmission?.snapshot() else { return true }
+        return preference.enabled && preference.revision == appliedPreferenceRevision
+            && preference.revision == refreshActivity.preferenceRevision
+    }
+
+    func refreshActivityUpdates() -> AsyncStream<Bool> {
+        publishActivity()
+        let id = UUID()
+        let (stream, continuation) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
+        activityObservers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeActivityObserver(id) }
+        }
+        continuation.yield(publishedActivity)
+        return stream
+    }
+
+    private func removeActivityObserver(_ id: UUID) {
+        activityObservers[id] = nil
+    }
+
+    private func publishActivity() {
+        let active = isRefreshActive
+        guard active != publishedActivity else { return }
+        publishedActivity = active
+        for observer in activityObservers.values { observer.yield(active) }
     }
 
     private func assessmentDidChange() {

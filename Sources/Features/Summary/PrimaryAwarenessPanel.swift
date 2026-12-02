@@ -46,7 +46,7 @@ struct PrimaryAwarenessPanel: View {
             if let winter {
                 WinterImpactsRailButton(
                     projection: winter.projection, winterOwnsHero: primary.source == .winterImpacts,
-                    action: winter.openDetail
+                    refreshActive: winter.refreshActive, action: winter.openDetail
                 )
             }
         }

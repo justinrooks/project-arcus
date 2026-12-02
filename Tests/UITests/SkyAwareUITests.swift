@@ -158,6 +158,7 @@ final class SkyAwareUITests: XCTestCase {
             app.launchEnvironment["UI_TESTS_STATIC_HOME"] = "1"
             app.launchEnvironment["UI_TESTS_WINTER_IMPACTS_DETAIL"] = "1"
             app.launchEnvironment["UI_TESTS_WINTER_IMPACTS_RAIL"] = "1"
+            app.launchEnvironment["UI_TESTS_WINTER_IMPACTS_ACTIVITY"] = "1"
             app.launchEnvironment["UI_TESTS_COLOR_SCHEME"] = appearance
             if appearance == "dark" {
                 app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
@@ -186,7 +187,20 @@ final class SkyAwareUITests: XCTestCase {
                 start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0)
             }
             XCTAssertTrue(rail.isHittable)
-            attachScreenshot(app, named: "winter-impacts-rail-\(appearance)")
+            let activity = app.descendants(matching: .any)
+                .matching(NSPredicate(format: "label == %@", "Refreshing Winter Impacts"))
+            let toggleRefresh = app.buttons["Toggle refresh"]
+            XCTAssertFalse(activity.firstMatch.exists)
+            toggleRefresh.tap()
+            XCTAssertTrue(activity.firstMatch.waitForExistence(timeout: 5))
+            XCTAssertEqual(activity.count, 1)
+            attachScreenshot(app, named: "winter-impacts-rail-active-\(appearance)")
+            toggleRefresh.tap()
+            XCTAssertTrue(activity.firstMatch.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(rail.label.contains("Major"))
+            attachScreenshot(app, named: "winter-impacts-rail-unchanged-\(appearance)")
+            toggleRefresh.tap()
+            XCTAssertTrue(activity.firstMatch.waitForExistence(timeout: 5))
             rail.tap()
 
             XCTAssertTrue(app.navigationBars["Winter Impacts"].waitForExistence(timeout: 5))
@@ -204,6 +218,8 @@ final class SkyAwareUITests: XCTestCase {
             app.navigationBars["Winter Impacts"].buttons.firstMatch.tap()
             XCTAssertTrue(hero.waitForExistence(timeout: 5))
             XCTAssertFalse(rail.exists)
+            XCTAssertFalse(activity.firstMatch.exists)
+            attachScreenshot(app, named: "winter-impacts-rail-hidden-\(appearance)")
             app.terminate()
 
             verifyWinterImpactsHero(appearance: appearance, day: appearance == "light" ? 1 : 2)

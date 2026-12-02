@@ -114,8 +114,9 @@ struct WSSISyncTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: WinterImpactsPreference.enabledKey)
         let gate = SyncGate()
+        let replacement = SyncGate()
         let http = SyncHTTP { _, index in
-            if index == 0 { await gate.suspend() }
+            await (index == 0 ? gate : replacement).suspend()
             return .init(status: 503, headers: [:], data: nil)
         }
         let runtime = WinterImpactsRuntime(
@@ -126,11 +127,21 @@ struct WSSISyncTests {
         let controller = runtime.preference
         await service.offerRefresh()
         await gate.waitUntilSuspended()
+        let activity = await service.refreshActivityUpdates()
+        #expect(await nextUpdate(from: activity) == true)
         controller.setChoice(false)
         controller.setChoice(true)
         await controller.waitForPendingChanges()
+        #expect(await nextUpdate(from: activity) == false)
+        let duringDrain = await service.refreshActivityUpdates()
+        #expect(await nextUpdate(from: duringDrain) == false)
         await gate.release()
+        await replacement.waitUntilSuspended()
+        #expect(await nextUpdate(from: activity) == true)
+        #expect(await nextUpdate(from: duringDrain) == true)
+        await replacement.release()
         await service.waitForRefresh()
+        #expect(await nextUpdate(from: activity) == false)
         #expect(await http.requests.count == 2)
         #expect(await http.peakInFlight == 1)
         #expect(WinterImpactsPreference(defaults: defaults).isEnabled)
@@ -346,6 +357,8 @@ struct WSSISyncTests {
         await request.waitUntilSuspended()
         #expect(await scheduled.recorded)
         #expect(await receivesSignal(from: updates), "The committed slot should publish before cancellation.")
+        let activity = await service.refreshActivityUpdates()
+        #expect(await nextUpdate(from: activity) == true, "A late subscriber sees active partial acquisition.")
 
         switch interruption {
         case .deadline:
@@ -358,6 +371,11 @@ struct WSSISyncTests {
         }
 
         let outcome = await background.value
+        #expect(await nextUpdate(from: activity) == false, "Activity stops even while the transport is draining.")
+        if interruption == .foreground {
+            let duringDrain = await service.refreshActivityUpdates()
+            #expect(await nextUpdate(from: duringDrain) == false, "A queued replacement is still waiting for transport.")
+        }
         #expect(outcome.result == core.result && outcome.didNotify && outcome.feedsChanged == feed)
         let partial = try #require(try await service.assessment(at: time))
         #expect(partial.refreshStatus == .notAttempted)
@@ -367,8 +385,10 @@ struct WSSISyncTests {
         await request.release()
         if interruption != .foreground { await service.offerRefresh() }
         await foregroundManifest.waitUntilSuspended()
+        #expect(await nextUpdate(from: activity) == true, "An obsolete completion leaves foreground work visible.")
         await foregroundManifest.release()
         await service.waitForRefresh()
+        #expect(await nextUpdate(from: activity) == false)
         #expect(await http.requests.map(\.path) == [SyncHTTP.manifestPath] + Array(fixture.paths.prefix(2))
                 + [SyncHTTP.manifestPath, fixture.paths[1]])
         #expect(await http.peakInFlight == 1)
@@ -376,16 +396,20 @@ struct WSSISyncTests {
     }
 
     private func receivesSignal(from stream: AsyncStream<Void>) async -> Bool {
-        await withTaskGroup(of: Bool.self) { group in
+        await nextUpdate(from: stream) != nil
+    }
+
+    private func nextUpdate<Element: Sendable>(from stream: AsyncStream<Element>) async -> Element? {
+        await withTaskGroup(of: Element?.self) { group in
             group.addTask {
                 var events = stream.makeAsyncIterator()
-                return await events.next() != nil
+                return await events.next()
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(5))
-                return false
+                return nil
             }
-            let received = await group.next() ?? false
+            let received = await group.next() ?? nil
             group.cancelAll()
             return received
         }
@@ -473,9 +497,12 @@ struct WSSISyncTests {
                                        at: geometry.revision.validTo) == nil)
         #expect(try await map.geometry(product: .snowAmount, day: 1, revision: UUID(), at: time) == nil)
 
+        let activity = await foreground.refreshActivityUpdates()
+        #expect(await nextUpdate(from: activity) == false)
         await foreground.offerRefresh()
         await gate.waitUntilSuspended()
         await foreground.offerRefresh()
+        #expect(await nextUpdate(from: activity) == true)
         #expect(await http.requests.count == 1)
         location = .init(point: .init(latitude: 10, longitude: 10), h3Cell: 2, observedAt: .distantPast)
         let moved = try #require(try await reader.assessment(at: time))
@@ -483,6 +510,7 @@ struct WSSISyncTests {
         #expect(moved.periods[3].assessment.impact == .noMatchUnknownCoverage)
 
         await foreground.setEnabled(false)
+        #expect(await nextUpdate(from: activity) == false)
         #expect(try await reader.assessment(at: time) == nil)
         #expect(try await map.geometry(product: .snowAmount, day: 1,
                                        revision: fixture.revisions[3], at: time) == nil)
@@ -490,10 +518,12 @@ struct WSSISyncTests {
         await foreground.offerRefresh()
         await gate.release()
         await retry.waitUntilSuspended()
+        #expect(await nextUpdate(from: activity) == true)
         #expect(try await reader.assessment(at: time)?.refreshStatus == .notAttempted)
         await retry.release()
         await foreground.waitForRefresh()
         #expect(await http.peakInFlight == 1)
+        #expect(await nextUpdate(from: activity) == false)
         let failed = try #require(try await reader.assessment(at: time))
         #expect(failed.refreshStatus == .manifestFailed(.httpStatus(503, retryAfterSeconds: 2)))
         let retained = failed.periods[3].assessment
@@ -504,6 +534,9 @@ struct WSSISyncTests {
 
         await foreground.offerRefresh()
         await foreground.waitForRefresh()
+        #expect(await nextUpdate(from: activity) == false, "Unchanged revalidation settles activity.")
+        let afterCompletion = await foreground.refreshActivityUpdates()
+        #expect(await nextUpdate(from: afterCompletion) == false, "Completed activity is not replayed.")
         let recovered = try #require(try await reader.assessment(at: time))
         guard case .reconciled(let slots) = recovered.refreshStatus else {
             Issue.record("Expected a completed reconciliation after manifest revalidation")
