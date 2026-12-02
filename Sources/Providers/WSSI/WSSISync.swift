@@ -62,10 +62,10 @@ actor WSSISync {
         self.store = store
     }
 
-    func refresh(enabled: Bool) async -> Outcome {
+    func refresh(enabled: Bool, onWorkloadStart: (@Sendable () async -> Void)? = nil) async -> Outcome {
         guard enabled else { return .disabled }
         while !Task.isCancelled {
-            if let outcome = await joinOrWaitForWorkload() {
+            if let outcome = await joinOrWaitForWorkload(onWorkloadStart: onWorkloadStart) {
                 return Task.isCancelled ? .cancelled : outcome
             }
         }
@@ -73,7 +73,7 @@ actor WSSISync {
     }
 
     // Nil releases a queued caller to start or join the next workload with its original task locals.
-    private func joinOrWaitForWorkload() async -> Outcome? {
+    private func joinOrWaitForWorkload(onWorkloadStart: (@Sendable () async -> Void)?) async -> Outcome? {
         let id = UUID()
         let context = HTTPExecutionMode.current == .background ? BackgroundRefreshExecutionContext.current : nil
         return await withTaskCancellationHandler {
@@ -83,16 +83,20 @@ actor WSSISync {
                     && executionContext?.deadlineState === context?.deadlineState
                     && executionContext?.budget.workDeadline == context?.budget.workDeadline)
                 waiters[id] = Waiter(joinsActiveWorkload: joins, continuation: continuation)
-                if workload == nil { startWorkload(context: context) }
+                if workload == nil { startWorkload(context: context, onStart: onWorkloadStart) }
             }
         } onCancel: {
             Task { await self.cancelWaiter(id) }
         }
     }
 
-    private func startWorkload(context: BackgroundRefreshExecutionContext?) {
+    private func startWorkload(
+        context: BackgroundRefreshExecutionContext?,
+        onStart: (@Sendable () async -> Void)?
+    ) {
         executionContext = context
         workload = Task {
+            if !Task.isCancelled { await onStart?() }
             let outcome = await reconcile()
             let completed = waiters
             waiters.removeAll()

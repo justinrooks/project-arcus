@@ -431,7 +431,8 @@ struct SummaryView: View {
                         locationUnavailableCard
                         if let winter {
                             WinterImpactsRailButton(
-                                projection: winter.projection, winterOwnsHero: false, action: winter.openDetail
+                                projection: winter.projection, winterOwnsHero: false,
+                                refreshActive: winter.refreshActive, action: winter.openDetail
                             )
                         }
                     }

@@ -216,6 +216,7 @@ extension WinterImpactsPresentation.Product {
 
 struct TodayWinterImpactsInputs {
     let accepted: Binding<WSSIAcceptedAssessment?>
+    let refreshActive: Binding<Bool>
     let locationAt: (Date) -> WSSIAcceptedAssessment.Location?
     let locationExpiry: () -> Date?
     let isEnabled: () -> Bool
@@ -231,14 +232,23 @@ struct TodayWinterImpactsScope: ViewModifier {
     @Environment(LocationSession.self) private var locationSession: LocationSession?
     @AppStorage(WinterImpactsPreference.enabledKey, store: UserDefaults.shared) private var choice: Bool?
     @State private var accepted: WSSIAcceptedAssessment?
+    @State private var refreshActive = false
 
     func body(content: Content) -> some View {
         let point = currentLocation(at: .now)
         content
             .environment(\.todayWinterImpacts, TodayWinterImpactsInputs(
-                accepted: $accepted, locationAt: currentLocation(at:),
+                accepted: $accepted, refreshActive: $refreshActive, locationAt: currentLocation(at:),
                 locationExpiry: { locationSession?.acceptedPointExpiresAt }, isEnabled: { choice == true }
             ))
+            .task {
+                refreshActive = false
+                guard let service = dependencies.wssi else { return }
+                for await active in await service.refreshActivityUpdates() {
+                    guard !Task.isCancelled else { return }
+                    refreshActive = active
+                }
+            }
             .task(id: point) {
                 guard !Task.isCancelled else { return }
                 guard let point, let service = dependencies.wssi else {
@@ -263,6 +273,7 @@ struct TodayWinterImpactsScope: ViewModifier {
 
 struct TodayWinterImpactsDisplay {
     let projection: WinterImpactsPresentation
+    let refreshActive: Bool
     let openDetail: (Int) -> Void
 }
 
@@ -285,7 +296,9 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
                     accepted: inputs.accepted.wrappedValue, currentLocation: inputs.locationAt(time),
                     enabled: inputs.isEnabled(), at: time
                 )
-                awareness(.init(projection: projection) { selectedDay = $0 })
+                awareness(.init(projection: projection, refreshActive: inputs.refreshActive.wrappedValue) {
+                    selectedDay = $0
+                })
             }
             .navigationDestination(item: $selectedDay) { day in
                 WinterImpactsDetailView(
@@ -302,6 +315,7 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
 struct WinterImpactsRailButton: View {
     let projection: WinterImpactsPresentation
     let winterOwnsHero: Bool
+    let refreshActive: Bool
     let action: (Int) -> Void
 
     var body: some View {
@@ -353,6 +367,10 @@ struct WinterImpactsRailButton: View {
         .accessibilityElement(children: .combine)
         .accessibilityHint("Opens the winter forecast details.")
         .accessibilityIdentifier("summary-winter-impacts-rail")
+        .overlay(alignment: .topTrailing) {
+            TodayActivityDot(isActive: refreshActive, accessibilityLabel: "Refreshing Winter Impacts")
+                .padding(14)
+        }
     }
 }
 
@@ -373,6 +391,7 @@ struct WinterImpactsDetailFixture: View {
     }
 
     @State private var liveAssessment: WSSIAcceptedAssessment?
+    @State private var refreshActive = false
     @State private var moved = false
     @State private var alertCount = 2
     @State private var missingRegionContext = false
@@ -447,6 +466,7 @@ struct WinterImpactsDetailFixture: View {
             }
             .environment(\.todayWinterImpacts, .init(
                 accepted: $liveAssessment,
+                refreshActive: $refreshActive,
                 locationAt: { _ in
                     moved ? .init(point: .init(latitude: 38, longitude: -105), h3Cell: 2, observedAt: .now) : location
                 },
@@ -455,6 +475,9 @@ struct WinterImpactsDetailFixture: View {
             ))
 
             HStack {
+                if ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_ACTIVITY"] == "1" {
+                    Button("Toggle refresh") { refreshActive.toggle() }
+                }
                 if heroDay != nil {
                     Button("Remove highest alert") { alertCount = max(0, alertCount - 1) }
                     Button("Toggle regional context") { missingRegionContext.toggle() }
