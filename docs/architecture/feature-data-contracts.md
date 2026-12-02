@@ -71,7 +71,7 @@ The [background lifecycle](../../Sources/App/BackgroundRefreshLifecycle.swift) s
 
 Manifest acceptance is independent of geometry acceptance. A manifest can be durable even if some requests fail or never start. A slot transaction replaces its previous row in the same save; cancellation before commit and failed saves preserve accepted state. There is one manifest and at most 15 geometry rows (Overall Impact, Snow Amount, Snow Load, Ice Accumulation and Blowing Snow, each Days 1–3). Readers receive value snapshots. Expired bytes can remain for last-known-good recovery; validity limits use. No persisted staging, revision history, separate pruning service or WSSI-specific purge is justified by existing evidence.
 
-WSSI's product/day acceptance boundary is part of the common [forecast assessment ownership](ingestion-and-state.md#forecast-assessment-ownership) contract.
+WSSI's independent product/day slots and the [Fire point-assessment pilot](ingestion-and-state.md#fire-point-assessment-pilot) are worked examples of [forecast assessment ownership](ingestion-and-state.md#forecast-assessment-ownership).
 
 ### Assessment, coverage and refresh truth
 
@@ -110,6 +110,8 @@ Evaluate the actual coordinates, including movement within one Home projection k
 The bundled [coverage resource](../../Resources/SPCFireDay1Coverage.deflate) is generated from the April 16, 2026 NWS archive, `fz16ap26.zip`. [The generator](../../tools/data/generate_spc_fire_coverage.py) verifies the NWS checksum, checks that each output polygon is contained in the source footprint, and writes a compact offline resource. To regenerate, use `pyshp==3.1.10` and `shapely==2.0.7` and pass the downloaded archive and output path to the generator.
 
 ### Rendering and measured decisions
+
+The visible Map reloads national Fire geometry for accepted `spc.map.fire` feed updates. A rejected replacement retains the accepted geometry, and local point reassessment does not advance the national feed generation. Map geometry is read from the repository rather than inferred from Today’s point value.
 
 [MapRenderPlan](../../Sources/Features/Map/MapRenderPlan.swift) separates value-based planning from main-actor materialization; accepted plans survive eviction of the two-scene day/layer LRU cache. Retain equivalent plans/scenes and materialize only visible/needed geometry after reuse checks; share polygon construction within a materialization. [MapPolygonMapper](../../Sources/Features/Map/MapPolygonMapper.swift) preserves valid exterior and interior geometry, including valid warning interiors, stable product/revision identity and deterministic coordinate fingerprints. Do not recover the historical warning-interior fixture limitation as a current rule.
 

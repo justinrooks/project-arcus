@@ -20,7 +20,7 @@ One-shot waiters belong to the actual callback delivery; later callers require l
 
 For “at my location” assessments, use the coordinates of the latest accepted location observation and the product’s declared spatial coverage and validity window. A change in accepted coordinates can change the result within the same H3 cell, grid, zone, or Home projection key. Reassess from applicable retained data when the point changes. Before publishing a result as current, verify that it still applies to the selected observation, source revision, and time. Products defined at cell, grid, or zone resolution retain that documented resolution.
 
-H3, zones and Home projection keys group locations for routing or storage. Two accepted points can share those identifiers while sitting on opposite sides of a forecast polygon boundary. See [forecast assessment ownership](ingestion-and-state.md#forecast-assessment-ownership) for the evidence each stage owns and the [Fire pilot](ingestion-and-state.md#fire-point-assessment-pilot) for current behavior and planned guarantees.
+H3, zones and Home projection keys group locations for routing or storage. Two accepted points can share those identifiers while sitting on opposite sides of a forecast polygon boundary. See [forecast assessment ownership](ingestion-and-state.md#forecast-assessment-ownership) for the evidence each stage owns and the [Fire pilot](ingestion-and-state.md#fire-point-assessment-pilot) and [WSSI point assessment](feature-data-contracts.md#wssi-and-winter-impacts) for worked examples.
 
 ## Context resolution, reuse and recovery
 

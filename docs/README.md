@@ -20,6 +20,7 @@ Product meaning belongs to North Star, communication to Brand, and visual and in
 | Client architecture and runtime orientation | [Client architecture](architecture/README.md) |
 | Ingestion, acceptance, persistence, freshness and reactive presentation | [Ingestion and State](architecture/ingestion-and-state.md) |
 | Storm Setup, AQI, WSSI, SPC Map, widgets and App Intents | [Feature Data Contracts](architecture/feature-data-contracts.md) |
+| Worked examples of local forecast assessment | [Fire](architecture/ingestion-and-state.md#fire-point-assessment-pilot), [WSSI](architecture/feature-data-contracts.md#wssi-and-winter-impacts) |
 | Location observations, context, presence and background lifecycle | [Location and Lifecycle](architecture/location-and-lifecycle.md) |
 | Local notification evaluation, delivery ownership and remote navigation | [Notifications](architecture/notifications.md) |
 | Installation credentials, consent, and protocol safeguards | [Installation enrollment](security/installation-enrollment.md) |
