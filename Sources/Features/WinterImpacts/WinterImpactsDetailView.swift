@@ -109,10 +109,18 @@ private struct WinterImpactsDetailContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            WinterImpactDetailRow(product: day.overall)
+            WinterImpactDetailRow(
+                product: day.overall,
+                classificationOverride: day.hasConflictingNoImpact ? day.railHeadline : nil
+            )
                 .padding()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .cardBackground(cornerRadius: SkyAwareRadius.card)
+
+            if day.hasConflictingNoImpact {
+                Text("Overall shows no local impact. Individual component forecasts indicate possible impacts.")
+                    .font(.subheadline)
+            }
 
             if let savedForecastNotice {
                 Text(savedForecastNotice)
@@ -122,7 +130,7 @@ private struct WinterImpactsDetailContent: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 Text("Components").font(.headline).accessibilityAddTraits(.isHeader)
-                ForEach(day.components, id: \.product) { component in
+                ForEach(day.orderedComponents, id: \.product) { component in
                     Divider()
                     WinterImpactDetailRow(product: component)
                 }
@@ -139,18 +147,19 @@ private struct WinterImpactsDetailContent: View {
 
 private struct WinterImpactDetailRow: View {
     let product: WinterImpactsPresentation.Product
+    var classificationOverride: LocalizedStringResource? = nil
     private var isOverall: Bool { product.product == .overallImpact }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(product.detailTitle)
+            Text(product.name)
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
-            Text(product.detailClassification)
+            Text(classificationOverride ?? product.detailClassification)
                 .font(isOverall ? .title2.weight(.semibold) : product.severity == nil ? .body : .body.weight(.semibold))
                 .foregroundStyle(product.impact == .confirmedNoImpact ? .secondary : .primary)
                 .accessibilityIdentifier("winter-classification-\(product.product.rawValue)")
-            if let explanation = product.detailDefinition {
+            if let explanation = product.meaning {
                 Text(explanation).font(.subheadline).foregroundStyle(.secondary)
             }
             if product.impact == .noMatchUnknownCoverage {
@@ -169,35 +178,7 @@ private struct WinterImpactDetailRow: View {
 }
 
 extension WinterImpactsPresentation.Product {
-    var detailTitle: LocalizedStringKey {
-        switch product {
-        case .overallImpact: "Overall Impact"
-        case .snowAmount: "Snow Amount"
-        case .snowLoad: "Snow Load"
-        case .iceAccumulation: "Ice Accumulation"
-        case .blowingSnow: "Blowing Snow"
-        }
-    }
-
-    var detailDefinition: LocalizedStringKey? {
-        switch product {
-        case .overallImpact:
-            switch severity {
-            case .winterWeatherArea: "Winter weather is expected with little disruption."
-            case .minor: "A few inconveniences to daily life are possible."
-            case .moderate: "Daily routines may be disrupted, and travel may be hazardous."
-            case .major: "Significant disruptions and widespread closures are possible."
-            case .extreme: "Severe, widespread disruptions may make travel impossible."
-            case nil: nil
-            }
-        case .snowAmount: "Potential impacts from accumulated snowfall."
-        case .snowLoad: "Potential impacts from the weight of snow on trees and structures."
-        case .iceAccumulation: "Potential impacts from ice buildup and wind."
-        case .blowingSnow: "Reduced visibility or drifting snow when winds pick up."
-        }
-    }
-
-    var detailClassification: LocalizedStringKey {
+    var detailClassification: LocalizedStringResource {
         switch impact {
         case .disabled: "Winter Impacts is off"
         case .offLocation: "Unavailable for this location"
@@ -205,11 +186,7 @@ extension WinterImpactsPresentation.Product {
         case .expired: "Forecast period ended"
         case .noMatchUnknownCoverage: "Impact unknown"
         case .confirmedNoImpact: "No local impact"
-        case .match(.winterWeatherArea): "Winter Weather Area"
-        case .match(.minor): "Minor"
-        case .match(.moderate): "Moderate"
-        case .match(.major): "Major"
-        case .match(.extreme): "Extreme"
+        case .match(let severity): severity.classification
         }
     }
 }
@@ -320,31 +297,34 @@ struct WinterImpactsRailButton: View {
 
     var body: some View {
         if let day = projection.railDay(winterOwnsHero: winterOwnsHero), let product = day.railProduct {
-            let supportingProduct = winterOwnsHero ? day.components.first {
-                $0.severity != nil && $0.sourceInterval == product.sourceInterval
-            } : nil
-            button(for: day.number, product: supportingProduct ?? product)
+            button(for: day, period: product.sourceInterval)
         }
     }
 
-    private func button(for day: Int, product: WinterImpactsPresentation.Product) -> some View {
+    private func button(for day: WinterImpactsPresentation.Day, period: DateInterval?) -> some View {
         Button {
-            action(day)
+            action(day.number)
         } label: {
             VStack(alignment: .leading, spacing: 5) {
                 Label("Winter Impacts", systemImage: "snowflake")
                     .font(.headline)
-                if product.product != .overallImpact {
-                    Text(product.detailTitle).font(.subheadline.weight(.semibold))
+                if !winterOwnsHero, let headline = day.railHeadline {
+                    Text(headline).font(.subheadline.weight(.semibold))
                 }
-                if !winterOwnsHero || product.product != .overallImpact {
-                    Text(product.detailClassification).font(.subheadline)
+                let hazards = day.railComponents.map { component in
+                    if day.requiresComponentSeverity(component), let severity = component.severity {
+                        return String(localized: "\(component.name) (\(severity.classification))")
+                    }
+                    return String(localized: component.name)
                 }
-                Text("Day \(day)")
+                if !hazards.isEmpty {
+                    Text(hazards.joined(separator: " · ")).font(.subheadline)
+                }
+                Text("Day \(day.number)")
                     .font(.subheadline)
                     .foregroundStyle(.primary.opacity(0.72))
-                if let interval = product.sourceInterval {
-                    Text(interval)
+                if let period {
+                    Text(period)
                         .font(.footnote)
                         .foregroundStyle(.primary.opacity(0.72))
                 }
@@ -485,9 +465,13 @@ struct WinterImpactsDetailFixture: View {
                 Button("Accept updated forecast") {
                     if calmForecast { hasFireAssessment = false }
                     calmForecast = heroDay != nil
+                    let now = Date.now
+                    var periods = [period(2, .snowAmount, .match(.minor), now: now)]
+                    if heroDay == nil {
+                        periods.append(period(2, .overallImpact, .confirmedNoImpact, now: now))
+                    }
                     liveAssessment = .init(
-                        location: location, periods: [period(2, .snowAmount, .match(.minor))],
-                        refreshStatus: .reconciled([])
+                        location: location, periods: periods, refreshStatus: .reconciled([])
                     )
                 }
                 Button("Move outside forecast") { moved = true }

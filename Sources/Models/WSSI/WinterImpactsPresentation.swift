@@ -21,9 +21,34 @@ struct WinterImpactsPresentation: Sendable {
             return nil
         }
 
-        /// Format these source endpoints in the user's time zone at the presentation surface.
+        /// The accepted endpoints remain available even after expiry for source provenance.
         var sourceInterval: DateInterval? {
             revision.map { DateInterval(start: $0.validFrom, end: $0.validTo) }
+        }
+
+        var name: LocalizedStringResource {
+            switch product {
+            case .overallImpact: "Overall Impact"
+            case .snowAmount: "Snow accumulation"
+            case .snowLoad: "Snow load"
+            case .iceAccumulation: "Ice accumulation"
+            case .blowingSnow: "Blowing snow"
+            }
+        }
+
+        var meaning: LocalizedStringResource? {
+            switch product {
+            case .overallImpact: severity?.meaning
+            case .snowAmount: "Potential impacts from snowfall amounts and rates."
+            case .snowLoad: "Potential impacts from the weight of snow on trees and structures."
+            case .iceAccumulation: "Potential impacts from ice buildup and wind."
+            case .blowingSnow: "Potential impacts from reduced visibility and drifting snow."
+            }
+        }
+
+        fileprivate var impactRank: Int {
+            if let severity { return severity.rank + 2 }
+            return impact == .confirmedNoImpact ? 1 : 0
         }
     }
 
@@ -39,6 +64,30 @@ struct WinterImpactsPresentation: Sendable {
                 guard product.severity != nil, let start = product.revision?.validFrom else { return nil }
                 return (product, start)
             }.min { $0.start < $1.start }?.product
+        }
+
+        var orderedComponents: [Product] {
+            // Swift's stable sort preserves the source product order for equal ranks.
+            components.sorted { $0.impactRank > $1.impactRank }
+        }
+
+        var railComponents: [Product] {
+            guard let window = railProduct?.sourceInterval else { return [] }
+            let matching = orderedComponents.filter { $0.severity != nil && $0.sourceInterval == window }
+            let minorOrHigher = matching.filter { $0.severity != .winterWeatherArea }
+            return minorOrHigher.isEmpty ? matching : minorOrHigher
+        }
+
+        var hasComponentOnlyRelevance: Bool { overall.severity == nil && railProduct != nil }
+
+        var railHeadline: LocalizedStringResource? {
+            hasComponentOnlyRelevance ? "Winter Impacts Possible" : overall.severity?.headline
+        }
+
+        var hasConflictingNoImpact: Bool { overall.impact == .confirmedNoImpact && hasComponentOnlyRelevance }
+
+        func requiresComponentSeverity(_ component: Product) -> Bool {
+            hasComponentOnlyRelevance || component.impactRank > overall.impactRank
         }
 
         fileprivate var heroSeverity: WSSISeverity? {
@@ -60,13 +109,40 @@ struct WinterImpactsPresentation: Sendable {
     let location: WSSIAcceptedAssessment.Location?
     let refreshStatus: WSSIAcceptedAssessment.RefreshStatus?
 
-    var heroDay: Day? { strongest(by: \.heroSeverity) }
-    var morningDay: Day? { strongest(by: \.morningSeverity) }
+    var heroDay: Day? { strongest { $0.heroSeverity } }
+    var morningDay: Day? { strongest { $0.morningSeverity } }
 
     /// The caller resolves hero precedence against alerts and other forecasts.
     func railDay(winterOwnsHero: Bool) -> Day? {
         if winterOwnsHero, let heroDay { return heroDay }
         return earliest { $0.railProduct?.revision?.validFrom }
+    }
+
+    func laterEscalation(after primary: Day) -> Day? {
+        guard let baseline = primary.overall.severity, let start = primary.overall.revision?.validFrom else {
+            return nil
+        }
+        return strongest { day in
+            guard let severity = day.overall.severity, severity.rank > baseline.rank,
+                  let laterStart = day.overall.revision?.validFrom, laterStart > start else { return nil }
+            return severity
+        }
+    }
+
+    /// Short labels retain the official day identity when multiple slots have the same local start label.
+    func outlookLabels(at time: Date, timeZone: TimeZone?) -> [Int: String] {
+        let labels = days.map { day in
+            let interval = day.railProduct?.sourceInterval ?? day.overall.sourceInterval
+            let dayLabel = String(localized: "Day \(day.number)")
+            let startLabel = interval.map { ForecastWindow(interval: $0).startLabel(at: time, timeZone: timeZone) }
+            return (day: day.number, dayLabel: dayLabel, startLabel: startLabel)
+        }
+        let counts = Dictionary(grouping: labels.compactMap(\.startLabel), by: { $0 })
+        return Dictionary(uniqueKeysWithValues: labels.map { item in
+            guard let start = item.startLabel else { return (item.day, item.dayLabel) }
+            let label = counts[start]?.count == 1 ? start : String(localized: "\(start) · \(item.dayLabel)")
+            return (item.day, label)
+        })
     }
 
     init(
@@ -107,9 +183,9 @@ struct WinterImpactsPresentation: Sendable {
         }
     }
 
-    private func strongest(by severity: KeyPath<Day, WSSISeverity?>) -> Day? {
+    private func strongest(by severity: (Day) -> WSSISeverity?) -> Day? {
         for level in WSSISeverity.allCases.reversed() {
-            if let day = earliest(by: { $0[keyPath: severity] == level ? $0.overall.revision?.validFrom : nil }) {
+            if let day = earliest(by: { severity($0) == level ? $0.overall.revision?.validFrom : nil }) {
                 return day
             }
         }
@@ -123,6 +199,114 @@ struct WinterImpactsPresentation: Sendable {
             return (day, start)
         }.min { ($0.start, $0.day.number) < ($1.start, $1.day.number) }?.day
     }
+}
+
+extension WinterImpactsPresentation {
+    struct ForecastWindow: Sendable {
+        let interval: DateInterval
+
+        func relativeLabel(at time: Date, timeZone: TimeZone?) -> String? {
+            guard let timeZone, time < interval.end else { return nil }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            let startDay = calendar.startOfDay(for: interval.start)
+            let endDay = calendar.startOfDay(for: interval.end)
+            // The endpoint itself is excluded. A midnight endpoint adds no time on that date.
+            let lastDay = interval.end == endDay
+                ? (calendar.date(byAdding: .day, value: -1, to: endDay) ?? endDay) : endDay
+            let first = dayLabel(startDay, relativeTo: time, calendar: calendar)
+            if startDay == lastDay { return first }
+            let today = calendar.startOfDay(for: time)
+            if startDay == today, calendar.date(byAdding: .day, value: 1, to: today) == lastDay {
+                return String(localized: "Today into tomorrow")
+            }
+            if lastDay == today, calendar.date(byAdding: .day, value: -1, to: today) == startDay {
+                return String(localized: "Yesterday into today")
+            }
+            let last = dayLabel(lastDay, relativeTo: time, calendar: calendar)
+            return String(localized: "\(first) into \(last)")
+        }
+
+        func startLabel(at time: Date, timeZone: TimeZone?) -> String {
+            guard let timeZone else { return interval.start.formatted(Self.absoluteFormat(timeZone: nil)) }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            return dayLabel(calendar.startOfDay(for: interval.start), relativeTo: time, calendar: calendar)
+        }
+
+        /// UTC is the absolute provenance fallback when the assessed location's zone is unavailable.
+        static func absoluteFormat(timeZone: TimeZone?) -> Date.FormatStyle {
+            var style = Date.FormatStyle(date: .abbreviated, time: .shortened).timeZone(.specificName(.short))
+            style.timeZone = timeZone ?? .gmt
+            return style
+        }
+
+        private func dayLabel(_ day: Date, relativeTo time: Date, calendar: Calendar) -> String {
+            let distance = calendar.dateComponents([.day], from: calendar.startOfDay(for: time), to: day).day
+            switch distance {
+            case 0: return String(localized: "Today")
+            case 1: return String(localized: "Tomorrow")
+            case -1: return String(localized: "Yesterday")
+            default:
+                var style = if let distance, (2...6).contains(distance) {
+                    Date.FormatStyle().weekday(.wide)
+                } else {
+                    Date.FormatStyle(date: .abbreviated, time: .omitted)
+                }
+                style.timeZone = calendar.timeZone
+                return day.formatted(style)
+            }
+        }
+    }
+}
+
+extension WSSISeverity {
+    enum ImpactColorFamily: Sendable {
+        case blueGray, yellow, orange, red, purple
+    }
+
+    /// Operational WPC Day 1 Overall renderer: https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/wpc_wssi/MapServer/1
+    var impactColorFamily: ImpactColorFamily {
+        switch self {
+        case .winterWeatherArea: .blueGray
+        case .minor: .yellow
+        case .moderate: .orange
+        case .major: .red
+        case .extreme: .purple
+        }
+    }
+
+    var headline: LocalizedStringResource {
+        switch self {
+        case .winterWeatherArea: "Winter Weather Expected"
+        case .minor: "Minor Impacts"
+        case .moderate: "Moderate Impacts"
+        case .major: "Major Impacts"
+        case .extreme: "Extreme Impacts"
+        }
+    }
+
+    var classification: LocalizedStringResource {
+        switch self {
+        case .winterWeatherArea: "Winter Weather Area"
+        case .minor: "Minor"
+        case .moderate: "Moderate"
+        case .major: "Major"
+        case .extreme: "Extreme"
+        }
+    }
+
+    var meaning: LocalizedStringResource {
+        switch self {
+        case .winterWeatherArea: "Winter weather and winter driving conditions are expected."
+        case .minor: "Minor disruptions to daily life are possible."
+        case .moderate: "Daily routines may be disrupted, and travel may be hazardous."
+        case .major: "Widespread disruptions and dangerous travel are possible."
+        case .extreme: "Substantial disruptions are expected, with potentially impossible travel."
+        }
+    }
+
+    fileprivate var rank: Int { Self.allCases.firstIndex(of: self) ?? 0 }
 }
 
 private extension WinterImpactsPresentation.Product {

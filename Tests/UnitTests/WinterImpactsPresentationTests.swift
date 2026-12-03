@@ -52,6 +52,33 @@ struct WinterImpactsPresentationTests {
         #expect(componentOnly.railDay(winterOwnsHero: true)?.number == 1)
     }
 
+    @Test(arguments: [WSSISeverity.minor, .moderate])
+    func sameAssessmentUsesOfficialOverallAcrossSurfaces(severity: WSSISeverity) throws {
+        let overall = period(1, .overallImpact, .match(severity), revisionNumber: 2)
+        let component = period(1, .snowAmount, .match(.winterWeatherArea))
+        let snapshot = project([overall, component], at: start)
+        let hero = SummaryAwarenessPrimaryState.resolve(
+            stormRisk: .allClear, severeRisk: .allClear, fireRisk: .clear,
+            alerts: [], todayContentState: .cachedRefreshing, isStormRiskResolving: false,
+            isSevereRiskResolving: false, isFireRiskResolving: false, isOffline: false, winter: snapshot
+        )
+        let winterOwnsHero = hero.source == .winterImpacts
+        #expect(winterOwnsHero == (severity == .moderate))
+        let rail = try #require(snapshot.railDay(winterOwnsHero: winterOwnsHero))
+        let detail = try #require(snapshot.days.first { $0.number == rail.number })
+        #expect(snapshot.location == location)
+        #expect(rail.number == 1)
+        #expect(rail.railProduct?.product == .overallImpact)
+        #expect(rail.railProduct?.severity == severity)
+        #expect(rail.railProduct?.revision == overall.assessment.revision)
+        #expect(detail.overall.severity == severity)
+        #expect(detail.overall.revision == overall.assessment.revision)
+        if winterOwnsHero {
+            #expect(snapshot.heroDay?.number == rail.number)
+            #expect(snapshot.heroDay?.overall.revision == detail.overall.revision)
+        }
+    }
+
     @Test func partialAcceptancePreservesIndependentProductStates() throws {
         let snapshot = project([
             period(1, .overallImpact, .noMatchUnknownCoverage),
@@ -69,6 +96,135 @@ struct WinterImpactsPresentationTests {
         #expect(snapshot.heroDay == nil)
         #expect(snapshot.morningDay == nil)
         #expect(snapshot.days[1].overall.impact == .unavailable)
+    }
+
+    @Test func railUsesAllAlignedQualifyingComponentsInSeverityAndProductOrder() throws {
+        let snapshot = project([
+            period(1, .overallImpact, .match(.minor), revisionNumber: 2),
+            period(1, .blowingSnow, .match(.moderate)),
+            period(1, .iceAccumulation, .match(.major)),
+            period(1, .snowLoad, .match(.moderate)),
+            period(1, .snowAmount, .match(.moderate))
+        ], at: start)
+        let day = try #require(snapshot.railDay(winterOwnsHero: false))
+        #expect(day.railProduct?.severity == .minor)
+        #expect(day.railComponents.map(\.product) == [.iceAccumulation, .snowAmount, .snowLoad, .blowingSnow])
+        #expect(day.railComponents.allSatisfy(day.requiresComponentSeverity))
+        #expect(snapshot.heroDay == nil)
+        #expect(snapshot.morningDay?.overall.severity == .minor)
+    }
+
+    @Test func disjointWindowsAndUnknownCoverageStayInDetail() throws {
+        let sameStartDifferentEnd = period(1, .snowLoad, .match(.major), duration: 1800)
+        let otherStart = period(1, .iceAccumulation, .match(.extreme), startsAfter: 1800)
+        let snapshot = project([
+            period(1, .overallImpact, .match(.minor)),
+            period(1, .snowAmount, .match(.winterWeatherArea)), sameStartDifferentEnd, otherStart,
+            period(1, .blowingSnow, .noMatchUnknownCoverage)
+        ], at: start)
+        let day = try #require(snapshot.railDay(winterOwnsHero: false))
+        #expect(day.railComponents.map(\.product) == [.snowAmount])
+        #expect(day.orderedComponents.map(\.product) == [.iceAccumulation, .snowLoad, .snowAmount, .blowingSnow])
+        #expect(day.orderedComponents.first?.revision == otherStart.assessment.revision)
+        #expect(day.orderedComponents.last?.impact == .noMatchUnknownCoverage)
+
+        let alignedMinor = period(1, .iceAccumulation, .match(.minor))
+        let alternate = project([period(1, .overallImpact, .match(.minor)), alignedMinor,
+                                 period(1, .snowAmount, .match(.winterWeatherArea))], at: start)
+        #expect(alternate.days[0].railComponents.map(\.product) == [.iceAccumulation])
+        #expect(!alternate.days[0].requiresComponentSeverity(alternate.days[0].railComponents[0]))
+    }
+
+    @Test(arguments: [WSSIPointAssessment.Impact.confirmedNoImpact, .noMatchUnknownCoverage, .unavailable])
+    func componentOnlyRelevanceRetainsActualOverall(overall: WSSIPointAssessment.Impact) throws {
+        let snapshot = project([
+            period(1, .overallImpact, overall),
+            period(1, .snowAmount, .match(.winterWeatherArea)),
+            period(1, .iceAccumulation, .match(.major), startsAfter: 1800),
+            period(2, .overallImpact, .match(.major), startsAfter: 3600)
+        ], at: start)
+        let day = try #require(snapshot.railDay(winterOwnsHero: false))
+        #expect(day.number == 1)
+        #expect(day.overall.severity == nil)
+        #expect(day.hasComponentOnlyRelevance)
+        #expect(day.hasConflictingNoImpact == (overall == .confirmedNoImpact))
+        #expect(day.railComponents.map(\.product) == [.snowAmount])
+        #expect(day.railComponents.allSatisfy(day.requiresComponentSeverity))
+        #expect(snapshot.laterEscalation(after: day) == nil)
+    }
+
+    @Test func laterEscalationRequiresStrictlyLaterAndStrongerOfficialOverall() throws {
+        let primary = period(3, .overallImpact, .match(.minor))
+        let futureDay1 = period(1, .overallImpact, .match(.major), startsAfter: 3600)
+        let futureDay2 = period(2, .overallImpact, .match(.major), startsAfter: 1800)
+        let snapshot = project([primary, futureDay1, futureDay2], at: start)
+        let day = try #require(snapshot.railDay(winterOwnsHero: false))
+        #expect(day.number == 3)
+        #expect(snapshot.laterEscalation(after: day)?.number == 2)
+        #expect(snapshot.laterEscalation(after: day)?.overall.validity == .notYetValid)
+
+        let highest = project([primary, futureDay2, period(1, .overallImpact, .match(.extreme), startsAfter: 3600)], at: start)
+        #expect(highest.laterEscalation(after: highest.days[2])?.number == 1)
+
+        let noIncrease = project([primary, period(1, .overallImpact, .match(.extreme)),
+                                  period(2, .overallImpact, .match(.minor), startsAfter: 1800),
+                                  period(2, .iceAccumulation, .match(.extreme), startsAfter: 1800)], at: start)
+        #expect(noIncrease.laterEscalation(after: noIncrease.days[2]) == nil)
+
+        let expired = project([period(3, .overallImpact, .match(.minor), duration: 7200),
+                               period(1, .overallImpact, .match(.extreme), startsAfter: 1800, duration: 1800),
+                               period(2, .overallImpact, .match(.winterWeatherArea), startsAfter: 3600)], at: start + 3600)
+        #expect(expired.days[0].overall.impact == .expired)
+        #expect(expired.laterEscalation(after: expired.days[2]) == nil)
+    }
+
+    @Test(arguments: [
+        ("2026-03-08T07:00:00Z", "2026-03-09T06:00:00Z", 23),
+        ("2026-11-01T06:00:00Z", "2026-11-02T07:00:00Z", 25)
+    ])
+    func localWindowsUseCalendarDaysAndExcludeMidnightEnd(from: String, until: String, hours: Int) throws {
+        let formatter = ISO8601DateFormatter()
+        let from = try #require(formatter.date(from: from))
+        let until = try #require(formatter.date(from: until))
+        let denver = try #require(TimeZone(identifier: "America/Denver"))
+        let window = WinterImpactsPresentation.ForecastWindow(interval: .init(start: from, end: until))
+        #expect(window.interval.duration == Double(hours * 3600))
+        #expect(window.relativeLabel(at: from - 1, timeZone: denver) == "Tomorrow")
+        #expect(window.relativeLabel(at: from, timeZone: denver) == "Today")
+        #expect(window.relativeLabel(at: from, timeZone: .gmt) == "Today into tomorrow")
+        #expect(window.relativeLabel(at: until, timeZone: denver) == nil)
+        #expect(window.relativeLabel(at: from, timeZone: nil) == nil)
+        #expect(WinterImpactsPresentation.ForecastWindow.absoluteFormat(timeZone: nil).timeZone == .gmt)
+    }
+
+    @Test func outlookDisambiguatesCoincidentDatesAndKeepsSourceDay() {
+        let snapshot = project([period(1, .overallImpact, .match(.minor)),
+                                period(2, .overallImpact, .match(.major), startsAfter: 3600)], at: start)
+        let labels = snapshot.outlookLabels(at: start, timeZone: .gmt)
+        #expect(labels == [1: "Today · Day 1", 2: "Today · Day 2", 3: "Day 3"])
+        #expect(WSSISeverity.allCases.map(\.impactColorFamily) == [.blueGray, .yellow, .orange, .red, .purple])
+    }
+
+    @Test(arguments: [true, false])
+    func outlookUsesApplicableImpactWindowAndRetainsOverallProvenance(overallExpired: Bool) throws {
+        let overallStart = overallExpired ? -86_400.0 : 0
+        let overall = period(1, .overallImpact, overallExpired ? .match(.major) : .noMatchUnknownCoverage,
+                             startsAfter: overallStart)
+        let snow = period(1, .snowAmount, .match(.minor), startsAfter: 86_400, revisionNumber: 2)
+        let provenanceOnly = period(2, .overallImpact, .match(.major), startsAfter: -86_400)
+        let snapshot = project([overall, snow, provenanceOnly], at: start)
+
+        let day = try #require(snapshot.railDay(winterOwnsHero: false))
+        let anchor = try #require(day.railProduct)
+        #expect(day.number == 1)
+        #expect(anchor.product == .snowAmount)
+        #expect(anchor.revision == snow.assessment.revision)
+        #expect(anchor.sourceInterval == DateInterval(start: start + 86_400, duration: 3600))
+        #expect(day.overall.impact == (overallExpired ? .expired : .noMatchUnknownCoverage))
+        #expect(day.overall.revision == overall.assessment.revision)
+        #expect(day.overall.sourceInterval == DateInterval(start: start + overallStart, duration: 3600))
+        #expect(snapshot.days[1].railProduct == nil)
+        #expect(snapshot.outlookLabels(at: start, timeZone: .gmt) == [1: "Tomorrow", 2: "Yesterday", 3: "Day 3"])
     }
 
     @Test func sourceWindowControlsRolloverEvenThroughRefreshFailure() throws {
@@ -117,7 +273,7 @@ struct WinterImpactsPresentationTests {
         )
         let moved = WSSIAcceptedAssessment.Location(
             point: .init(latitude: 39.01, longitude: -105), h3Cell: location.h3Cell,
-            observedAt: location.observedAt + 60
+            observedAt: location.observedAt
         )
         let disabled = WinterImpactsPresentation(accepted: accepted, currentLocation: location, enabled: false, at: start)
         let offLocation = WinterImpactsPresentation(accepted: accepted, currentLocation: moved, enabled: true, at: start)
@@ -147,12 +303,12 @@ struct WinterImpactsPresentationTests {
 
     private func period(
         _ day: Int, _ product: WSSIProduct, _ impact: WSSIPointAssessment.Impact,
-        startsAfter: TimeInterval = 0, revisionNumber: UInt8 = 1
+        startsAfter: TimeInterval = 0, duration: TimeInterval = 3600, revisionNumber: UInt8 = 1
     ) -> WSSIAcceptedAssessment.Period {
         let validFrom = start + startsAfter
         let revision = WSSIAcceptedRevision(
             revision: UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UInt8(day), 0, 0, revisionNumber)),
-            issuedAt: start - 1800, validFrom: validFrom, validTo: validFrom + 3600,
+            issuedAt: start - 1800, validFrom: validFrom, validTo: validFrom + duration,
             gisFileDate: nil, gisIngestDate: nil, retrievedAt: start, geometryPath: "/geometry"
         )
         return .init(assessment: .init(
