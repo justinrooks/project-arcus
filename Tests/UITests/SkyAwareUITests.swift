@@ -179,7 +179,8 @@ final class SkyAwareUITests: XCTestCase {
             XCTAssertTrue(rail.isHittable)
             XCTAssertGreaterThan(rail.frame.minY, fire.frame.maxY)
             XCTAssertTrue(rail.label.contains("Day 2"))
-            XCTAssertTrue(rail.label.contains("Snow Amount"))
+            XCTAssertTrue(rail.label.contains("Winter Impacts Possible"))
+            XCTAssertTrue(rail.label.contains("Snow accumulation"))
             XCTAssertTrue(rail.label.contains("Major"))
             if rail.frame.maxY > scroll.frame.maxY - 16 {
                 let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
@@ -210,6 +211,11 @@ final class SkyAwareUITests: XCTestCase {
             app.buttons["Accept updated forecast"].tap()
             let updated = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Minor"), object: snow)
             XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 5), .completed)
+            XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "Winter Impacts Possible")
+            XCTAssertTrue(app.staticTexts[
+                "Overall shows no local impact. Individual component forecasts indicate possible impacts."
+            ].exists)
+            attachScreenshot(app, named: "winter-impacts-component-conflict-\(appearance)")
             app.buttons["Move outside forecast"].tap()
             let moved = XCTNSPredicateExpectation(
                 predicate: NSPredicate(format: "label == %@", "Unavailable for this location"), object: snow
@@ -251,7 +257,9 @@ final class SkyAwareUITests: XCTestCase {
 
         let rail = app.buttons["summary-winter-impacts-rail"]
         XCTAssertTrue(rail.label.contains("Day \(day)"))
-        XCTAssertTrue(rail.label.contains("Snow Amount"))
+        XCTAssertTrue(rail.label.contains("Snow accumulation"))
+        XCTAssertFalse(rail.label.contains("Minor"))
+        XCTAssertFalse(rail.label.contains("Winter Impacts Possible"))
         let scroll = app.scrollViews["summary-scroll"]
         scrollUntilHittable(hero, in: scroll)
         attachScreenshot(app, named: "winter-impacts-hero-day\(day)-\(appearance)")
@@ -322,8 +330,8 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertTrue(notice.exists)
         XCTAssertEqual(snow.label, "Major")
         XCTAssertEqual(app.staticTexts["winter-classification-Snow_Load"].label, "No local impact")
-        XCTAssertTrue(app.staticTexts["Ice Accumulation"].exists)
-        XCTAssertTrue(app.staticTexts["Blowing Snow"].exists)
+        XCTAssertTrue(app.staticTexts["Ice accumulation"].exists)
+        XCTAssertTrue(app.staticTexts["Blowing snow"].exists)
         attachScreenshot(app, named: "winter-impacts-day2-\(appearance)")
 
         picker.tap()
