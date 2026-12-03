@@ -299,11 +299,12 @@ private struct WinterImpactComponentRow: View {
                 if day.componentHasHigherImpact(component) {
                     Text("Higher impact than Overall for this period.").font(.footnote).foregroundStyle(.secondary)
                 }
-                if let interval = component.sourceInterval,
-                   interval != (day.detailOverallWindow ?? day.detailTimingProduct?.sourceInterval) {
+                if let interval = day.detailComponentWindow(component) {
                     let validity = WinterImpactsPresentation.ForecastWindow(interval: interval)
                         .absoluteLabel(timeZone: timeZone)
-                    Text("Component window · \(validity)").font(.footnote).foregroundStyle(.secondary)
+                    Text("Component window · \(validity)")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("winter-component-window-\(component.product.rawValue)")
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -663,10 +664,11 @@ struct WinterImpactsDetailFixture: View {
     var body: some View {
         let railFixture = ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_RAIL"] == "1"
         let now = Date.now
+        let retainedWindowShift: TimeInterval = railFixture ? 0 : -7_200
         let dayTwo = [
-            period(2, .overallImpact, .noMatchUnknownCoverage, now: now),
+            period(2, .overallImpact, .noMatchUnknownCoverage, now: now, windowShift: retainedWindowShift),
             period(2, .snowAmount, .match(.major), now: now),
-            period(2, .snowLoad, .confirmedNoImpact, now: now)
+            period(2, .snowLoad, .confirmedNoImpact, now: now, windowShift: retainedWindowShift)
         ]
         let status: WSSIAcceptedAssessment.RefreshStatus = offline
             ? .notAttempted : .manifestFailed(.httpStatus(503, retryAfterSeconds: nil))

@@ -154,6 +154,21 @@ struct WinterImpactsPresentationTests {
         #expect(snapshot.laterEscalation(after: day) == nil)
     }
 
+    @Test func detailDisclosesComponentWindowsRelativeToDisplayedAnchor() throws {
+        let overall = period(2, .overallImpact, .noMatchUnknownCoverage)
+        let snowLoad = period(2, .snowLoad, .confirmedNoImpact)
+        let snowAmount = period(2, .snowAmount, .match(.major), startsAfter: 3_600)
+        let day = project([overall, snowLoad, snowAmount], at: start).days[1]
+        let aligned = try #require(day.components.first { $0.product == .snowLoad })
+        let anchor = try #require(day.components.first { $0.product == .snowAmount })
+
+        #expect(day.detailTimingProduct?.revision == snowAmount.assessment.revision)
+        #expect(day.overall.revision == overall.assessment.revision)
+        #expect(day.detailOverallWindow == DateInterval(start: start, duration: 3_600))
+        #expect(day.detailComponentWindow(aligned) == DateInterval(start: start, duration: 3_600))
+        #expect(day.detailComponentWindow(anchor) == nil)
+    }
+
     @Test func earlierOverallNoImpactDoesNotDescribeLaterComponentWindow() throws {
         let snapshot = project([
             period(1, .overallImpact, .confirmedNoImpact),
@@ -163,6 +178,9 @@ struct WinterImpactsPresentationTests {
         #expect(day.hasConflictingNoImpact)
         #expect(!day.hasPeriodAlignedNoImpactConflict)
         #expect(day.railProduct?.sourceInterval?.start == start + 3600)
+        let explanation = try #require(day.detailExplanation)
+        #expect(String(localized: explanation) ==
+            "Overall shows no local impact for a different forecast window. Individual component forecasts indicate possible impacts.")
     }
 
     @Test func laterEscalationRequiresStrictlyLaterAndStrongerOfficialOverall() throws {

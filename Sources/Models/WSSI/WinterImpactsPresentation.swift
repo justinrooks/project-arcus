@@ -130,7 +130,10 @@ struct WinterImpactsPresentation: Sendable {
 
         var detailExplanation: LocalizedStringResource? {
             if hasConflictingNoImpact {
-                return "Overall shows no local impact. Individual component forecasts indicate possible impacts."
+                if hasPeriodAlignedNoImpactConflict {
+                    return "Overall shows no local impact. Individual component forecasts indicate possible impacts."
+                }
+                return "Overall shows no local impact for a different forecast window. Individual component forecasts indicate possible impacts."
             }
             if hasComponentOnlyRelevance {
                 switch overall.impact {
@@ -160,6 +163,12 @@ struct WinterImpactsPresentation: Sendable {
             if hasComponentOnlyRelevance { return railProduct }
             if detailOverallWindow != nil { return overall }
             return nil
+        }
+
+        func detailComponentWindow(_ component: Product) -> DateInterval? {
+            guard let interval = component.sourceInterval,
+                  interval != detailTimingProduct?.sourceInterval else { return nil }
+            return interval
         }
 
         func componentHasHigherImpact(_ component: Product) -> Bool {

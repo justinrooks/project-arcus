@@ -386,6 +386,14 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertEqual(app.staticTexts["winter-classification-Snow_Load"].label, "No local impact")
         XCTAssertTrue(app.staticTexts["Ice accumulation"].exists)
         XCTAssertTrue(app.staticTexts["Blowing snow"].exists)
+        let heroValidity = app.staticTexts["winter-hero-validity"]
+        XCTAssertTrue(heroValidity.label.hasPrefix("Snow accumulation · "))
+        let retainedOverallValidity = app.staticTexts["winter-overall-validity"]
+        XCTAssertTrue(retainedOverallValidity.exists)
+        let snowLoadWindow = app.staticTexts["winter-component-window-Snow_Load"]
+        XCTAssertTrue(snowLoadWindow.exists)
+        XCTAssertEqual(snowLoadWindow.label, "Component window · \(retainedOverallValidity.label)")
+        XCTAssertFalse(app.staticTexts["winter-component-window-Snow_Amount"].exists)
         attachScreenshot(app, named: "winter-impacts-detail-hero-\(appearance)")
 
         scrollUntilHittable(day2, in: scroll)
