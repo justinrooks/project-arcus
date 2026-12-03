@@ -249,6 +249,32 @@ struct WinterImpactsPresentationTests {
         #expect(snapshot.outlookLabels(at: start, timeZone: .gmt) == [1: "Tomorrow", 2: "Yesterday", 3: "Day 3"])
     }
 
+    @Test func detailUsesIndependentComponentWindowsAndOfficialOverall() throws {
+        let overall = period(1, .overallImpact, .match(.minor))
+        let snow = period(1, .snowAmount, .match(.major))
+        let ice = period(1, .iceAccumulation, .match(.extreme), startsAfter: 1_800)
+        let quiet = period(2, .overallImpact, .confirmedNoImpact)
+        let day = project([overall, snow, ice, quiet], at: start).days[0]
+
+        #expect(String(localized: day.detailHeadline) == "Minor Impacts")
+        #expect(day.detailTimingProduct?.revision == overall.assessment.revision)
+        #expect(day.detailOverallWindow == DateInterval(start: start, duration: 3_600))
+        #expect(day.orderedComponents.map(\.product) == [.iceAccumulation, .snowAmount, .snowLoad, .blowingSnow])
+        #expect(day.orderedComponents.filter(day.componentHasHigherImpact).map(\.product) == [.snowAmount])
+
+        let days = project([quiet, ice], at: start).days
+        #expect(days[0].detailOverallWindow == nil)
+        #expect(days[0].detailTimingProduct?.revision == ice.assessment.revision)
+        #expect(String(localized: days[0].detailHeadline) == "Winter Impacts Possible")
+        #expect(String(localized: days[1].detailHeadline) == "No Winter Impacts Expected")
+        #expect(String(localized: days[2].detailHeadline) == "Forecast Unavailable")
+
+        let ended = project([ice], at: start + 5_400).days[0]
+        #expect(String(localized: ended.detailHeadline) == "Forecast period ended")
+        #expect(String(localized: ended.detailOutlookClassification) == "Forecast period ended")
+        #expect(ended.detailOverallWindow == nil)
+    }
+
     @Test func sourceWindowControlsRolloverEvenThroughRefreshFailure() throws {
         let day1 = period(1, .overallImpact, .match(.extreme))
         let day2 = period(2, .overallImpact, .match(.major), startsAfter: 3600)
@@ -273,6 +299,8 @@ struct WinterImpactsPresentationTests {
 
         let expired = project(periods, at: interval.end)
         #expect(expired.heroDay == nil)
+        #expect(String(localized: expired.days[1].detailHeadline) == "Forecast period ended")
+        #expect(expired.days[1].detailOverallWindow == interval)
         #expect(expired.morningDay == nil)
         #expect(expired.railDay(winterOwnsHero: false) == nil)
     }
