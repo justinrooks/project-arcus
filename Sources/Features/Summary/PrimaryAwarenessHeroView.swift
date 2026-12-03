@@ -8,12 +8,14 @@
 import SwiftUI
 
 struct PrimaryAwarenessHeroView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @ScaledMetric(relativeTo: .title2) private var iconColumnWidth: CGFloat = 32
     @ScaledMetric(relativeTo: .caption) private var chevronClearance: CGFloat = 16
+    @State private var forecastHeight: CGFloat = 0
     private let heroColumnSpacing: CGFloat = 14
 
     let primary: SummaryAwarenessPrimaryState
@@ -32,6 +34,13 @@ struct PrimaryAwarenessHeroView: View {
         adaptiveLayout.usesStackedHeroTiles
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(alignment: .top, spacing: heroColumnSpacing))
+    }
+
+    private var supportsForecastMotion: Bool {
+        switch primary {
+        case .alert, .loading, .unavailable: false
+        case .severe, .storm, .fire, .winter, .quiet, .quietWithWinterForecast: true
+        }
     }
 
     var body: some View {
@@ -67,7 +76,8 @@ struct PrimaryAwarenessHeroView: View {
     }
 
     private var heroContent: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let measuresForecast = supportsForecastMotion
+        return VStack(alignment: .leading, spacing: 14) {
             if let timing = alertTiming {
                 timingRow(timing)
             }
@@ -137,12 +147,30 @@ struct PrimaryAwarenessHeroView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(18)
         .contentTransition(.identity)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            measuresForecast ? geometry.size.height : 0
+        } action: { height in
+            // Growth and changes in warning or availability need their new layout immediately.
+            let contraction = height > 0 && height < forecastHeight
+            withAnimation(!reduceMotion && contraction ? .smooth(duration: 0.30) : nil) {
+                forecastHeight = height
+            }
+        }
+        .frame(minHeight: measuresForecast && !reduceMotion ? forecastHeight : nil, alignment: .top)
         .background {
+            let tint = showsSemanticTint && primary.allowsSemanticTint ? accentColor : .clear
             RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous)
                 .fill(colorScheme == .dark ? Color.cardBackground : TodaySurfaceStyle.content(for: colorScheme))
                 .overlay {
-                    if showsSemanticTint, primary.allowsSemanticTint {
-                        AwarenessSemanticTint(accent: accentColor, isQuiet: primary.isQuiet, isHero: true)
+                    if measuresForecast {
+                        AwarenessSemanticTint(accent: tint, isQuiet: primary.isQuiet, isHero: true)
+                            .animation(SkyAwareMotion.message(reduceMotion), value: tint)
+                            .geometryGroup()
+                            .transition(.identity)
+                    } else if showsSemanticTint, primary.allowsSemanticTint {
+                        AwarenessSemanticTint(accent: tint, isQuiet: primary.isQuiet, isHero: true)
+                            .transition(.identity)
                     }
                 }
         }
