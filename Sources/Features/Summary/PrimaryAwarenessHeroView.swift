@@ -19,6 +19,7 @@ struct PrimaryAwarenessHeroView: View {
     let primary: SummaryAwarenessPrimaryState
     let action: SummaryAwarenessDestination
     var showsSemanticTint: Bool = true
+    var winterTiming: String? = nil
     let onOpenMapLayer: (MapLayer) -> Void
     let onOpenAlerts: () -> Void
     let onOpenWinterDetail: (Int) -> Void
@@ -57,7 +58,7 @@ struct PrimaryAwarenessHeroView: View {
                 )
             )
             .accessibilityLabel(contract.label)
-            .accessibilityValue(contract.value)
+            .accessibilityValue([winterTiming, contract.value].compactMap { $0 }.joined(separator: ". "))
             .accessibilityHintIfNeeded(contract.hint)
             .accessibilityIdentifier("summary-primary-awareness")
         }
@@ -78,10 +79,20 @@ struct PrimaryAwarenessHeroView: View {
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 5) {
+                    if primary.source == .winterImpacts {
+                        Text("Winter Impacts")
+                            .font(.footnote.weight(.medium))
+                            .todaySupportingText()
+                    }
+
                     Text(primary.title)
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    if let winterTiming {
+                        timingText(winterTiming)
+                    }
 
                     Text(primary.detail)
                         .font(.subheadline)

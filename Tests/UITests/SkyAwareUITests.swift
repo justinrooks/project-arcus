@@ -178,7 +178,7 @@ final class SkyAwareUITests: XCTestCase {
             scrollUntilHittable(rail, in: scroll)
             XCTAssertTrue(rail.isHittable)
             XCTAssertGreaterThan(rail.frame.minY, fire.frame.maxY)
-            XCTAssertTrue(rail.label.contains("Day 2"))
+            XCTAssertFalse(rail.label.contains("Day 2"))
             XCTAssertTrue(rail.label.contains("Winter Impacts Possible"))
             XCTAssertTrue(rail.label.contains("Snow accumulation"))
             XCTAssertTrue(rail.label.contains("Major"))
@@ -216,6 +216,13 @@ final class SkyAwareUITests: XCTestCase {
                 "Overall shows no local impact. Individual component forecasts indicate possible impacts."
             ].exists)
             attachScreenshot(app, named: "winter-impacts-component-conflict-\(appearance)")
+            app.navigationBars["Winter Impacts"].buttons.firstMatch.tap()
+            scrollUntilHittable(rail, in: scroll)
+            XCTAssertTrue(rail.label.contains("Overall shows no local impact"))
+            XCTAssertTrue(rail.label.contains("Snow accumulation (Minor)"))
+            attachScreenshot(app, named: "winter-impacts-rail-conflict-\(appearance)")
+            rail.tap()
+            XCTAssertTrue(app.navigationBars["Winter Impacts"].waitForExistence(timeout: 5))
             app.buttons["Move outside forecast"].tap()
             let moved = XCTNSPredicateExpectation(
                 predicate: NSPredicate(format: "label == %@", "Unavailable for this location"), object: snow
@@ -248,21 +255,35 @@ final class SkyAwareUITests: XCTestCase {
         let hero = app.buttons["summary-primary-awareness"]
         XCTAssertTrue(hero.waitForExistence(timeout: 10))
         XCTAssertEqual(hero.label, "Severe Thunderstorm Warning")
+        let scroll = app.scrollViews["summary-scroll"]
+        let rail = app.buttons["summary-winter-impacts-rail"]
+        XCTAssertTrue(rail.waitForExistence(timeout: 5))
+        scrollUntilHittable(rail, in: scroll)
+        XCTAssertTrue(rail.label.contains(day == 1 ? "Moderate Impacts" : "Major Impacts"))
+        attachScreenshot(app, named: "winter-impacts-official-rail-day\(day)-\(appearance)")
+        scroll.swipeDown()
         app.buttons["Remove highest alert"].tap()
         XCTAssertEqual(hero.label, "Tornado Watch")
         app.buttons["Remove highest alert"].tap()
-        XCTAssertEqual(hero.label, "Winter Impacts")
         let severity = day == 1 ? "Moderate" : "Major"
-        XCTAssertEqual(hero.value as? String, "\(severity) overall impacts forecast for Day \(day).")
+        XCTAssertEqual(hero.label, "\(severity) Winter Impacts")
+        let heroValue = hero.value as? String ?? ""
+        XCTAssertTrue(heroValue.contains(day == 1 ? "travel may be hazardous" : "dangerous travel"))
+        XCTAssertTrue(heroValue.localizedCaseInsensitiveContains("today") || heroValue.localizedCaseInsensitiveContains("tomorrow"))
+        XCTAssertFalse(heroValue.contains("Day \(day)"))
 
-        let rail = app.buttons["summary-winter-impacts-rail"]
-        XCTAssertTrue(rail.label.contains("Day \(day)"))
+        XCTAssertFalse(rail.label.contains("Day \(day)"))
         XCTAssertTrue(rail.label.contains("Snow accumulation"))
+        XCTAssertEqual(rail.label.contains("Snow accumulation (Major)"), day == 1)
+        XCTAssertEqual(rail.label.contains("Higher impact: Extreme Impacts"), day == 1)
+        XCTAssertFalse(rail.label.contains("\(severity) Impacts"))
         XCTAssertFalse(rail.label.contains("Minor"))
         XCTAssertFalse(rail.label.contains("Winter Impacts Possible"))
-        let scroll = app.scrollViews["summary-scroll"]
         scrollUntilHittable(hero, in: scroll)
         attachScreenshot(app, named: "winter-impacts-hero-day\(day)-\(appearance)")
+        scrollUntilHittable(rail, in: scroll)
+        attachScreenshot(app, named: "winter-impacts-hero-aligned-rail-day\(day)-\(appearance)")
+        if !hero.isHittable { scroll.swipeDown() }
         hero.tap()
 
         XCTAssertTrue(app.navigationBars["Winter Impacts"].waitForExistence(timeout: 5))
@@ -281,6 +302,7 @@ final class SkyAwareUITests: XCTestCase {
         app.buttons["Accept updated forecast"].tap()
         let heroElement = app.descendants(matching: .any).matching(identifier: "summary-primary-awareness").firstMatch
         XCTAssertEqual(heroElement.label, "No Immediate Severe Threats")
+        XCTAssertEqual(heroElement.value as? String, "Winter weather is still possible. See the local forecast below.")
         XCTAssertFalse(hero.exists)
         app.buttons["Accept updated forecast"].tap()
         XCTAssertEqual(heroElement.label, "Risk Data Unavailable")
