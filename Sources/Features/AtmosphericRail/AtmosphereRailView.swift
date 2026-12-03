@@ -10,7 +10,6 @@ import ArcusCore
 
 struct AtmosphericConditionsCard: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let weather: SummaryWeather?
     let airQuality: AirQualityCurrentResponse?
     var isOffline: Bool = false
@@ -53,21 +52,18 @@ struct AtmosphericConditionsCard: View {
 
     @ViewBuilder
     private var metricsStrip: some View {
-        Group {
-            if adaptiveLayout.usesVerticalMetricRows {
-                VStack(alignment: .leading, spacing: SkyAwareSpacing.standard) {
-                    ForEach(model.secondaryMetrics) { metric in
-                        AtmosphericMetricColumn(metric: metric, layout: .stacked)
-                    }
-                }
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    AtmosphericMetricsGrid(metrics: model.secondaryMetrics)
-                    AtmosphericMetricsStack(metrics: model.secondaryMetrics)
+        if adaptiveLayout.usesVerticalMetricRows {
+            VStack(alignment: .leading, spacing: SkyAwareSpacing.standard) {
+                ForEach(model.secondaryMetrics) { metric in
+                    AtmosphericMetricColumn(metric: metric, layout: .stacked)
                 }
             }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                AtmosphericMetricsGrid(metrics: model.secondaryMetrics)
+                AtmosphericMetricsStack(metrics: model.secondaryMetrics)
+            }
         }
-        .animation(SkyAwareMotion.settle(reduceMotion), value: model.secondaryMetrics)
     }
 }
 
@@ -90,6 +86,7 @@ struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
         let detail: String?
         let semanticAccent: AirQualityPresentation.SemanticAccent?
         let accessibilityValue: String?
+        let rollValue: Double?
 
         init(
             kind: Kind,
@@ -98,7 +95,8 @@ struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
             iconName: String? = nil,
             detail: String? = nil,
             semanticAccent: AirQualityPresentation.SemanticAccent? = nil,
-            accessibilityValue: String? = nil
+            accessibilityValue: String? = nil,
+            rollValue: Double? = nil
         ) {
             self.kind = kind
             self.title = title
@@ -107,6 +105,7 @@ struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
             self.detail = detail
             self.semanticAccent = semanticAccent
             self.accessibilityValue = accessibilityValue
+            self.rollValue = rollValue
         }
 
         var id: String { kind.id }
@@ -144,7 +143,8 @@ struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
                 detail: visibility,
                 accessibilityValue: visibility.map {
                     "\(weather?.visibility.map(Self.formatVisibility) ?? "—"), \($0)"
-                } ?? "Unavailable"
+                } ?? "Unavailable",
+                rollValue: weather?.visibility?.converted(to: .miles).value
             ),
             .init(
                 kind: .pressure,
@@ -154,14 +154,16 @@ struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
                 detail: pressureTrend?.label,
                 accessibilityValue: weather.map {
                     "\(Self.formatPressure($0.pressure)), \(pressureTrend?.label ?? "trend unavailable")"
-                } ?? "Unavailable"
+                } ?? "Unavailable",
+                rollValue: weather?.pressure.converted(to: .inchesOfMercury).value
             ),
             .init(
                 kind: .humidity,
                 title: "Humidity",
                 value: humidity ?? "—",
                 iconName: "humidity.fill",
-                accessibilityValue: humidity ?? "Unavailable"
+                accessibilityValue: humidity ?? "Unavailable",
+                rollValue: weather.map { $0.humidity * 100 }
             ),
             .init(
                 kind: .wind,
@@ -277,7 +279,6 @@ struct AirQualityPresentation: Sendable, Equatable {
 
 private struct AtmosphericMetricsGrid: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let metrics: [AtmosphericConditionsDisplayModel.Metric]
 
@@ -295,7 +296,6 @@ private struct AtmosphericMetricsGrid: View {
             metricRow(bottomRow)
         }
         .frame(maxWidth: .infinity, alignment: .center)
-        .animation(SkyAwareMotion.settle(reduceMotion), value: metrics)
     }
 
     private func metricRow(_ rowMetrics: [AtmosphericConditionsDisplayModel.Metric]) -> some View {
@@ -304,13 +304,11 @@ private struct AtmosphericMetricsGrid: View {
                 AtmosphericMetricColumn(metric: metric, layout: .rail)
                     .padding(.horizontal, 4)
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .center)))
 
                 if index < rowMetrics.count - 1 {
                     Divider()
                         .overlay(colorScheme == .dark ? .white.opacity(0.12) : .black.opacity(0.08))
                         .padding(.vertical, 2)
-                        .transition(.opacity)
                 }
             }
         }
@@ -319,24 +317,22 @@ private struct AtmosphericMetricsGrid: View {
 }
 
 private struct AtmosphericMetricsStack: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let metrics: [AtmosphericConditionsDisplayModel.Metric]
 
     var body: some View {
         VStack(alignment: .leading, spacing: SkyAwareSpacing.standard) {
             ForEach(metrics) { metric in
                 AtmosphericMetricColumn(metric: metric, layout: .stacked)
-                    .transition(.opacity.combined(with: .offset(y: 4)))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .animation(SkyAwareMotion.settle(reduceMotion), value: metrics)
     }
 }
 
 private struct AtmosphericMetricColumn: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum Layout {
         case rail
@@ -361,7 +357,13 @@ private struct AtmosphericMetricColumn: View {
                 if let iconName = metric.iconName {
                     Image(systemName: iconName)
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(iconColor)
+                        .animation(SkyAwareMotion.settle(reduceMotion)) {
+                            $0.foregroundStyle(iconColor)
+                        }
+                        .transaction(value: metric.semanticAccent != nil) { transaction in
+                            transaction.animation = nil
+                            transaction.disablesAnimations = true
+                        }
                         .accessibilityHidden(true)
                 }
 
@@ -374,6 +376,13 @@ private struct AtmosphericMetricColumn: View {
                 .frame(maxWidth: .infinity)
 
             Text(metric.value)
+                .contentTransition(metric.rollValue.map { .numericText(value: $0) } ?? .identity)
+                .animation(SkyAwareMotion.message(reduceMotion || metric.rollValue == nil), value: metric.value)
+                .transaction(value: metric.rollValue != nil) { transaction in
+                    // Availability changes should disclose the new reading or the dash immediately.
+                    transaction.animation = nil
+                    transaction.disablesAnimations = true
+                }
                 .font(.body.weight(.semibold))
                 .foregroundStyle(valueColor)
                 .monospacedDigit()
@@ -384,6 +393,8 @@ private struct AtmosphericMetricColumn: View {
 
             if let detail = metric.detail {
                 Text(detail)
+                    .contentTransition(metric.kind == .visibility ? .opacity : .identity)
+                    .animation(SkyAwareMotion.message(reduceMotion || metric.kind != .visibility), value: detail)
                     .font(.caption)
                     .foregroundStyle(
                         metric.semanticAccent == nil
@@ -396,6 +407,7 @@ private struct AtmosphericMetricColumn: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity)
+                    .transition(.identity)
             }
 
         }
@@ -594,3 +606,86 @@ private enum AtmosphericConditionsPreviewData {
         pressureTrend: "falling"
     )
 }
+
+#if DEBUG
+struct TodayMotionFixture: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let initialAlerts: [AlertDTO]
+    let expandedAlerts: [AlertDTO]
+
+    private enum Revision {
+        case initial, unchanged, weather, concurrent, expanded, expired
+
+        var hasUpdatedAirQuality: Bool {
+            switch self {
+            case .initial, .unchanged, .weather: false
+            case .concurrent, .expanded, .expired: true
+            }
+        }
+    }
+
+    @State private var revision = Revision.initial
+
+    var body: some View {
+        let alerts: [AlertDTO] = switch revision {
+        case .concurrent: initialAlerts
+        case .expanded: expandedAlerts
+        default: []
+        }
+
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Button("Reapply readings") { revision = .unchanged }
+                        .accessibilityValue(reduceMotion ? "Reduce Motion on" : "Reduce Motion off")
+                    Button("Update weather") { revision = .weather }
+                    Button("Update weather, air quality and alerts") { revision = .concurrent }
+                    Button("Add watch and warning details") { revision = .expanded }
+                    Button("Expire local alerts") { revision = .expired }
+
+                    AtmosphericConditionsCard(
+                        weather: weather,
+                        airQuality: revision.hasUpdatedAirQuality
+                            ? AtmosphericConditionsPreviewData.validAirQuality
+                            : AtmosphericConditionsPreviewData.hiddenAirQuality
+                    )
+                    ActiveAlertSummaryView(
+                        mesos: [],
+                        alerts: alerts,
+                        localAlertsDisplayState: .current(
+                            content: alerts.isEmpty ? .empty : .populated,
+                            source: .live
+                        )
+                    )
+                }
+                .padding()
+            }
+            .navigationTitle("Today")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var weather: SummaryWeather {
+        let (humidity, visibility): (Double, Double) = switch revision {
+        case .initial, .unchanged: (0.45, 8)
+        case .weather: (0.71, 10)
+        case .concurrent, .expanded, .expired: (0.62, 7)
+        }
+        return SummaryWeather(
+            temperature: .init(value: 58, unit: .fahrenheit),
+            symbolName: "cloud.sun.fill",
+            conditionText: "Cool and steady",
+            asOf: revision == .initial ? .distantPast : .now,
+            dewPoint: .init(value: 52, unit: .fahrenheit),
+            humidity: humidity,
+            windSpeed: .init(value: 8, unit: .milesPerHour),
+            windGust: nil,
+            windDirection: "NW",
+            pressure: .init(value: 30.04, unit: .inchesOfMercury),
+            pressureTrend: "steady",
+            visibility: .init(value: visibility, unit: .miles)
+        )
+    }
+}
+#endif

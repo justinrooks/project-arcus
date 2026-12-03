@@ -1075,6 +1075,111 @@ final class SkyAwareUITests: XCTestCase {
     }
 
     @MainActor
+    func testTodayAcceptedMotionPreservesReadingsAndWarningSemantics() throws {
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        settings.launch()
+        let motionSetting = settings.switches["Reduce Motion"]
+        if !motionSetting.exists {
+            let motion = settings.staticTexts["Motion"]
+            if !motion.exists {
+                let accessibility = settings.staticTexts["Accessibility"]
+                for _ in 0..<4 where !accessibility.isHittable {
+                    settings.swipeUp()
+                }
+                XCTAssertTrue(accessibility.isHittable)
+                accessibility.tap()
+            }
+            XCTAssertTrue(motion.waitForExistence(timeout: 10))
+            motion.tap()
+        }
+        XCTAssertTrue(motionSetting.waitForExistence(timeout: 10))
+        let originalMotionValue = try XCTUnwrap(motionSetting.value as? String)
+        func setReduceMotion(_ value: String) {
+            settings.activate()
+            guard motionSetting.value as? String != value else { return }
+            // Settings exposes the full row as a switch. The control itself is at the trailing edge.
+            motionSetting.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+            let changed = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "value == %@", value),
+                object: motionSetting
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed)
+        }
+        defer {
+            setReduceMotion(originalMotionValue)
+            settings.terminate()
+        }
+
+        for reduceMotion in [false, true] {
+            setReduceMotion(reduceMotion ? "1" : "0")
+            let app = XCUIApplication()
+            app.launchEnvironment["UI_TESTS_TODAY_MOTION"] = "1"
+            app.launchEnvironment["UI_TESTS_STATIC_HOME"] = "1"
+            app.launchEnvironment["UI_TESTS_FORCE_ONBOARDING_COMPLETE"] = "1"
+            app.launchEnvironment["UI_TESTS_LOCATION_AUTH_MODE"] = "authorized"
+            app.launchEnvironment["UI_TESTS_COLOR_SCHEME"] = reduceMotion ? "dark" : "light"
+            if reduceMotion {
+                app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"]
+            }
+            app.launch()
+            let summary = app.scrollViews.firstMatch
+            let reapply = app.buttons["Reapply readings"]
+            XCTAssertTrue(reapply.waitForExistence(timeout: 10))
+            XCTAssertEqual(reapply.value as? String, reduceMotion ? "Reduce Motion on" : "Reduce Motion off")
+            func metric(_ label: String) -> XCUIElement {
+                summary.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+            }
+            let visibility = metric("Visibility")
+            let humidity = metric("Humidity")
+            let airQuality = metric("Air Quality")
+            let warning = app.buttons["local-alert-row-ui-test-warning-001"]
+            let watch = app.buttons["local-alert-row-ui-test-watch-001"]
+            let warningDetails = warning.staticTexts.containing(
+                NSPredicate(format: "label CONTAINS %@", "Destructive winds possible")
+            ).firstMatch
+            let empty = app.descendants(matching: .any)["summary-local-alerts-no-active-rail"].firstMatch
+
+            XCTAssertEqual(visibility.value as? String, "8.0 mi, Reduced")
+            let settledFrame = visibility.frame
+            reapply.tap()
+            XCTAssertEqual(visibility.value as? String, "8.0 mi, Reduced")
+            XCTAssertEqual(visibility.frame, settledFrame)
+
+            app.buttons["Update weather"].tap()
+            XCTAssertEqual(visibility.value as? String, "10.0 mi, Good")
+            XCTAssertEqual(humidity.value as? String, "71%")
+            XCTAssertTrue((airQuality.value as? String)?.contains("46, good") == true)
+
+            app.buttons["Update weather, air quality and alerts"].tap()
+            XCTAssertTrue(warning.exists)
+            XCTAssertFalse(empty.exists)
+            XCTAssertEqual(visibility.value as? String, "7.0 mi, Reduced")
+            XCTAssertEqual(humidity.value as? String, "62%")
+            XCTAssertTrue((airQuality.value as? String)?.contains("121, unhealthy for sensitive groups") == true)
+            XCTAssertFalse(warningDetails.exists)
+
+            app.buttons["Add watch and warning details"].tap()
+            XCTAssertTrue(watch.exists)
+            XCTAssertTrue(warningDetails.exists)
+            scrollUntilHittable(warning, in: summary, timeout: 10)
+            XCTAssertTrue(warning.isHittable)
+            attachScreenshot(app, named: reduceMotion ? "today-motion-reduced-warning" : "today-motion-warning")
+
+            let expire = app.buttons["Expire local alerts"]
+            for _ in 0..<4 where !expire.isHittable {
+                summary.swipeDown()
+            }
+            XCTAssertTrue(expire.isHittable)
+            expire.tap()
+            XCTAssertFalse(warning.exists)
+            XCTAssertFalse(watch.exists)
+            XCTAssertTrue(empty.exists)
+            XCTAssertEqual(humidity.value as? String, "62%")
+            app.terminate()
+        }
+    }
+
+    @MainActor
     func testStormSetupSummaryOpensDetail() throws {
         let app = launchStormSetupFixtureApp(colorScheme: nil)
 
