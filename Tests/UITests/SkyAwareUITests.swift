@@ -298,20 +298,18 @@ final class SkyAwareUITests: XCTestCase {
         let screenshotVariant = accessibilityText ? "\(appearance)-ax-xxxl" : appearance
         attachScreenshot(app, named: "winter-impacts-hero-day\(day)-\(screenshotVariant)")
         scrollToWinterRail(rail, in: scroll)
-        if accessibilityText, rail.frame.maxY > scroll.frame.maxY - 16 {
-            let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
-            let end = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0)
-        }
         XCTAssertTrue(rail.isHittable)
         if accessibilityText {
-            XCTAssertTrue(scroll.frame.contains(rail.frame), "The large-text screenshot must include the full card.")
-        }
-        attachScreenshot(app, named: "winter-impacts-hero-aligned-rail-day\(day)-\(screenshotVariant)")
-        if accessibilityText {
+            captureScrollableWinterRail(rail, in: scroll, app: app, name: "winter-impacts-rail-\(screenshotVariant)")
+            scrollToWinterRail(rail, in: scroll)
+            rail.tap()
+            XCTAssertTrue(app.navigationBars["Winter Impacts"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["winter-outlook-day-\(day)"].isSelected)
+            XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "\(severity) Impacts")
             app.terminate()
             return
         }
+        attachScreenshot(app, named: "winter-impacts-hero-aligned-rail-day\(day)-\(screenshotVariant)")
         if !hero.isHittable { scroll.swipeDown() }
         hero.tap()
 
@@ -345,6 +343,36 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertEqual(heroElement.label, "Risk Data Unavailable")
         XCTAssertFalse(rail.exists)
         app.terminate()
+    }
+
+    @MainActor
+    private func captureScrollableWinterRail(
+        _ rail: XCUIElement, in scroll: XCUIElement, app: XCUIApplication, name: String
+    ) {
+        let viewport = scroll.frame.insetBy(dx: 0, dy: 8)
+        let lower = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+        let upper = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        for _ in 0..<8 where rail.frame.minY < viewport.minY {
+            upper.press(forDuration: 0.05, thenDragTo: lower, withVelocity: .slow, thenHoldForDuration: 0.1)
+        }
+        let firstFrame = rail.frame
+        XCTAssertTrue((viewport.minY..<viewport.maxY).contains(firstFrame.minY), "Expected to reach the top of the rail.")
+
+        var coveredHeight: CGFloat = 0
+        for index in 1...8 {
+            let frame = rail.frame
+            let visible = viewport.intersection(frame)
+            guard !visible.isNull, visible.height > 0 else {
+                XCTFail("Expected part of the rail to be visible in capture \(index).")
+                return
+            }
+            XCTAssertLessThanOrEqual(visible.minY - frame.minY, coveredHeight, "Rail captures must overlap.")
+            coveredHeight = max(coveredHeight, visible.maxY - frame.minY)
+            attachScreenshot(app, named: "\(name)-\(index)")
+            if coveredHeight >= frame.height { return }
+            lower.press(forDuration: 0.05, thenDragTo: upper, withVelocity: .slow, thenHoldForDuration: 0.1)
+        }
+        XCTFail("Expected to reach the bottom of the rail after scrolling.")
     }
 
     @MainActor
