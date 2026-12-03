@@ -3,10 +3,7 @@ import SwiftUI
 
 /// Push from a Today entry with its selected source day and the owner's live accepted inputs.
 struct WinterImpactsDetailView: View {
-    @Binding private var accepted: WSSIAcceptedAssessment?
-    private let locationAt: (Date) -> WSSIAcceptedAssessment.Location?
-    private let locationExpiry: () -> Date?
-    private let isEnabled: () -> Bool
+    private let inputs: TodayWinterImpactsInputs
     private let timeZone: TimeZone?
     @Environment(RuntimeConnectivityState.self) private var connectivity: RuntimeConnectivityState?
     @State private var selectedDay: Int
@@ -20,31 +17,25 @@ struct WinterImpactsDetailView: View {
         timeZone: TimeZone? = nil
     ) {
         self.init(
-            initialDay: initialDay, accepted: .constant(accepted),
-            locationAt: { _ in currentLocation }, locationExpiry: { nil }, isEnabled: { enabled }, timeZone: timeZone
+            initialDay: initialDay,
+            inputs: .init(
+                accepted: .constant(accepted), refreshActive: .constant(false), locationAt: { _ in currentLocation },
+                locationExpiry: { nil }, isEnabled: { enabled }
+            ),
+            timeZone: timeZone
         )
     }
 
-    init(
-        initialDay: Int,
-        accepted: Binding<WSSIAcceptedAssessment?>,
-        locationAt: @escaping (Date) -> WSSIAcceptedAssessment.Location?,
-        locationExpiry: @escaping () -> Date?,
-        isEnabled: @escaping () -> Bool,
-        timeZone: TimeZone?
-    ) {
+    init(initialDay: Int, inputs: TodayWinterImpactsInputs, timeZone: TimeZone?) {
         _selectedDay = State(initialValue: (1...3).contains(initialDay) ? initialDay : 1)
-        _accepted = accepted
-        self.locationAt = locationAt
-        self.locationExpiry = locationExpiry
-        self.isEnabled = isEnabled
+        self.inputs = inputs
         self.timeZone = timeZone
     }
 
     var body: some View {
         let now = max(clockChange, .now)
-        let revisions = accepted?.periods.compactMap { $0.assessment.revision } ?? []
-        let dates = revisions.flatMap { [$0.validFrom, $0.validTo] } + [locationExpiry()].compactMap { $0 }
+        let revisions = inputs.revisions
+        let dates = revisions.flatMap { [$0.validFrom, $0.validTo] } + inputs.locationDeadlines
         let midnights = timeZone.map { zone -> [Date] in
             guard let lastStart = revisions.map(\.validFrom).max(),
                   let lastEnd = revisions.map(\.validTo).max() else { return [] }
@@ -60,9 +51,7 @@ struct WinterImpactsDetailView: View {
         } ?? []
         TimelineView(.explicit([now] + Set((dates + midnights).filter { $0 > now }).sorted())) { context in
             let time = max(context.date, .now)
-            let projection = WinterImpactsPresentation(
-                accepted: accepted, currentLocation: locationAt(time), enabled: isEnabled(), at: time
-            )
+            let projection = inputs.projection(at: time)
             if let day = projection.days.first(where: { $0.number == selectedDay }) {
                 ScrollView {
                     WinterImpactsDetailContent(
@@ -406,6 +395,29 @@ struct TodayWinterImpactsInputs {
     let locationAt: (Date) -> WSSIAcceptedAssessment.Location?
     let locationExpiry: () -> Date?
     let isEnabled: () -> Bool
+    var stationarySinceAt: (Date) -> Date? = { _ in nil }
+    var allowsAssessment: (WSSIAcceptedAssessment) -> Bool = { _ in true }
+
+    private var applicableAssessment: WSSIAcceptedAssessment? {
+        guard let assessment = accepted.wrappedValue, allowsAssessment(assessment) else { return nil }
+        return assessment
+    }
+
+    var revisions: [WSSIAcceptedRevision] {
+        applicableAssessment?.periods.compactMap { $0.assessment.revision } ?? []
+    }
+
+    var locationDeadlines: [Date] {
+        let assessedExpiry = applicableAssessment.map { WinterImpactsPresentation.observationExpiry($0.location) }
+        return [locationExpiry(), assessedExpiry].compactMap { $0 }
+    }
+
+    func projection(at time: Date) -> WinterImpactsPresentation {
+        .init(
+            accepted: applicableAssessment, currentLocation: locationAt(time), enabled: isEnabled(), at: time,
+            stationarySince: stationarySinceAt(time)
+        )
+    }
 }
 
 extension EnvironmentValues {
@@ -425,7 +437,12 @@ struct TodayWinterImpactsScope: ViewModifier {
         content
             .environment(\.todayWinterImpacts, TodayWinterImpactsInputs(
                 accepted: $accepted, refreshActive: $refreshActive, locationAt: currentLocation(at:),
-                locationExpiry: { locationSession?.acceptedPointExpiresAt }, isEnabled: { choice == true }
+                locationExpiry: { locationSession?.acceptedPointExpiresAt }, isEnabled: { choice == true },
+                stationarySinceAt: { time in
+                    guard let locationSession else { return nil }
+                    return locationSession.stationaryEvidenceStart(for: locationSession.acceptedCurrentPoint(at: time))
+                },
+                allowsAssessment: { dependencies.wssi?.allowsPresentation(of: $0) == true }
             ))
             .task {
                 refreshActive = false
@@ -482,8 +499,8 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
     var body: some View {
         if let inputs {
             let now = max(clockChange, .now)
-            let revisions = inputs.accepted.wrappedValue?.periods.compactMap { $0.assessment.revision } ?? []
-            let dates = revisions.flatMap { [$0.validFrom, $0.validTo] } + [inputs.locationExpiry()].compactMap { $0 }
+            let revisions = inputs.revisions
+            let dates = revisions.flatMap { [$0.validFrom, $0.validTo] } + inputs.locationDeadlines
             let midnights = timeZone.map {
                 WinterImpactsPresentation.ForecastWindow.calendarBoundaries(
                     after: now, before: revisions.map(\.validTo).max() ?? now, timeZone: $0
@@ -492,10 +509,7 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
 
             TimelineView(.explicit([now] + Set((dates + midnights).filter { $0 > now }).sorted())) { context in
                 let time = max(context.date, .now)
-                let projection = WinterImpactsPresentation(
-                    accepted: inputs.accepted.wrappedValue, currentLocation: inputs.locationAt(time),
-                    enabled: inputs.isEnabled(), at: time
-                )
+                let projection = inputs.projection(at: time)
                 awareness(.init(
                     projection: projection, refreshActive: inputs.refreshActive.wrappedValue,
                     time: time, timeZone: timeZone, openDetail: { selectedDay = $0 }
@@ -508,10 +522,7 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
                 clockChange = .now
             }
             .navigationDestination(item: $selectedDay) { day in
-                WinterImpactsDetailView(
-                    initialDay: day, accepted: inputs.accepted, locationAt: inputs.locationAt,
-                    locationExpiry: inputs.locationExpiry, isEnabled: inputs.isEnabled, timeZone: timeZone
-                )
+                WinterImpactsDetailView(initialDay: day, inputs: inputs, timeZone: timeZone)
             }
         } else {
             awareness(nil)

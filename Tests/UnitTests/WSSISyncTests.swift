@@ -61,16 +61,23 @@ struct WSSISyncTests {
             container: try container(nil), enabled: true, preferenceAdmission: gate,
             currentLocation: {
                 checks += 1
-                if checks == 1 { await hold.suspend() }
+                if checks == 3 { await hold.suspend() }
                 return location
             }
         )
+        let accepted = try #require(try await foreground.assessment(at: .now))
+        #expect(foreground.allowsPresentation(of: accepted))
         let read = Task { try await foreground.assessment(at: .now) }
         await hold.waitUntilSuspended()
         gate.update(false)
+        #expect(!foreground.allowsPresentation(of: accepted))
         gate.update(true)
+        #expect(!foreground.allowsPresentation(of: accepted))
         await hold.release()
         #expect(try await read.value == nil)
+        await foreground.setEnabled(true, preferenceRevision: gate.snapshot().revision)
+        let replacement = try #require(try await foreground.assessment(at: .now))
+        #expect(foreground.allowsPresentation(of: replacement))
     }
     @Test @MainActor func disabledPreferenceFencesQueuedOffer() async throws {
         let suite = "WinterImpactsFenceTests.\(UUID())"
@@ -467,7 +474,11 @@ struct WSSISyncTests {
             return .init(status: 503, headers: ["Retry-After": "2"], data: nil)
         }
         let time = try Date.ISO8601FormatStyle().parse("2026-11-24T00:00:00Z")
-        var location = WSSIAcceptedAssessment.Location(point: .init(latitude: 0.25, longitude: 0.75), h3Cell: 1, observedAt: .distantPast)
+        let inside = Coordinate2D(latitude: 0.49999, longitude: 0.50001)
+        let outside = Coordinate2D(latitude: 0.50001, longitude: 0.49999)
+        let cell = try SwiftyH3Hasher().h3Cell(for: inside.location)
+        try #require(try SwiftyH3Hasher().h3Cell(for: outside.location) == cell)
+        var location = WSSIAcceptedAssessment.Location(point: inside, h3Cell: cell, observedAt: time)
         let foreground = WSSIForeground(
             client: ForgeWSSIClient(origin: URL(string: "https://wssi.example.test")!, http: http),
             container: container,
@@ -504,7 +515,12 @@ struct WSSISyncTests {
         await foreground.offerRefresh()
         #expect(await nextUpdate(from: activity) == true)
         #expect(await http.requests.count == 1)
-        location = .init(point: .init(latitude: 10, longitude: 10), h3Cell: 2, observedAt: .distantPast)
+        location = .init(point: outside, h3Cell: cell, observedAt: time + 1)
+        let pendingMove = WinterImpactsPresentation(
+            accepted: cached, currentLocation: location, enabled: true, at: time + 1, stationarySince: time + 1
+        )
+        #expect(pendingMove.days[0].components[0].impact == .offLocation)
+        #expect(pendingMove.railDay(winterOwnsHero: false) == nil)
         let moved = try #require(try await reader.assessment(at: time))
         #expect(moved.location == location)
         #expect(moved.periods[3].assessment.impact == .noMatchUnknownCoverage)
@@ -547,6 +563,71 @@ struct WSSISyncTests {
         #expect(recovered.periods[3].assessment.revision == retained.revision)
     }
 
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func stationaryCaptureKeepsAcceptedWinterMeaningWhileReassessmentWaits() async throws {
+        let fixture = SyncFixture().replacingFirstSlot()
+        let manifest = try fixture.manifest(advertised: 1)
+        let url = try temporaryStore()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try await seedForegroundStore(at: url, fixture: fixture, manifest: manifest)
+        let time = try Date.ISO8601FormatStyle().parse("2026-11-24T00:00:00Z")
+        let original = WSSIAcceptedAssessment.Location(
+            point: .init(latitude: 0.25, longitude: 0.75), h3Cell: 1, observedAt: time
+        )
+        let fresh = WSSIAcceptedAssessment.Location(
+            point: original.point, h3Cell: original.h3Cell, observedAt: time + 10
+        )
+        var location = original
+        let gate = SyncGate()
+        let ready = AsyncStream<Void>.makeStream()
+        var checks = 0
+        let foreground = WSSIForeground(
+            client: ForgeWSSIClient(origin: URL(string: "https://wssi.example.test")!,
+                                    http: SyncHTTP { _, _ in throw URLError(.notConnectedToInternet) }),
+            container: try container(url),
+            enabled: true,
+            currentLocation: {
+                checks += 1
+                if checks == 4 {
+                    ready.continuation.yield()
+                    await gate.suspend()
+                }
+                return location
+            }
+        )
+        let accepted = try #require(try await foreground.assessment(at: time))
+        try #require(accepted.periods.first?.assessment.impact == .match(.major))
+        location = fresh
+        let read = Task {
+            defer { ready.continuation.finish() }
+            return try await foreground.assessment(at: fresh.observedAt)
+        }
+        var readiness = ready.stream.makeAsyncIterator()
+        try #require(await readiness.next() != nil, "Reassessment must still be in flight.")
+        await gate.waitUntilSuspended()
+        let inputs = TodayWinterImpactsInputs(
+            accepted: .constant(accepted), refreshActive: .constant(false), locationAt: { _ in fresh },
+            locationExpiry: { WinterImpactsPresentation.observationExpiry(fresh) }, isEnabled: { true },
+            stationarySinceAt: { _ in original.observedAt }
+        )
+        let between = inputs.projection(at: fresh.observedAt)
+        let primary = SummaryAwarenessPrimaryState.resolve(
+            stormRisk: .allClear, severeRisk: .allClear, fireRisk: .clear, alerts: [],
+            todayContentState: .current, isStormRiskResolving: false, isSevereRiskResolving: false,
+            isFireRiskResolving: false, isOffline: false, winter: between
+        )
+        await gate.release()
+        #expect(primary == .winter(day: 1, severity: .major))
+        #expect(between.railDay(winterOwnsHero: true)?.number == 1)
+        #expect(between.days[0].overall.impact == .match(.major))
+        let originalExpiry = WinterImpactsPresentation.observationExpiry(original)
+        #expect(inputs.locationDeadlines.contains(originalExpiry))
+        #expect(inputs.projection(at: originalExpiry).days[0].overall.impact == .offLocation)
+        let replacement = try #require(try await read.value)
+        #expect(replacement.location == fresh)
+        #expect(replacement.periods.first?.assessment.impact == .match(.major))
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func foregroundPublishesAcceptedOverallBeforeReconciliationFinishes() async throws {
         let original = SyncFixture()
@@ -577,12 +658,18 @@ struct WSSISyncTests {
         )
         let updates = await foreground.assessmentUpdates()
         #expect(await receivesSignal(from: updates))
-        #expect(try await foreground.assessment(at: time)?.periods[0].assessment.revision?.revision == original.revisions[0])
+        let cached = try #require(try await foreground.assessment(at: time))
+        #expect(cached.periods[0].assessment.revision?.revision == original.revisions[0])
 
         await foreground.offerRefresh()
         await overallGeometry.waitUntilSuspended()
         #expect(await receivesSignal(from: updates), "A manifest commit should wake subscribers before geometry arrives.")
-        #expect((try? await foreground.assessment(at: time))?.periods[0].assessment.revision?.revision == original.revisions[0])
+        let manifestOnly = try? await foreground.assessment(at: time)
+        let during = WinterImpactsPresentation(
+            accepted: manifestOnly, currentLocation: cached.location, enabled: true, at: time
+        )
+        #expect(during.railDay(winterOwnsHero: false)?.overall.revision?.revision == original.revisions[0])
+        #expect(during.days[0].overall.impact == .match(.minor))
         await overallGeometry.release()
         await subsequentGeometry.waitUntilSuspended()
         let signaled = await receivesSignal(from: updates)
@@ -595,6 +682,12 @@ struct WSSISyncTests {
         #expect(assessment.periods[0].assessment.revision?.revision == replacement.revisions[0])
         #expect(assessment.periods[0].assessment.impact == .match(.major))
         #expect(assessment.refreshStatus == .notAttempted)
+        let after = WinterImpactsPresentation(
+            accepted: assessment, currentLocation: cached.location, enabled: true, at: time
+        )
+        #expect(after.heroDay?.overall.revision?.revision == replacement.revisions[0])
+        #expect(after.railDay(winterOwnsHero: true)?.overall.impact == .match(.major))
+        #expect(after.days[0].overall.impact == .match(.major))
     }
 
     @Test func foregroundReportsSlotFailureUntilReplacementSucceeds() async throws {

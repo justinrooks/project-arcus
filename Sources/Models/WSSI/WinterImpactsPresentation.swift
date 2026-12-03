@@ -237,19 +237,22 @@ struct WinterImpactsPresentation: Sendable {
         accepted: WSSIAcceptedAssessment?,
         currentLocation: WSSIAcceptedAssessment.Location?,
         enabled: Bool,
-        at time: Date
+        at time: Date,
+        stationarySince: Date? = nil
     ) {
         let applicable: WSSIAcceptedAssessment?
         let missing: Impact
         if !enabled {
             applicable = nil
             missing = .disabled
-        } else if currentLocation == nil || (accepted != nil && accepted?.location != currentLocation) {
-            applicable = nil
-            missing = .offLocation
-        } else {
+        } else if let currentLocation, accepted.map({
+            Self.applies($0.location, to: currentLocation, at: time, stationarySince: stationarySince)
+        }) ?? true {
             applicable = accepted
             missing = .unavailable
+        } else {
+            applicable = nil
+            missing = .offLocation
         }
 
         location = applicable?.location
@@ -269,6 +272,22 @@ struct WinterImpactsPresentation: Sendable {
                 components: WSSIProduct.allCases.filter { $0 != .overallImpact }.map(project)
             )
         }
+    }
+
+    static func observationExpiry(_ location: WSSIAcceptedAssessment.Location) -> Date {
+        location.observedAt + LocationSession.foregroundMaximumAcceptedLocationAge
+    }
+
+    private static func applies(
+        _ assessed: WSSIAcceptedAssessment.Location, to current: WSSIAcceptedAssessment.Location,
+        at time: Date, stationarySince: Date?
+    ) -> Bool {
+        if assessed == current { return true }
+        // The retained assessment keeps its own observation and still expires at its original deadline.
+        guard let stationarySince else { return false }
+        return assessed.point == current.point && assessed.h3Cell == current.h3Cell &&
+            stationarySince <= assessed.observedAt && assessed.observedAt < current.observedAt &&
+            time < observationExpiry(assessed)
     }
 
     private func strongest(by severity: (Day) -> WSSISeverity?) -> Day? {

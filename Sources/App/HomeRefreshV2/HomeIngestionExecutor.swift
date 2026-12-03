@@ -951,7 +951,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                         let fallback, latest.hasSameObservation(as: fallback) {
             BackgroundLocationContextReusePolicy.maximumReuseAge
         } else {
-            await LocationSession.foregroundMaximumAcceptedLocationAge
+            LocationSession.foregroundMaximumAcceptedLocationAge
         }
         let commit = HomeFireProjectionCommit(
             assessment: assessment, acceptingRevision: acceptingRevision,
