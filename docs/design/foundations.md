@@ -966,6 +966,20 @@ It should feel:
 - Native.
 - Purposeful.
 
+## Tactile Precision
+
+SkyAware should feel deliberately crafted, responsive, fluid, and satisfying to interact with.
+
+The interface should convey a subtle sense of physicality: controls acknowledge engagement immediately, related elements move together, changing content retains a recognizable sense of place, and transitions resolve cleanly.
+
+Motion should feel natural and controlled rather than mechanical, abrupt, exaggerated, or decorative. Premium craftsmanship comes from the coordination of response, movement, feedback, and resolution, not the quantity or complexity of animation.
+
+Prefer native platform behavior, restrained feedback, and the simplest implementation that achieves the desired experience.
+
+Unchanged information remains settled. Meaningful changes evolve coherently. Weather meaning, urgency, accessibility, and truthful state presentation always take precedence over motion.
+
+See [Motion and State Transitions](states-accessibility.md#17-motion-and-state-transitions) for behavioral requirements and [Visual Review](visual-review.md) for acceptance.
+
 ## 14.1 Appropriate Motion
 
 Examples include:
