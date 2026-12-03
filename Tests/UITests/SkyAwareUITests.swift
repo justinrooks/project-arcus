@@ -237,10 +237,11 @@ final class SkyAwareUITests: XCTestCase {
 
             verifyWinterImpactsHero(appearance: appearance, day: appearance == "light" ? 1 : 2)
         }
+        verifyWinterImpactsHero(appearance: "dark", day: 2, accessibilityText: true)
     }
 
     @MainActor
-    private func verifyWinterImpactsHero(appearance: String, day: Int) {
+    private func verifyWinterImpactsHero(appearance: String, day: Int, accessibilityText: Bool = false) {
         let app = XCUIApplication()
         app.launchEnvironment["UI_TESTS_FORCE_ONBOARDING_COMPLETE"] = "1"
         app.launchEnvironment["UI_TESTS_LOCATION_AUTH_MODE"] = "authorized"
@@ -250,6 +251,9 @@ final class SkyAwareUITests: XCTestCase {
         app.launchEnvironment["UI_TESTS_WINTER_IMPACTS_RAIL"] = "1"
         app.launchEnvironment["UI_TESTS_COLOR_SCHEME"] = appearance
         app.launchEnvironment["UI_TESTS_WINTER_IMPACTS_HERO_DAY"] = String(day)
+        if accessibilityText {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        }
         app.launch()
 
         let hero = app.buttons["summary-primary-awareness"]
@@ -258,10 +262,12 @@ final class SkyAwareUITests: XCTestCase {
         let scroll = app.scrollViews["summary-scroll"]
         let rail = app.buttons["summary-winter-impacts-rail"]
         XCTAssertTrue(rail.waitForExistence(timeout: 5))
-        scrollUntilHittable(rail, in: scroll)
-        XCTAssertTrue(rail.label.contains(day == 1 ? "Moderate Impacts" : "Major Impacts"))
-        attachScreenshot(app, named: "winter-impacts-official-rail-day\(day)-\(appearance)")
-        scroll.swipeDown()
+        if !accessibilityText {
+            scrollUntilHittable(rail, in: scroll)
+            XCTAssertTrue(rail.label.contains(day == 1 ? "Moderate Impacts" : "Major Impacts"))
+            attachScreenshot(app, named: "winter-impacts-official-rail-day\(day)-\(appearance)")
+            scroll.swipeDown()
+        }
         app.buttons["Remove highest alert"].tap()
         XCTAssertEqual(hero.label, "Tornado Watch")
         app.buttons["Remove highest alert"].tap()
@@ -269,20 +275,40 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertEqual(hero.label, "\(severity) Winter Impacts")
         let heroValue = hero.value as? String ?? ""
         XCTAssertTrue(heroValue.contains(day == 1 ? "travel may be hazardous" : "dangerous travel"))
-        XCTAssertTrue(heroValue.localizedCaseInsensitiveContains("today") || heroValue.localizedCaseInsensitiveContains("tomorrow"))
+        let primaryTiming = heroValue.components(separatedBy: ". ").first ?? ""
+        XCTAssertTrue(primaryTiming.localizedCaseInsensitiveContains("today")
+                      || primaryTiming.localizedCaseInsensitiveContains("tomorrow"))
         XCTAssertFalse(heroValue.contains("Day \(day)"))
 
         XCTAssertFalse(rail.label.contains("Day \(day)"))
         XCTAssertTrue(rail.label.contains("Snow accumulation"))
         XCTAssertEqual(rail.label.contains("Snow accumulation (Major)"), day == 1)
+        let railSections = rail.label.components(separatedBy: "Higher impact:")
+        let primaryRailLabel = railSections[0]
+        XCTAssertTrue(primaryRailLabel.contains("\(severity) Impacts"))
+        XCTAssertTrue(primaryRailLabel.contains(primaryTiming))
+        XCTAssertEqual(railSections.count, day == 1 ? 2 : 1)
         XCTAssertEqual(rail.label.contains("Higher impact: Extreme Impacts"), day == 1)
-        XCTAssertFalse(rail.label.contains("\(severity) Impacts"))
         XCTAssertFalse(rail.label.contains("Minor"))
         XCTAssertFalse(rail.label.contains("Winter Impacts Possible"))
         scrollUntilHittable(hero, in: scroll)
-        attachScreenshot(app, named: "winter-impacts-hero-day\(day)-\(appearance)")
+        let screenshotVariant = accessibilityText ? "\(appearance)-ax-xxxl" : appearance
+        attachScreenshot(app, named: "winter-impacts-hero-day\(day)-\(screenshotVariant)")
         scrollUntilHittable(rail, in: scroll)
-        attachScreenshot(app, named: "winter-impacts-hero-aligned-rail-day\(day)-\(appearance)")
+        if accessibilityText, rail.frame.maxY > scroll.frame.maxY - 16 {
+            let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+            let end = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0)
+        }
+        XCTAssertTrue(rail.isHittable)
+        if accessibilityText {
+            XCTAssertTrue(scroll.frame.contains(rail.frame), "The large-text screenshot must include the full card.")
+        }
+        attachScreenshot(app, named: "winter-impacts-hero-aligned-rail-day\(day)-\(screenshotVariant)")
+        if accessibilityText {
+            app.terminate()
+            return
+        }
         if !hero.isHittable { scroll.swipeDown() }
         hero.tap()
 

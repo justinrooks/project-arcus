@@ -348,7 +348,7 @@ struct WinterImpactsRailButton: View {
                             .accessibilityHidden(true)
                     }
                     .font(.footnote.weight(.medium))
-                    if !winterOwnsHero, let headline = day.railHeadline {
+                    if let headline = day.railHeadline {
                         Text(headline).font(.headline)
                     }
                     if !hazards.isEmpty {
@@ -360,7 +360,7 @@ struct WinterImpactsRailButton: View {
                             .font(.caption)
                             .todaySupportingText()
                     }
-                    if !winterOwnsHero, let timing {
+                    if let timing {
                         Text(timing).font(.caption).todaySupportingText()
                     }
                     if let escalation, let severity = escalation.overall.severity,
