@@ -7,18 +7,21 @@ struct WinterImpactsDetailView: View {
     private let locationAt: (Date) -> WSSIAcceptedAssessment.Location?
     private let locationExpiry: () -> Date?
     private let isEnabled: () -> Bool
+    private let timeZone: TimeZone?
     @Environment(RuntimeConnectivityState.self) private var connectivity: RuntimeConnectivityState?
     @State private var selectedDay: Int
+    @State private var clockChange = Date.distantPast
 
     init(
         initialDay: Int,
         accepted: WSSIAcceptedAssessment?,
         currentLocation: WSSIAcceptedAssessment.Location?,
-        enabled: Bool
+        enabled: Bool,
+        timeZone: TimeZone? = nil
     ) {
         self.init(
             initialDay: initialDay, accepted: .constant(accepted),
-            locationAt: { _ in currentLocation }, locationExpiry: { nil }, isEnabled: { enabled }
+            locationAt: { _ in currentLocation }, locationExpiry: { nil }, isEnabled: { enabled }, timeZone: timeZone
         )
     }
 
@@ -27,44 +30,56 @@ struct WinterImpactsDetailView: View {
         accepted: Binding<WSSIAcceptedAssessment?>,
         locationAt: @escaping (Date) -> WSSIAcceptedAssessment.Location?,
         locationExpiry: @escaping () -> Date?,
-        isEnabled: @escaping () -> Bool
+        isEnabled: @escaping () -> Bool,
+        timeZone: TimeZone?
     ) {
         _selectedDay = State(initialValue: (1...3).contains(initialDay) ? initialDay : 1)
         _accepted = accepted
         self.locationAt = locationAt
         self.locationExpiry = locationExpiry
         self.isEnabled = isEnabled
+        self.timeZone = timeZone
     }
 
     var body: some View {
-        let now = Date.now
-        let boundaries = accepted?.periods.compactMap { $0.assessment.revision }
-            .flatMap { [$0.validFrom, $0.validTo] } ?? []
-        let dates = boundaries + [locationExpiry()].compactMap { $0 }
-        TimelineView(.explicit([now] + Set(dates.filter { $0 > now }).sorted())) { context in
+        let now = max(clockChange, .now)
+        let revisions = accepted?.periods.compactMap { $0.assessment.revision } ?? []
+        let dates = revisions.flatMap { [$0.validFrom, $0.validTo] } + [locationExpiry()].compactMap { $0 }
+        let midnights = timeZone.map { zone -> [Date] in
+            guard let lastStart = revisions.map(\.validFrom).max(),
+                  let lastEnd = revisions.map(\.validTo).max() else { return [] }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            // An ended slot can still change from Today to Yesterday to a named date.
+            let labelHorizon = calendar.date(
+                byAdding: .day, value: 3, to: calendar.startOfDay(for: lastStart)
+            ) ?? lastEnd
+            return WinterImpactsPresentation.ForecastWindow.calendarBoundaries(
+                after: now, before: max(lastEnd, labelHorizon), timeZone: zone
+            )
+        } ?? []
+        TimelineView(.explicit([now] + Set((dates + midnights).filter { $0 > now }).sorted())) { context in
             let time = max(context.date, .now)
             let projection = WinterImpactsPresentation(
                 accepted: accepted, currentLocation: locationAt(time), enabled: isEnabled(), at: time
             )
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Picker("Forecast day", selection: $selectedDay) {
-                        ForEach(projection.days, id: \.number) { day in
-                            Text("Day \(day.number)").tag(day.number)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .accessibilityIdentifier("winter-forecast-day")
-
-                    if let day = projection.days.first(where: { $0.number == selectedDay }) {
-                        WinterImpactsDetailContent(
-                            day: day, refreshStatus: projection.refreshStatus,
-                            isOffline: connectivity?.generalPathAvailability == .unavailable
-                        )
-                    }
+            if let day = projection.days.first(where: { $0.number == selectedDay }) {
+                ScrollView {
+                    WinterImpactsDetailContent(
+                        day: day, projection: projection, selectedDay: $selectedDay,
+                        isOffline: connectivity?.generalPathAvailability == .unavailable,
+                        time: time, timeZone: timeZone
+                    )
+                    .padding(16)
                 }
-                .padding(20)
+                .accessibilityIdentifier("winter-detail-scroll")
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            clockChange = .now
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+            clockChange = .now
         }
         .background(.skyAwareBackground)
         .navigationTitle("Winter Impacts")
@@ -75,8 +90,11 @@ struct WinterImpactsDetailView: View {
 
 private struct WinterImpactsDetailContent: View {
     let day: WinterImpactsPresentation.Day
-    let refreshStatus: WSSIAcceptedAssessment.RefreshStatus?
+    let projection: WinterImpactsPresentation
+    @Binding var selectedDay: Int
     let isOffline: Bool
+    let time: Date
+    let timeZone: TimeZone?
 
     private var savedForecastNotice: LocalizedStringKey? {
         let applicableProducts = ([day.overall] + day.components).filter {
@@ -86,7 +104,7 @@ private struct WinterImpactsDetailContent: View {
         if isOffline { return "Offline. Showing saved forecast information." }
 
         let updateUnavailable = applicableProducts.contains { product in
-            switch refreshStatus {
+            switch projection.refreshStatus {
             case .manifestFailed:
                 return true
             case .reconciled(let results):
@@ -108,85 +126,261 @@ private struct WinterImpactsDetailContent: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            WinterImpactDetailRow(
-                product: day.overall,
-                classificationOverride: day.hasConflictingNoImpact ? day.railHeadline : nil
+        VStack(alignment: .leading, spacing: 20) {
+            WinterImpactHero(day: day, time: time, timeZone: timeZone, notice: savedForecastNotice)
+            WinterOutlook(
+                days: projection.days, labels: projection.outlookLabels(at: time, timeZone: timeZone),
+                selectedDay: $selectedDay
             )
-                .padding()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .cardBackground(cornerRadius: SkyAwareRadius.card)
-
-            if day.hasConflictingNoImpact {
-                Text("Overall shows no local impact. Individual component forecasts indicate possible impacts.")
-                    .font(.subheadline)
-            }
-
-            if let savedForecastNotice {
-                Text(savedForecastNotice)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Components").font(.headline).accessibilityAddTraits(.isHeader)
-                ForEach(day.orderedComponents, id: \.product) { component in
-                    Divider()
-                    WinterImpactDetailRow(product: component)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Impact Breakdown").font(.headline).accessibilityAddTraits(.isHeader)
+                VStack(spacing: 0) {
+                    let components = day.orderedComponents
+                    ForEach(components, id: \.product) { component in
+                        if component.product != components.first?.product { Divider() }
+                        WinterImpactComponentRow(component: component, day: day, timeZone: timeZone)
+                    }
                 }
+                .padding(.horizontal, 12)
+                .cardBackground(cornerRadius: SkyAwareRadius.card)
             }
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .cardBackground(cornerRadius: SkyAwareRadius.card)
-
-            Text("Source: [NOAA Weather Prediction Center](https://www.wpc.ncep.noaa.gov/wwd/wssi/wssi.php)")
-                .font(.footnote)
+            WinterForecastInformation(day: day, timeZone: timeZone)
         }
     }
 }
 
-private struct WinterImpactDetailRow: View {
-    let product: WinterImpactsPresentation.Product
-    var classificationOverride: LocalizedStringResource? = nil
-    private var isOverall: Bool { product.product == .overallImpact }
+private struct WinterImpactHero: View {
+    let day: WinterImpactsPresentation.Day
+    let time: Date
+    let timeZone: TimeZone?
+    let notice: LocalizedStringKey?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(product.name)
-                .font(.headline)
+        let severity = day.overall.severity
+        let accent = severity?.impactColorFamily.awarenessAccent ?? .secondary
+        let icon = day.overall.impact == .confirmedNoImpact && !day.hasConflictingNoImpact
+            ? "checkmark.circle" : "snowflake"
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Overall Winter Impact", systemImage: icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(accent)
                 .accessibilityAddTraits(.isHeader)
-            Text(classificationOverride ?? product.detailClassification)
-                .font(isOverall ? .title2.weight(.semibold) : product.severity == nil ? .body : .body.weight(.semibold))
-                .foregroundStyle(product.impact == .confirmedNoImpact ? .secondary : .primary)
-                .accessibilityIdentifier("winter-classification-\(product.product.rawValue)")
-            if let explanation = product.meaning {
+            Text(day.detailHeadline)
+                .font(.title2.bold())
+                .accessibilityIdentifier("winter-classification-Overall_Impact")
+            if let product = day.detailTimingProduct, product.validity != .expired,
+               let interval = product.sourceInterval,
+               let timing = WinterImpactsPresentation.ForecastWindow(interval: interval)
+                .todayLabel(at: time, timeZone: timeZone) {
+                Text(product.product == .overallImpact ? timing : String(localized: "\(product.name) · \(timing)"))
+                    .font(.subheadline.weight(.medium))
+                    .accessibilityIdentifier("winter-hero-validity")
+            }
+            if let explanation = day.detailExplanation {
                 Text(explanation).font(.subheadline).foregroundStyle(.secondary)
             }
-            if product.impact == .noMatchUnknownCoverage {
-                Text("Coverage is unverified.")
-                    .font(.subheadline).foregroundStyle(.secondary)
+            if let notice {
+                Text(notice).font(.footnote).foregroundStyle(.secondary)
             }
-            if let revision = product.revision {
-                let date = Date.FormatStyle(date: .abbreviated, time: .shortened)
-                Text("From \(revision.validFrom, format: date)\nUntil \(revision.validTo, format: date)")
-                    .font(.footnote).foregroundStyle(.secondary)
-                Text("Issued \(revision.issuedAt, format: date)")
-                    .font(.footnote).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background {
+            if severity != nil {
+                AwarenessSemanticTint(accent: accent, isQuiet: false)
+                    .clipShape(.rect(cornerRadius: SkyAwareRadius.card))
             }
+        }
+        .cardBackground(cornerRadius: SkyAwareRadius.card)
+    }
+}
+
+private struct WinterOutlook: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let days: [WinterImpactsPresentation.Day]
+    let labels: [Int: String]
+    @Binding var selectedDay: Int
+
+    var body: some View {
+        let layout = typeSize >= .xxxLarge
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Winter Outlook").font(.headline).accessibilityAddTraits(.isHeader)
+            layout {
+                ForEach(days, id: \.number) { day in
+                    let selected = day.number == selectedDay
+                    let accent = day.overall.severity?.impactColorFamily.awarenessAccent ?? .secondary
+                    Button {
+                        selectedDay = day.number
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(labels[day.number] ?? String(localized: "Day \(day.number)"))
+                                .font(.subheadline.weight(.semibold))
+                            Capsule().fill(accent).frame(height: 3).accessibilityHidden(true)
+                            Text(day.detailOutlookClassification)
+                                .font(.footnote.weight(.medium))
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .padding(10)
+                        .cardBackground(cornerRadius: SkyAwareRadius.card)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: SkyAwareRadius.card)
+                                .strokeBorder(.primary.opacity(selected ? 0.8 : 0), lineWidth: 2)
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("winter-outlook-day-\(day.number)")
+                }
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: selectedDay)
         }
     }
 }
 
-extension WinterImpactsPresentation.Product {
-    var detailClassification: LocalizedStringResource {
-        switch impact {
-        case .disabled: "Winter Impacts is off"
-        case .offLocation: "Unavailable for this location"
-        case .unavailable: "Impact unknown"
-        case .expired: "Forecast period ended"
-        case .noMatchUnknownCoverage: "Impact unknown"
-        case .confirmedNoImpact: "No local impact"
-        case .match(let severity): severity.classification
+private struct WinterImpactComponentRow: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    let component: WinterImpactsPresentation.Product
+    let day: WinterImpactsPresentation.Day
+    let timeZone: TimeZone?
+
+    private var icon: String {
+        switch component.product {
+        case .snowAmount: "snowflake"
+        case .snowLoad: "tree"
+        case .iceAccumulation: "drop"
+        case .blowingSnow: "wind.snow"
+        case .overallImpact: "snowflake"
+        }
+    }
+
+    var body: some View {
+        let accent = component.severity?.impactColorFamily.awarenessAccent ?? .secondary
+        let classification = Text(component.detailClassification)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(accent)
+            .accessibilityIdentifier("winter-classification-\(component.product.rawValue)")
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
+        layout {
+            Image(systemName: icon)
+                .font(.body.weight(.medium))
+                .foregroundStyle(accent)
+                .frame(minWidth: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                let name = Text(component.name).font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        name
+                        Spacer(minLength: 0)
+                        classification
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        name
+                        classification
+                    }
+                }
+                if let meaning = component.meaning {
+                    Text(meaning).font(.footnote).foregroundStyle(.secondary)
+                }
+                if component.impact == .noMatchUnknownCoverage {
+                    Text("Coverage is unverified.").font(.footnote).foregroundStyle(.secondary)
+                }
+                if day.componentHasHigherImpact(component) {
+                    Text("Higher impact than Overall for this period.").font(.footnote).foregroundStyle(.secondary)
+                }
+                if let interval = day.detailComponentWindow(component) {
+                    let validity = WinterImpactsPresentation.ForecastWindow(interval: interval)
+                        .absoluteLabel(timeZone: timeZone)
+                    Text("Component window · \(validity)")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("winter-component-window-\(component.product.rawValue)")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 10)
+    }
+}
+
+private struct WinterForecastInformation: View {
+    let day: WinterImpactsPresentation.Day
+    let timeZone: TimeZone?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Forecast Information").font(.headline).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 10) {
+                if let interval = day.detailOverallWindow {
+                    let validity = WinterImpactsPresentation.ForecastWindow(interval: interval)
+                        .absoluteLabel(timeZone: timeZone)
+                    Label {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(day.overall.impact == .expired ? "Ended Overall forecast window" : "Overall forecast window")
+                                .foregroundStyle(.secondary)
+                            Text(validity).accessibilityIdentifier("winter-overall-validity")
+                        }
+                    } icon: {
+                        Image(systemName: "calendar").accessibilityHidden(true)
+                    }
+                } else {
+                    Label("Overall forecast window unavailable", systemImage: "calendar")
+                        .foregroundStyle(.secondary)
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("[NOAA Weather Prediction Center](https://www.wpc.ncep.noaa.gov/wwd/wssi/wssi.php)")
+                    Text("Winter Storm Severity Index (WSSI)").foregroundStyle(.secondary)
+                }
+                Divider()
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("WSSI · Day \(day.number)").fontWeight(.semibold)
+                            .accessibilityIdentifier("winter-source-day")
+                        ForEach([day.overall] + day.components, id: \.product) { product in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(product.name).fontWeight(.semibold)
+                                if let revision = product.revision, let interval = product.sourceInterval {
+                                    let format = WinterImpactsPresentation.ForecastWindow.absoluteFormat(timeZone: timeZone)
+                                    Text("Issued \(revision.issuedAt.formatted(format))")
+                                    if interval != day.detailOverallWindow {
+                                        Text(WinterImpactsPresentation.ForecastWindow(interval: interval)
+                                            .absoluteLabel(timeZone: timeZone))
+                                    }
+                                } else {
+                                    Text("No accepted source revision.")
+                                }
+                                if product.impact == .noMatchUnknownCoverage {
+                                    Text("Coverage is unverified for this location.")
+                                } else if product.impact == .confirmedNoImpact {
+                                    Text("No local impact confirmed.")
+                                }
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.top, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } label: {
+                    Text("Source details")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(.rect)
+                }
+            }
+            .font(.subheadline)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .cardBackground(cornerRadius: SkyAwareRadius.card)
         }
     }
 }
@@ -301,7 +495,7 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
             .navigationDestination(item: $selectedDay) { day in
                 WinterImpactsDetailView(
                     initialDay: day, accepted: inputs.accepted, locationAt: inputs.locationAt,
-                    locationExpiry: inputs.locationExpiry, isEnabled: inputs.isEnabled
+                    locationExpiry: inputs.locationExpiry, isEnabled: inputs.isEnabled, timeZone: timeZone
                 )
             }
         } else {
@@ -469,10 +663,12 @@ struct WinterImpactsDetailFixture: View {
 
     var body: some View {
         let railFixture = ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_RAIL"] == "1"
+        let now = Date.now
+        let retainedWindowShift: TimeInterval = railFixture ? 0 : -7_200
         let dayTwo = [
-            period(2, .overallImpact, .noMatchUnknownCoverage),
-            period(2, .snowAmount, .match(.major)),
-            period(2, .snowLoad, .confirmedNoImpact)
+            period(2, .overallImpact, .noMatchUnknownCoverage, now: now, windowShift: retainedWindowShift),
+            period(2, .snowAmount, .match(.major), now: now),
+            period(2, .snowLoad, .confirmedNoImpact, now: now, windowShift: retainedWindowShift)
         ]
         let status: WSSIAcceptedAssessment.RefreshStatus = offline
             ? .notAttempted : .manifestFailed(.httpStatus(503, retryAfterSeconds: nil))
@@ -493,15 +689,17 @@ struct WinterImpactsDetailFixture: View {
                     }
             } else {
                 let accepted = WSSIAcceptedAssessment(location: location, periods: dayTwo + [
-                    period(1, .overallImpact, .match(.moderate)),
-                    period(1, .snowLoad, .match(.winterWeatherArea)),
-                    period(3, .overallImpact, .match(.major), expired: true),
-                    period(3, .blowingSnow, .match(.major), expired: true)
+                    period(1, .overallImpact, .match(.moderate), now: now),
+                    period(1, .snowLoad, .match(.winterWeatherArea), now: now),
+                    period(1, .iceAccumulation, .noMatchUnknownCoverage, now: now, windowShift: 7200),
+                    period(1, .blowingSnow, .match(.major), now: now),
+                    period(3, .overallImpact, .match(.major), expired: true, now: now),
+                    period(3, .blowingSnow, .match(.major), expired: true, now: now)
                 ], refreshStatus: status)
                 NavigationStack {
                     NavigationLink("Open Day 2") {
                         WinterImpactsDetailView(
-                            initialDay: 2, accepted: accepted, currentLocation: location, enabled: true
+                            initialDay: 2, accepted: accepted, currentLocation: location, enabled: true, timeZone: .gmt
                         )
                     }
                 }
@@ -590,13 +788,16 @@ struct WinterImpactsDetailFixture: View {
 
     private func period(
         _ day: Int, _ product: WSSIProduct, _ impact: WSSIPointAssessment.Impact,
-        expired: Bool = false, now: Date = .now
+        expired: Bool = false, now: Date = .now, windowShift: TimeInterval = 0
     ) -> WSSIAcceptedAssessment.Period {
-        let start = expired ? now - 172_800 : now + Double(day - 1) * 86_400 - 3_600
+        let start = (expired ? now - 172_800 : now + Double(day - 1) * 86_400 - 3_600) + windowShift
         return .init(assessment: .init(
             product: product, day: day, point: location.point,
-            revision: .init(revision: UUID(), issuedAt: .now, validFrom: start, validTo: start + 86_400,
-                            gisFileDate: nil, gisIngestDate: nil, retrievedAt: .now, geometryPath: "/geometry"),
+            revision: .init(
+                revision: UUID(), issuedAt: min(now, start) - 3600 - windowShift,
+                validFrom: start, validTo: start + 86_400,
+                gisFileDate: nil, gisIngestDate: nil, retrievedAt: .now, geometryPath: "/geometry"
+            ),
             validity: expired ? .expired : day == 1 ? .valid : .notYetValid,
             sourceStatus: .available, pollHealth: .successful, impact: impact
         ), coverage: .unknown)

@@ -46,6 +46,18 @@ struct WinterImpactsPresentation: Sendable {
             }
         }
 
+        var detailClassification: LocalizedStringResource {
+            switch impact {
+            case .disabled: "Winter Impacts is off"
+            case .offLocation: "Unavailable for this location"
+            case .unavailable: "Forecast unavailable"
+            case .expired: "Forecast period ended"
+            case .noMatchUnknownCoverage: "Impact unknown"
+            case .confirmedNoImpact: "No local impact"
+            case .match(let severity): severity.classification
+            }
+        }
+
         fileprivate var impactRank: Int {
             if let severity { return severity.rank + 2 }
             return impact == .confirmedNoImpact ? 1 : 0
@@ -94,6 +106,77 @@ struct WinterImpactsPresentation: Sendable {
             hasComponentOnlyRelevance || component.impactRank > overall.impactRank
         }
 
+        private var detailPeriodEnded: Bool {
+            if overall.impact == .expired { return true }
+            guard overall.impact == .unavailable else { return false }
+            let knownComponents = components.filter { $0.revision != nil }
+            return !knownComponents.isEmpty && knownComponents.allSatisfy { $0.impact == .expired }
+        }
+
+        var detailHeadline: LocalizedStringResource {
+            if let headline = railHeadline { return headline }
+            if detailPeriodEnded { return "Forecast period ended" }
+            switch overall.impact {
+            case .confirmedNoImpact: return "No Winter Impacts Expected"
+            case .unavailable, .noMatchUnknownCoverage: return "Forecast Unavailable"
+            default: return overall.detailClassification
+            }
+        }
+
+        var detailOutlookClassification: LocalizedStringResource {
+            if hasComponentOnlyRelevance || detailPeriodEnded { return detailHeadline }
+            return overall.detailClassification
+        }
+
+        var detailExplanation: LocalizedStringResource? {
+            if hasConflictingNoImpact {
+                if hasPeriodAlignedNoImpactConflict {
+                    return "Overall shows no local impact. Individual component forecasts indicate possible impacts."
+                }
+                return "Overall shows no local impact for a different forecast window. Individual component forecasts indicate possible impacts."
+            }
+            if hasComponentOnlyRelevance {
+                switch overall.impact {
+                case .noMatchUnknownCoverage:
+                    return "Individual winter hazards are forecast. Overall coverage is unverified."
+                case .expired:
+                    return "Individual winter hazards are forecast. The Overall forecast period ended."
+                default:
+                    return "Individual winter hazards are forecast. An Overall impact level is unavailable."
+                }
+            }
+            switch overall.impact {
+            case .noMatchUnknownCoverage: return "Overall coverage is unverified for this location."
+            case .confirmedNoImpact: return "The Overall forecast indicates no winter impacts at this location."
+            default: return overall.meaning
+            }
+        }
+
+        var detailOverallWindow: DateInterval? {
+            switch overall.impact {
+            case .match, .confirmedNoImpact, .noMatchUnknownCoverage, .expired: overall.sourceInterval
+            case .disabled, .offLocation, .unavailable: nil
+            }
+        }
+
+        var detailTimingProduct: Product? {
+            if hasComponentOnlyRelevance { return railProduct }
+            if detailOverallWindow != nil { return overall }
+            return nil
+        }
+
+        func detailComponentWindow(_ component: Product) -> DateInterval? {
+            guard let interval = component.sourceInterval,
+                  interval != detailTimingProduct?.sourceInterval else { return nil }
+            return interval
+        }
+
+        func componentHasHigherImpact(_ component: Product) -> Bool {
+            guard let overallSeverity = overall.severity, let severity = component.severity,
+                  component.sourceInterval == detailOverallWindow else { return false }
+            return severity.rank > overallSeverity.rank
+        }
+
         fileprivate var heroSeverity: WSSISeverity? {
             switch (number, overall.severity) {
             case (1, .moderate), (1...2, .major), (1...2, .extreme): overall.severity
@@ -136,7 +219,8 @@ struct WinterImpactsPresentation: Sendable {
     /// Short labels retain the official day identity when multiple slots have the same local start label.
     func outlookLabels(at time: Date, timeZone: TimeZone?) -> [Int: String] {
         let labels = days.map { day in
-            let interval = day.railProduct?.sourceInterval ?? day.overall.sourceInterval
+            let interval = day.detailTimingProduct?.sourceInterval
+                ?? day.components.compactMap(\.sourceInterval).min { $0.start < $1.start }
             let dayLabel = String(localized: "Day \(day.number)")
             let startLabel = interval.map { ForecastWindow(interval: $0).startLabel(at: time, timeZone: timeZone) }
             return (day: day.number, dayLabel: dayLabel, startLabel: startLabel)
@@ -220,7 +304,11 @@ extension WinterImpactsPresentation {
         func todayLabel(at time: Date, timeZone: TimeZone?) -> String? {
             guard time < interval.end else { return nil }
             if let label = relativeLabel(at: time, timeZone: timeZone) { return label }
-            let format = Self.absoluteFormat(timeZone: nil)
+            return absoluteLabel(timeZone: nil)
+        }
+
+        func absoluteLabel(timeZone: TimeZone?) -> String {
+            let format = Self.absoluteFormat(timeZone: timeZone)
             return String(localized: "\(interval.start, format: format) to \(interval.end, format: format)")
         }
 

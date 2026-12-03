@@ -205,12 +205,15 @@ final class SkyAwareUITests: XCTestCase {
             rail.tap()
 
             XCTAssertTrue(app.navigationBars["Winter Impacts"].waitForExistence(timeout: 5))
-            XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "Impact unknown")
+            XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "Winter Impacts Possible")
             let snow = app.staticTexts["winter-classification-Snow_Amount"]
             XCTAssertEqual(snow.label, "Major")
+            let selectedPeriod = app.buttons["winter-outlook-day-2"]
+            XCTAssertTrue(selectedPeriod.isSelected)
             app.buttons["Accept updated forecast"].tap()
             let updated = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Minor"), object: snow)
             XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 5), .completed)
+            XCTAssertTrue(selectedPeriod.isSelected)
             XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "Winter Impacts Possible")
             XCTAssertTrue(app.staticTexts[
                 "Overall shows no local impact. Individual component forecasts indicate possible impacts."
@@ -314,7 +317,7 @@ final class SkyAwareUITests: XCTestCase {
 
         XCTAssertTrue(app.navigationBars["Winter Impacts"].waitForExistence(timeout: 5))
         let detail = app.navigationBars["Winter Impacts"]
-        XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, severity)
+        XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "\(severity) Impacts")
         app.buttons["Toggle regional context"].tap()
         detail.buttons.firstMatch.tap()
         XCTAssertFalse(hero.exists)
@@ -322,7 +325,7 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertTrue(rail.isHittable)
         rail.tap()
         XCTAssertTrue(detail.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, severity)
+        XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "\(severity) Impacts")
         app.buttons["Toggle regional context"].tap()
         detail.buttons.firstMatch.tap()
         app.buttons["Accept updated forecast"].tap()
@@ -365,11 +368,14 @@ final class SkyAwareUITests: XCTestCase {
         entry.tap()
         XCTAssertTrue(app.navigationBars["Winter Impacts"].exists)
 
-        let picker = app.buttons["winter-forecast-day"]
+        let scroll = app.scrollViews["winter-detail-scroll"]
+        let day1 = app.buttons["winter-outlook-day-1"]
+        let day2 = app.buttons["winter-outlook-day-2"]
+        let day3 = app.buttons["winter-outlook-day-3"]
         let overall = app.staticTexts["winter-classification-Overall_Impact"]
         let snow = app.staticTexts["winter-classification-Snow_Amount"]
-        XCTAssertEqual(overall.label, "Impact unknown")
-        XCTAssertTrue(app.staticTexts["Coverage is unverified."].exists)
+        XCTAssertEqual(overall.label, "Winter Impacts Possible")
+        XCTAssertTrue(app.staticTexts["Individual winter hazards are forecast. Overall coverage is unverified."].exists)
         let notice = app.staticTexts[
             offline
                 ? "Offline. Showing saved forecast information."
@@ -380,21 +386,65 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertEqual(app.staticTexts["winter-classification-Snow_Load"].label, "No local impact")
         XCTAssertTrue(app.staticTexts["Ice accumulation"].exists)
         XCTAssertTrue(app.staticTexts["Blowing snow"].exists)
-        attachScreenshot(app, named: "winter-impacts-day2-\(appearance)")
+        let heroValidity = app.staticTexts["winter-hero-validity"]
+        XCTAssertTrue(heroValidity.label.hasPrefix("Snow accumulation · "))
+        let retainedOverallValidity = app.staticTexts["winter-overall-validity"]
+        XCTAssertTrue(retainedOverallValidity.exists)
+        let snowLoadWindow = app.staticTexts["winter-component-window-Snow_Load"]
+        XCTAssertTrue(snowLoadWindow.exists)
+        XCTAssertEqual(snowLoadWindow.label, "Component window · \(retainedOverallValidity.label)")
+        XCTAssertFalse(app.staticTexts["winter-component-window-Snow_Amount"].exists)
+        attachScreenshot(app, named: "winter-impacts-detail-hero-\(appearance)")
 
-        picker.tap()
-        app.buttons["Day 1"].tap()
-        XCTAssertEqual(overall.label, "Moderate")
+        scrollUntilHittable(day2, in: scroll)
+        XCTAssertTrue(day2.isHittable)
+        XCTAssertTrue(day2.isSelected)
+        attachScreenshot(app, named: "winter-impacts-detail-outlook-\(appearance)")
+
+        if !day1.isHittable { scroll.swipeDown() }
+        XCTAssertTrue(day1.isHittable)
+        day1.tap()
+        XCTAssertTrue(day1.isSelected)
+        XCTAssertEqual(overall.label, "Moderate Impacts")
         XCTAssertTrue(app.staticTexts["Daily routines may be disrupted, and travel may be hazardous."].exists)
         XCTAssertEqual(app.staticTexts["winter-classification-Snow_Load"].label, "Winter Weather Area")
-        XCTAssertEqual(snow.label, "Impact unknown")
+        XCTAssertEqual(snow.label, "Forecast unavailable")
+        XCTAssertTrue(app.staticTexts["Higher impact than Overall for this period."].exists)
+        let differentWindow = app.staticTexts.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Component window · ")
+        ).firstMatch
+        XCTAssertTrue(differentWindow.exists)
+        attachScreenshot(app, named: "winter-impacts-detail-matched-\(appearance)")
 
-        picker.tap()
-        app.buttons["Day 3"].tap()
+        scrollUntilHittable(day3, in: scroll)
+        XCTAssertTrue(day3.isHittable)
+        day3.tap()
+        XCTAssertTrue(day3.isSelected)
         XCTAssertEqual(overall.label, "Forecast period ended")
-        XCTAssertEqual(snow.label, "Impact unknown")
+        XCTAssertEqual(snow.label, "Forecast unavailable")
         XCTAssertEqual(app.staticTexts["winter-classification-Blowing_Snow"].label, "Forecast period ended")
         XCTAssertFalse(notice.exists)
+
+        let snowName = app.staticTexts["Snow accumulation"]
+        scrollUntilHittable(snowName, in: scroll)
+        XCTAssertTrue(snowName.isHittable)
+        attachScreenshot(app, named: "winter-impacts-detail-breakdown-\(appearance)")
+
+        let sourceDetails = app.buttons["Source details"]
+        scrollUntilHittable(sourceDetails, in: scroll, timeout: offline ? 45 : 8)
+        XCTAssertTrue(sourceDetails.isHittable)
+        XCTAssertTrue(app.staticTexts["winter-overall-validity"].exists)
+        let sourceDay = app.staticTexts["winter-source-day"]
+        XCTAssertFalse(sourceDay.exists)
+        attachScreenshot(app, named: "winter-impacts-detail-forecast-\(appearance)")
+        sourceDetails.tap()
+        XCTAssertTrue(sourceDay.waitForExistence(timeout: 3))
+        scrollUntilHittable(sourceDay, in: scroll)
+        XCTAssertEqual(sourceDay.label, "WSSI · Day 3")
+        let issuance = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Issued ")).firstMatch
+        XCTAssertTrue(issuance.exists)
+        XCTAssertTrue(issuance.label.hasSuffix("GMT"), "Issuance should use the assessed location's time zone.")
+        attachScreenshot(app, named: "winter-impacts-detail-source-\(appearance)")
         XCTAssertFalse(app.buttons["View on Map"].exists)
         app.terminate()
     }
