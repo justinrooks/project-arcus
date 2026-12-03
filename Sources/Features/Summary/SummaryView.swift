@@ -425,14 +425,16 @@ struct SummaryView: View {
             )
 
         case .primaryAwareness:
-            TodayWinterImpactsSection { winter in
+            TodayWinterImpactsSection(
+                // Home uses the autoupdating device zone when no location zone is established.
+                timeZone: locationTimeZone == .autoupdatingCurrent ? nil : locationTimeZone
+            ) { winter in
                 if isLocationUnavailable {
                     VStack(spacing: 16) {
                         locationUnavailableCard
                         if let winter {
                             WinterImpactsRailButton(
-                                projection: winter.projection, winterOwnsHero: false,
-                                refreshActive: winter.refreshActive, action: winter.openDetail
+                                winter: winter, winterOwnsHero: false
                             )
                         }
                     }

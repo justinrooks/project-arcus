@@ -148,9 +148,21 @@ struct WinterImpactsPresentationTests {
         #expect(day.overall.severity == nil)
         #expect(day.hasComponentOnlyRelevance)
         #expect(day.hasConflictingNoImpact == (overall == .confirmedNoImpact))
+        #expect(day.hasPeriodAlignedNoImpactConflict == (overall == .confirmedNoImpact))
         #expect(day.railComponents.map(\.product) == [.snowAmount])
         #expect(day.railComponents.allSatisfy(day.requiresComponentSeverity))
         #expect(snapshot.laterEscalation(after: day) == nil)
+    }
+
+    @Test func earlierOverallNoImpactDoesNotDescribeLaterComponentWindow() throws {
+        let snapshot = project([
+            period(1, .overallImpact, .confirmedNoImpact),
+            period(1, .snowAmount, .match(.minor), startsAfter: 3600)
+        ], at: start)
+        let day = try #require(snapshot.railDay(winterOwnsHero: false))
+        #expect(day.hasConflictingNoImpact)
+        #expect(!day.hasPeriodAlignedNoImpactConflict)
+        #expect(day.railProduct?.sourceInterval?.start == start + 3600)
     }
 
     @Test func laterEscalationRequiresStrictlyLaterAndStrongerOfficialOverall() throws {
@@ -188,12 +200,22 @@ struct WinterImpactsPresentationTests {
         let until = try #require(formatter.date(from: until))
         let denver = try #require(TimeZone(identifier: "America/Denver"))
         let window = WinterImpactsPresentation.ForecastWindow(interval: .init(start: from, end: until))
+        #expect(WinterImpactsPresentation.ForecastWindow.calendarBoundaries(
+            after: from - 1, before: until, timeZone: denver
+        ) == [from])
+        #expect(WinterImpactsPresentation.ForecastWindow.calendarBoundaries(
+            after: from, before: until + 1, timeZone: denver
+        ) == [until])
         #expect(window.interval.duration == Double(hours * 3600))
         #expect(window.relativeLabel(at: from - 1, timeZone: denver) == "Tomorrow")
         #expect(window.relativeLabel(at: from, timeZone: denver) == "Today")
         #expect(window.relativeLabel(at: from, timeZone: .gmt) == "Today into tomorrow")
         #expect(window.relativeLabel(at: until, timeZone: denver) == nil)
         #expect(window.relativeLabel(at: from, timeZone: nil) == nil)
+        #expect(window.todayLabel(at: from, timeZone: denver) == "Today")
+        let absolute = try #require(window.todayLabel(at: from, timeZone: nil))
+        #expect(absolute.contains("GMT") || absolute.contains("UTC"))
+        #expect(window.todayLabel(at: until, timeZone: nil) == nil)
         #expect(WinterImpactsPresentation.ForecastWindow.absoluteFormat(timeZone: nil).timeZone == .gmt)
     }
 

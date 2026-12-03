@@ -224,8 +224,8 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
             level.message
         case let .fire(level):
             level.status == "Clear" ? "No Fire Risk" : "\(level.status) Fire Risk"
-        case .winter:
-            "Winter Impacts"
+        case .winter(_, let severity):
+            String(localized: severity.headline)
         case let .loading(title, _, _):
             title
         case .unavailable:
@@ -247,10 +247,10 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
             level.summary
         case let .fire(level):
             level.message
-        case let .winter(day, severity):
-            "\(severity.rawValue) overall impacts forecast for Day \(day)."
+        case .winter(_, let severity):
+            String(localized: severity.meaning)
         case .quietWithWinterForecast:
-            "See Winter Impacts for the forecast ahead."
+            "Winter weather is still possible. See the local forecast below."
         case let .loading(_, detail, _):
             detail
         case .unavailable:
@@ -415,8 +415,8 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
             .secondary
         case .unavailable:
             .secondary
-        case .winter:
-            .blue
+        case .winter(_, let severity):
+            severity.impactColorFamily.awarenessAccent
         case .quiet, .quietWithWinterForecast:
             .riskAllClear
         }
@@ -444,7 +444,9 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
             title
         case .unavailable:
             "Risk Data Unavailable"
-        case .quiet, .quietWithWinterForecast, .winter:
+        case .winter(_, let severity):
+            String(localized: "\(severity.classification) Winter Impacts")
+        case .quiet, .quietWithWinterForecast:
             title
         }
     }

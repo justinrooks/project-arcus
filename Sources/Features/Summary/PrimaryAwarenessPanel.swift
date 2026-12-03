@@ -45,8 +45,7 @@ struct PrimaryAwarenessPanel: View {
             awarenessCards(primary)
             if let winter {
                 WinterImpactsRailButton(
-                    projection: winter.projection, winterOwnsHero: primary.source == .winterImpacts,
-                    refreshActive: winter.refreshActive, action: winter.openDetail
+                    winter: winter, winterOwnsHero: primary.source == .winterImpacts
                 )
             }
         }
@@ -59,6 +58,8 @@ struct PrimaryAwarenessPanel: View {
                 primary: primary,
                 action: primary.destination,
                 showsSemanticTint: primary != .quiet || (stormRisk != nil && severeRisk != nil && fireRisk != nil),
+                winterTiming: primary.source == .winterImpacts
+                    ? winter?.timing(for: winter?.projection.heroDay?.overall.sourceInterval) : nil,
                 onOpenMapLayer: onOpenMapLayer,
                 onOpenAlerts: onOpenAlerts,
                 onOpenWinterDetail: { winter?.openDetail($0) }

@@ -251,31 +251,52 @@ struct TodayWinterImpactsScope: ViewModifier {
 struct TodayWinterImpactsDisplay {
     let projection: WinterImpactsPresentation
     let refreshActive: Bool
+    let time: Date
+    let timeZone: TimeZone?
     let openDetail: (Int) -> Void
+
+    func timing(for interval: DateInterval?) -> String? {
+        interval.flatMap {
+            WinterImpactsPresentation.ForecastWindow(interval: $0).todayLabel(at: time, timeZone: timeZone)
+        }
+    }
 }
 
 struct TodayWinterImpactsSection<Awareness: View>: View {
     @Environment(\.todayWinterImpacts) private var inputs
     @State private var selectedDay: Int?
+    @State private var clockChange = Date.distantPast
 
+    let timeZone: TimeZone?
     @ViewBuilder let awareness: (TodayWinterImpactsDisplay?) -> Awareness
 
     var body: some View {
         if let inputs {
-            let now = Date.now
-            let accepted = inputs.accepted.wrappedValue
-            let boundaries = accepted?.periods.compactMap { $0.assessment.revision?.validTo } ?? []
-            let dates = boundaries + [inputs.locationExpiry()].compactMap { $0 }
+            let now = max(clockChange, .now)
+            let revisions = inputs.accepted.wrappedValue?.periods.compactMap { $0.assessment.revision } ?? []
+            let dates = revisions.flatMap { [$0.validFrom, $0.validTo] } + [inputs.locationExpiry()].compactMap { $0 }
+            let midnights = timeZone.map {
+                WinterImpactsPresentation.ForecastWindow.calendarBoundaries(
+                    after: now, before: revisions.map(\.validTo).max() ?? now, timeZone: $0
+                )
+            } ?? []
 
-            TimelineView(.explicit([now] + Set(dates.filter { $0 > now }).sorted())) { context in
+            TimelineView(.explicit([now] + Set((dates + midnights).filter { $0 > now }).sorted())) { context in
                 let time = max(context.date, .now)
                 let projection = WinterImpactsPresentation(
                     accepted: inputs.accepted.wrappedValue, currentLocation: inputs.locationAt(time),
                     enabled: inputs.isEnabled(), at: time
                 )
-                awareness(.init(projection: projection, refreshActive: inputs.refreshActive.wrappedValue) {
-                    selectedDay = $0
-                })
+                awareness(.init(
+                    projection: projection, refreshActive: inputs.refreshActive.wrappedValue,
+                    time: time, timeZone: timeZone, openDetail: { selectedDay = $0 }
+                ))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                clockChange = .now
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+                clockChange = .now
             }
             .navigationDestination(item: $selectedDay) { day in
                 WinterImpactsDetailView(
@@ -290,67 +311,131 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
 }
 
 struct WinterImpactsRailButton: View {
-    let projection: WinterImpactsPresentation
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    let winter: TodayWinterImpactsDisplay
     let winterOwnsHero: Bool
-    let refreshActive: Bool
-    let action: (Int) -> Void
 
     var body: some View {
-        if let day = projection.railDay(winterOwnsHero: winterOwnsHero), let product = day.railProduct {
-            button(for: day, period: product.sourceInterval)
+        if let day = winter.projection.railDay(winterOwnsHero: winterOwnsHero),
+           let product = day.railProduct {
+            button(for: day, timing: winter.timing(for: product.sourceInterval))
         }
     }
 
-    private func button(for day: WinterImpactsPresentation.Day, period: DateInterval?) -> some View {
-        Button {
-            action(day.number)
+    private func button(for day: WinterImpactsPresentation.Day, timing: String?) -> some View {
+        let accent = day.overall.severity?.impactColorFamily.awarenessAccent ?? .secondary
+        let hazards = day.railComponents.map { component in
+            if day.requiresComponentSeverity(component), let severity = component.severity {
+                return String(localized: "\(component.name) (\(severity.classification))")
+            }
+            return String(localized: component.name)
+        }
+        let escalation = winter.projection.laterEscalation(after: day)
+        let shape = RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous)
+
+        return Button {
+            winter.openDetail(day.number)
         } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                Label("Winter Impacts", systemImage: "snowflake")
-                    .font(.headline)
-                if !winterOwnsHero, let headline = day.railHeadline {
-                    Text(headline).font(.subheadline.weight(.semibold))
-                }
-                let hazards = day.railComponents.map { component in
-                    if day.requiresComponentSeverity(component), let severity = component.severity {
-                        return String(localized: "\(component.name) (\(severity.classification))")
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label {
+                        Text("Winter Impacts").todaySupportingText()
+                    } icon: {
+                        Image(systemName: "snowflake")
+                            .foregroundStyle(accent)
+                            .accessibilityHidden(true)
                     }
-                    return String(localized: component.name)
+                    .font(.footnote.weight(.medium))
+                    if let headline = day.railHeadline {
+                        Text(headline).font(.headline)
+                    }
+                    if !hazards.isEmpty {
+                        Text(hazards.joined(separator: " · "))
+                            .font(winterOwnsHero ? .subheadline.weight(.semibold) : .subheadline)
+                    }
+                    if day.hasPeriodAlignedNoImpactConflict {
+                        Text("Overall shows no local impact.")
+                            .font(.caption)
+                            .todaySupportingText()
+                    }
+                    if let timing {
+                        Text(timing).font(.caption).todaySupportingText()
+                    }
+                    if let escalation, let severity = escalation.overall.severity,
+                       let laterTiming = winter.timing(for: escalation.overall.sourceInterval) {
+                        Label {
+                            Text("Higher impact: \(severity.headline) · \(laterTiming)")
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "arrow.up.right")
+                                .foregroundStyle(severity.impactColorFamily.awarenessAccent)
+                                .accessibilityHidden(true)
+                        }
+                        .font(.caption.weight(.medium))
+                        .padding(.top, 3)
+                    }
                 }
-                if !hazards.isEmpty {
-                    Text(hazards.joined(separator: " · ")).font(.subheadline)
-                }
-                Text("Day \(day.number)")
-                    .font(.subheadline)
-                    .foregroundStyle(.primary.opacity(0.72))
-                if let period {
-                    Text(period)
-                        .font(.footnote)
-                        .foregroundStyle(.primary.opacity(0.72))
-                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                AwarenessNavigationChevron(accent: accent)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             }
             .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(14)
+            .padding(.leading, 32)
             .padding(.trailing, 16)
-            .overlay(alignment: .trailing) {
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.primary.opacity(0.72))
-                    .padding(.trailing, 14)
-                    .accessibilityHidden(true)
+            .padding(.vertical, 13)
+            .frame(minHeight: 44)
+            .background {
+                shape.fill(TodaySurfaceStyle.content(for: colorScheme))
+                    .overlay {
+                        if day.overall.severity != nil {
+                            AwarenessSemanticTint(accent: accent, isQuiet: false)
+                        }
+                    }
+                    .overlay(alignment: .leading) {
+                        Capsule()
+                            .fill(accent)
+                            .frame(width: 5)
+                            .padding(.leading, 12)
+                            .padding(.vertical, 12)
+                            .accessibilityHidden(true)
+                    }
+                    .clipShape(shape)
             }
-            .todayCardBackground(cornerRadius: SkyAwareRadius.card)
-            .contentShape(Rectangle())
+            .overlay {
+                shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.14 : 0.08), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SkyAwarePressableButtonStyle(cornerRadius: SkyAwareRadius.large, pressedScale: 0.992,
+                                                 pressedOverlayOpacity: 0.06))
         .accessibilityElement(children: .combine)
         .accessibilityHint("Opens the winter forecast details.")
         .accessibilityIdentifier("summary-winter-impacts-rail")
         .overlay(alignment: .topTrailing) {
-            TodayActivityDot(isActive: refreshActive, accessibilityLabel: "Refreshing Winter Impacts")
-                .padding(14)
+            TodayActivityDot(isActive: winter.refreshActive, accessibilityLabel: "Refreshing Winter Impacts")
+                .padding(12)
         }
+    }
+}
+
+extension WSSISeverity.ImpactColorFamily {
+    var awarenessAccent: Color {
+        Color(uiColor: UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            switch self {
+            case .blueGray: return dark ? UIColor(red: 0.57, green: 0.69, blue: 0.80, alpha: 1)
+                : UIColor(red: 0.29, green: 0.42, blue: 0.54, alpha: 1)
+            case .yellow: return dark ? .systemYellow : UIColor(red: 0.53, green: 0.40, blue: 0.03, alpha: 1)
+            case .orange: return dark ? .systemOrange : UIColor(red: 0.71, green: 0.31, blue: 0.05, alpha: 1)
+            case .red: return dark ? .systemRed : UIColor(red: 0.72, green: 0.20, blue: 0.25, alpha: 1)
+            case .purple: return dark ? .systemPurple : UIColor(red: 0.49, green: 0.27, blue: 0.66, alpha: 1)
+            }
+        })
     }
 }
 
@@ -400,7 +485,8 @@ struct WinterImpactsDetailFixture: View {
                             let now = Date.now
                             return [
                                 period(day, .overallImpact, .match(day == 1 ? .moderate : .major), now: now),
-                                period(day, .snowAmount, .match(.minor), now: now)
+                                period(day, .snowAmount, .match(day == 1 ? .major : .minor), now: now),
+                                period(3, .overallImpact, .match(day == 1 ? .extreme : .moderate), now: now)
                             ]
                         } ?? dayTwo
                         liveAssessment = .init(location: location, periods: periods, refreshStatus: status)
@@ -434,6 +520,7 @@ struct WinterImpactsDetailFixture: View {
                         severeRisk: calmForecast ? .allClear : .tornado(probability: 0.10),
                         fireRisk: hasFireAssessment ? (calmForecast ? .clear : .elevated) : nil,
                         alerts: heroDay == nil ? [warning] : Array([watch, warning].prefix(alertCount)),
+                        locationTimeZone: .gmt,
                         todayContentState: .current,
                         localAlertsDisplayState: .current(content: .populated, source: .cached),
                         readinessState: missingRegionContext ? .locationUnavailable : .ready,

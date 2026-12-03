@@ -86,6 +86,10 @@ struct WinterImpactsPresentation: Sendable {
 
         var hasConflictingNoImpact: Bool { overall.impact == .confirmedNoImpact && hasComponentOnlyRelevance }
 
+        var hasPeriodAlignedNoImpactConflict: Bool {
+            hasConflictingNoImpact && overall.sourceInterval == railProduct?.sourceInterval
+        }
+
         func requiresComponentSeverity(_ component: Product) -> Bool {
             hasComponentOnlyRelevance || component.impactRank > overall.impactRank
         }
@@ -204,6 +208,21 @@ struct WinterImpactsPresentation: Sendable {
 extension WinterImpactsPresentation {
     struct ForecastWindow: Sendable {
         let interval: DateInterval
+
+        static func calendarBoundaries(after time: Date, before end: Date, timeZone: TimeZone) -> [Date] {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            guard let midnight = calendar.dateInterval(of: .day, for: time)?.end else { return [] }
+            let boundaries = sequence(first: midnight) { calendar.dateInterval(of: .day, for: $0)?.end }
+            return Array(boundaries.prefix { $0 < end })
+        }
+
+        func todayLabel(at time: Date, timeZone: TimeZone?) -> String? {
+            guard time < interval.end else { return nil }
+            if let label = relativeLabel(at: time, timeZone: timeZone) { return label }
+            let format = Self.absoluteFormat(timeZone: nil)
+            return String(localized: "\(interval.start, format: format) to \(interval.end, format: format)")
+        }
 
         func relativeLabel(at time: Date, timeZone: TimeZone?) -> String? {
             guard let timeZone, time < interval.end else { return nil }
