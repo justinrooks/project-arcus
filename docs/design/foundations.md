@@ -407,12 +407,15 @@ Established semantic families include:
 - Wind.
 - Hail.
 - Fire weather.
+- Winter Impacts.
 - Mesoscale discussions.
 - Air quality.
 - Conditional intensity.
 - Quiet weather.
 
 Preserve the existing meaning of each family.
+
+Winter Impacts follows the [official WPC semantic families](../architecture/feature-data-contracts.md#common-winter-presentation). Winter Weather Area uses blue-gray, followed by yellow, orange, red, and purple for Minor through Extreme. Use appearance-appropriate tokens for accent and gradient. Component-only relevance uses a neutral card or hero, with severity available in the corresponding component text. Preserve readable classification text and a separate selected treatment in the outlook tiles.
 
 Do not reuse weather-risk colors casually for:
 
@@ -622,6 +625,8 @@ For ordinary light-mode content:
 - Section headings use `.secondary` with appropriate semibold hierarchy.
 - Supporting prose uses `.secondary` at full foreground opacity.
 - Metadata uses appropriate secondary emphasis.
+
+On Winter Impacts Detail and the winter hero's forecast timing, use the adaptive label-based foreground to keep supporting weather and source text readable against the card fill. Keep the source link identifiable by its underline and use the full label color with Increase Contrast.
 
 Do not reduce `.secondary` again with arbitrary opacity modifiers.
 

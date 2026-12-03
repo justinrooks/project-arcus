@@ -91,7 +91,10 @@ struct PrimaryAwarenessHeroView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     if let winterTiming {
-                        timingText(winterTiming)
+                        Text(winterTiming)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Color.winterForecastSupporting)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Text(primary.detail)

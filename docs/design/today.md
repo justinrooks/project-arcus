@@ -120,6 +120,16 @@ Optional sections disappear when not applicable.
 
 Do not preserve empty containers solely to maintain a fixed visual stack.
 
+## Winter Impacts
+
+Place the contextual Winter Impacts card below Storm Risk, Severe Risk, and Fire Risk when an accepted forecast applies to the current point. Follow the awareness-card family with a leading accent, subtle semantic gradient, category icon, readable headline, and Detail affordance. When winter owns the hero, keep the card aligned to its source period and retain the Overall headline and timing alongside the individual hazards. Otherwise anchor the card to the earliest relevant source period. Scope any quiet hero context to the available forecast.
+
+Use the official Overall color family and the approved [Winter Impacts wording](../brand/brand-and-voice.md#winter-impacts-terminology). Give component-only relevance neutral styling. List the aligned local hazards in descending severity, using the accepted product order for ties, and allow the line to wrap. Include all Minor-or-higher aligned components, using aligned Winter Weather Area components when none qualify. State stronger aligned components and component-only classifications explicitly. A single secondary lookahead can show the strongest strictly higher Overall impact with a strictly later source start. Keep the primary styling and destination tied to the displayed primary period.
+
+The card and winter hero push native Winter Impacts Detail. Show the selected period's Overall classification and meaning, three Winter Outlook tiles, four component rows, and Forecast Information with an inline Source details disclosure. Keep selection visually independent of severity and retain it through accepted replacement and expiry. Show materially different component windows at the affected row and retain product-specific provenance in the disclosure. A selected ended period stays visible with its ended state. Winter Impacts Map owns the later Map affordance.
+
+See [Winter Impacts states and accessibility](states-accessibility.md#winter-impacts) and the [accepted forecast contract](../architecture/feature-data-contracts.md#common-winter-presentation). The [approved refinement brief](https://app.notion.com/p/42a701258a77812b9fb6d293eb021ca4) preserves the historical design decisions and visual references.
+
 Storm Setup retains its logical section position across its supported status and resolved states.
 
 ## Section Hierarchy
@@ -206,22 +216,7 @@ The supporting cards retain the other categories.
 
 ## 4.1 Awareness Selection
 
-The established primary-awareness precedence is:
-
-1. Active warning or watch.
-2. Non-clear severe threat.
-3. Non-clear storm risk.
-4. Elevated fire risk.
-5. Resolving state.
-6. Quiet state.
-
-This ordering is a product invariant.
-
-The domain presentation model determines which state owns the hero.
-
-The visual layer must not independently recalculate priority or select a more visually interesting hazard.
-
-Refer to the North Star for authoritative selection and weather semantics.
+The domain presentation model follows [Primary Awareness precedence](../product/north-star.md#82-primary-awareness-precedence). Official warnings and watches take precedence over eligible Winter Impacts, followed by the other forecast concerns and fallback states. The visual layer renders the selected state.
 
 ---
 
@@ -533,11 +528,11 @@ The card itself owns the action and accessibility semantics.
 
 ## 9.3 Hero Navigation
 
-The primary hero supports three destination categories:
+The primary hero supports these destinations:
 
 - Alerts.
+- Winter Impacts Detail on the selected source period.
 - A relevant Map layer.
-- No destination.
 
 Show a chevron only when a real destination exists.
 

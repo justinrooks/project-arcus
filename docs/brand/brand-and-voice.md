@@ -367,6 +367,7 @@ Use established product labels consistently.
 | Convective category | Storm Risk |
 | Principal severe hazard | Severe Risk |
 | Fire-weather assessment | Fire Risk |
+| Local NOAA winter-impact forecast | Winter Impacts |
 | Local official alerts and discussions | Local Alerts |
 | Supporting environmental measurements | Atmospheric Conditions |
 | Convective environmental analysis | Storm Setup |
@@ -377,6 +378,12 @@ Use established product labels consistently.
 Do not introduce alternative labels merely for stylistic variety.
 
 Consistency is more valuable than novelty.
+
+## Winter Impacts Terminology
+
+Use “Winter Weather Expected” for an accepted Overall Winter Weather Area on the Today card and “Minor Impacts” through “Extreme Impacts” for the other Overall levels. Use “Winter Impacts Possible” when accepted individual hazards establish relevance without a matching Overall impact. Name the corresponding component classifications explicitly and scope any conflicting Overall no-impact statement to its accepted window.
+
+Winter timing describes an accepted forecast window. Use relative local calendar wording when the assessed location's time zone is known and precise UTC timing when it is unavailable. Preserve official product identity in Detail source information. Quiet hero copy can acknowledge relevant winter forecasts without changing alert or hero eligibility. See [Winter Impacts](../design/today.md#winter-impacts).
 
 ## Quiet-State Terminology
 

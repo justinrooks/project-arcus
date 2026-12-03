@@ -157,14 +157,19 @@ private struct WinterImpactHero: View {
 
     var body: some View {
         let severity = day.overall.severity
-        let accent = severity?.impactColorFamily.awarenessAccent ?? .secondary
+        let accent = severity?.impactColorFamily.awarenessAccent ?? .winterForecastSupporting
         let icon = day.overall.impact == .confirmedNoImpact && !day.hasConflictingNoImpact
             ? "checkmark.circle" : "snowflake"
         VStack(alignment: .leading, spacing: 6) {
-            Label("Overall Winter Impact", systemImage: icon)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(accent)
-                .accessibilityAddTraits(.isHeader)
+            Label {
+                Text("Overall Winter Impact")
+                    .foregroundStyle(Color.winterForecastSupporting)
+            } icon: {
+                Image(systemName: icon)
+                    .foregroundStyle(accent)
+            }
+            .font(.subheadline.weight(.semibold))
+            .accessibilityAddTraits(.isHeader)
             Text(day.detailHeadline)
                 .font(.title2.bold())
                 .accessibilityIdentifier("winter-classification-Overall_Impact")
@@ -177,10 +182,10 @@ private struct WinterImpactHero: View {
                     .accessibilityIdentifier("winter-hero-validity")
             }
             if let explanation = day.detailExplanation {
-                Text(explanation).font(.subheadline).foregroundStyle(.secondary)
+                Text(explanation).font(.subheadline).foregroundStyle(Color.winterForecastSupporting)
             }
             if let notice {
-                Text(notice).font(.footnote).foregroundStyle(.secondary)
+                Text(notice).font(.footnote).foregroundStyle(Color.winterForecastSupporting)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -262,10 +267,10 @@ private struct WinterImpactComponentRow: View {
     }
 
     var body: some View {
-        let accent = component.severity?.impactColorFamily.awarenessAccent ?? .secondary
+        let accent = component.severity?.impactColorFamily.awarenessAccent ?? .winterForecastSupporting
         let classification = Text(component.detailClassification)
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(accent)
+            .foregroundStyle(component.severity == nil ? Color.winterForecastSupporting : .primary)
             .accessibilityIdentifier("winter-classification-\(component.product.rawValue)")
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
@@ -291,19 +296,19 @@ private struct WinterImpactComponentRow: View {
                     }
                 }
                 if let meaning = component.meaning {
-                    Text(meaning).font(.footnote).foregroundStyle(.secondary)
+                    Text(meaning).font(.footnote).foregroundStyle(Color.winterForecastSupporting)
                 }
                 if component.impact == .noMatchUnknownCoverage {
-                    Text("Coverage is unverified.").font(.footnote).foregroundStyle(.secondary)
+                    Text("Coverage is unverified.").font(.footnote).foregroundStyle(Color.winterForecastSupporting)
                 }
                 if day.componentHasHigherImpact(component) {
-                    Text("Higher impact than Overall for this period.").font(.footnote).foregroundStyle(.secondary)
+                    Text("Higher impact than Overall for this period.").font(.footnote).foregroundStyle(Color.winterForecastSupporting)
                 }
                 if let interval = day.detailComponentWindow(component) {
                     let validity = WinterImpactsPresentation.ForecastWindow(interval: interval)
                         .absoluteLabel(timeZone: timeZone)
                     Text("Component window · \(validity)")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(Color.winterForecastSupporting)
                         .accessibilityIdentifier("winter-component-window-\(component.product.rawValue)")
                 }
             }
@@ -327,7 +332,7 @@ private struct WinterForecastInformation: View {
                     Label {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(day.overall.impact == .expired ? "Ended Overall forecast window" : "Overall forecast window")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.winterForecastSupporting)
                             Text(validity).accessibilityIdentifier("winter-overall-validity")
                         }
                     } icon: {
@@ -335,12 +340,13 @@ private struct WinterForecastInformation: View {
                     }
                 } else {
                     Label("Overall forecast window unavailable", systemImage: "calendar")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.winterForecastSupporting)
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 3) {
                     Text("[NOAA Weather Prediction Center](https://www.wpc.ncep.noaa.gov/wwd/wssi/wssi.php)")
-                    Text("Winter Storm Severity Index (WSSI)").foregroundStyle(.secondary)
+                        .underline()
+                    Text("Winter Storm Severity Index (WSSI)").foregroundStyle(Color.winterForecastSupporting)
                 }
                 Divider()
                 DisclosureGroup {
@@ -366,23 +372,32 @@ private struct WinterForecastInformation: View {
                                     Text("No local impact confirmed.")
                                 }
                             }
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.winterForecastSupporting)
                         }
                     }
                     .padding(.top, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } label: {
                     Text("Source details")
+                        .foregroundStyle(.primary)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(.rect)
                 }
             }
             .font(.subheadline)
+            .tint(.primary)
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .cardBackground(cornerRadius: SkyAwareRadius.card)
         }
     }
+}
+
+extension Color {
+    static let winterForecastSupporting = Color(uiColor: UIColor { traits in
+        let label = UIColor.label.resolvedColor(with: traits)
+        return traits.accessibilityContrast == .high ? label : label.withAlphaComponent(0.78)
+    })
 }
 
 struct TodayWinterImpactsInputs {

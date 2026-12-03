@@ -104,6 +104,12 @@ Color, shape, texture, symbols, animation, and position may reinforce meaning.
 
 They must not become its only representation.
 
+## Winter Impacts
+
+Keep applicable accepted forecasts readable through refresh, recoverable failure, and offline use. The eligible Today card can show its own refresh activity. In Detail show saved-forecast context for applicable data and distinguish unverified coverage, unavailable data, ended periods, and confirmed no local impact in the affected assessment. Prefer neutral component-only presentation when individual hazards still apply. See [Winter Impacts](today.md#winter-impacts) for composition and the [accepted forecast contract](../architecture/feature-data-contracts.md#common-winter-presentation) for applicability.
+
+Allow the card's timing and hazard lines to wrap. Stack outlook tiles and reflow the component rows at larger text sizes. Expose classification and timing in text, preserve the selected tile trait independently of color, and keep the native Source details disclosure reachable. Respect Reduce Motion for outlook selection. Review the complete Today and Detail compositions in light and dark with larger accessibility sizes and include VoiceOver, contrast, and Reduce Motion evidence in the visual review.
+
 ## Premium Experience Principle
 
 Loading, failure, offline, empty, and accessibility states are part of the finished product.
