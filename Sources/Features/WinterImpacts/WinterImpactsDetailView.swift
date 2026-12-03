@@ -61,6 +61,7 @@ struct WinterImpactsDetailView: View {
                     )
                     .padding(16)
                 }
+                .animation(nil, value: revisions)
                 .accessibilityIdentifier("winter-detail-scroll")
             }
         }
@@ -116,11 +117,18 @@ private struct WinterImpactsDetailContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            WinterImpactHero(day: day, time: time, timeZone: timeZone, notice: savedForecastNotice)
             WinterOutlook(
                 days: projection.days, labels: projection.outlookLabels(at: time, timeZone: timeZone),
                 selectedDay: $selectedDay
             )
+            forecastContent
+        }
+        .contentTransition(.identity)
+    }
+
+    private var forecastContent: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            WinterImpactHero(day: day, time: time, timeZone: timeZone, notice: savedForecastNotice)
             VStack(alignment: .leading, spacing: 8) {
                 Text("Impact Breakdown").font(.headline).accessibilityAddTraits(.isHeader)
                 VStack(spacing: 0) {
@@ -139,6 +147,9 @@ private struct WinterImpactsDetailContent: View {
 }
 
 private struct WinterImpactHero: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var minimumHeight: CGFloat = 0
+
     let day: WinterImpactsPresentation.Day
     let time: Date
     let timeZone: TimeZone?
@@ -179,11 +190,22 @@ private struct WinterImpactHero: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
-        .background {
-            if let tint = colorFamily?.awarenessBackgroundTint {
-                AwarenessSemanticTint(accent: tint, isQuiet: false)
-                    .clipShape(.rect(cornerRadius: SkyAwareRadius.card))
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            geometry.size.height
+        } action: { height in
+            // The new text takes its natural space immediately. Only surplus height eases away.
+            let contracts = height < minimumHeight
+            withAnimation(!reduceMotion && contracts ? .smooth(duration: 0.30) : nil) {
+                minimumHeight = height
             }
+        }
+        .frame(minHeight: reduceMotion ? nil : minimumHeight, alignment: .topLeading)
+        .background {
+            AwarenessSemanticTint(accent: colorFamily?.awarenessBackgroundTint ?? .clear, isQuiet: false)
+                .animation(SkyAwareMotion.message(reduceMotion), value: colorFamily)
+                .geometryGroup()
+                .clipShape(.rect(cornerRadius: SkyAwareRadius.card))
         }
         .cardBackground(cornerRadius: SkyAwareRadius.card)
     }
@@ -208,6 +230,7 @@ private struct WinterOutlook: View {
                     let selected = day.number == selectedDay
                     let accent = day.overall.severity?.impactColorFamily.awarenessAccent ?? .secondary
                     Button {
+                        guard !selected else { return }
                         selectedDay = day.number
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
@@ -224,17 +247,28 @@ private struct WinterOutlook: View {
                         .cardBackground(cornerRadius: SkyAwareRadius.card)
                         .overlay {
                             RoundedRectangle(cornerRadius: SkyAwareRadius.card)
+                                .fill(.primary.opacity(selected ? 0.07 : 0))
+                                .animation(reduceMotion ? nil : .snappy(duration: 0.24, extraBounce: -0.08),
+                                           value: selected)
+                                .allowsHitTesting(false)
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: SkyAwareRadius.card)
                                 .strokeBorder(.primary.opacity(selected ? 0.8 : 0), lineWidth: 2)
+                                .animation(nil, value: selected)
+                                .allowsHitTesting(false)
                         }
                         .contentShape(.rect)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SkyAwarePressableButtonStyle(
+                        cornerRadius: SkyAwareRadius.card, pressedScale: reduceMotion ? 1 : 0.985
+                    ))
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .accessibilityIdentifier("winter-outlook-day-\(day.number)")
                 }
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: selectedDay)
         }
+        .sensoryFeedback(.selection, trigger: selectedDay)
     }
 }
 
@@ -418,6 +452,22 @@ struct TodayWinterImpactsInputs {
             stationarySince: stationarySinceAt(time)
         )
     }
+
+    func presentAccepted(_ update: WSSIAcceptedAssessment, reduceMotion: Bool) {
+        let now = Date.now
+        let previous = projection(at: now)
+        let updated = WinterImpactsPresentation(
+            accepted: update, currentLocation: locationAt(now), enabled: isEnabled(), at: now
+        )
+        // A departing supporting rail leaves room for the following sections to settle.
+        // Growth and hero replacement need their full layout on the first frame.
+        let retractsSupportingRail = previous.location?.point == update.location.point && updated.location != nil
+            && previous.heroDay == nil && previous.railDay(winterOwnsHero: false) != nil
+            && updated.railDay(winterOwnsHero: false) == nil
+        withAnimation(!reduceMotion && retractsSupportingRail ? .smooth(duration: 0.33) : nil) {
+            accepted.wrappedValue = update
+        }
+    }
 }
 
 extension EnvironmentValues {
@@ -427,6 +477,7 @@ extension EnvironmentValues {
 /// Owns the accepted assessment for the lifetime of Today's navigation stack.
 struct TodayWinterImpactsScope: ViewModifier {
     @Environment(\.dependencies) private var dependencies
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(LocationSession.self) private var locationSession: LocationSession?
     @AppStorage(WinterImpactsPreference.enabledKey, store: UserDefaults.shared) private var choice: Bool?
     @State private var accepted: WSSIAcceptedAssessment?
@@ -434,16 +485,17 @@ struct TodayWinterImpactsScope: ViewModifier {
 
     func body(content: Content) -> some View {
         let point = currentLocation(at: .now)
+        let inputs = TodayWinterImpactsInputs(
+            accepted: $accepted, refreshActive: $refreshActive, locationAt: currentLocation(at:),
+            locationExpiry: { locationSession?.acceptedPointExpiresAt }, isEnabled: { choice == true },
+            stationarySinceAt: { time in
+                guard let locationSession else { return nil }
+                return locationSession.stationaryEvidenceStart(for: locationSession.acceptedCurrentPoint(at: time))
+            },
+            allowsAssessment: { dependencies.wssi?.allowsPresentation(of: $0) == true }
+        )
         content
-            .environment(\.todayWinterImpacts, TodayWinterImpactsInputs(
-                accepted: $accepted, refreshActive: $refreshActive, locationAt: currentLocation(at:),
-                locationExpiry: { locationSession?.acceptedPointExpiresAt }, isEnabled: { choice == true },
-                stationarySinceAt: { time in
-                    guard let locationSession else { return nil }
-                    return locationSession.stationaryEvidenceStart(for: locationSession.acceptedCurrentPoint(at: time))
-                },
-                allowsAssessment: { dependencies.wssi?.allowsPresentation(of: $0) == true }
-            ))
+            .environment(\.todayWinterImpacts, inputs)
             .task {
                 refreshActive = false
                 guard let service = dependencies.wssi else { return }
@@ -462,7 +514,7 @@ struct TodayWinterImpactsScope: ViewModifier {
                     let update = try? await service.assessment(at: .now)
                     guard !Task.isCancelled else { return }
                     if let update, update.location == point, currentLocation(at: .now) == point {
-                        accepted = update
+                        inputs.presentAccepted(update, reduceMotion: reduceMotion)
                     }
                 }
             }
@@ -533,6 +585,7 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
 struct WinterImpactsRailButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let winter: TodayWinterImpactsDisplay
     let winterOwnsHero: Bool
@@ -547,12 +600,14 @@ struct WinterImpactsRailButton: View {
     private func button(for day: WinterImpactsPresentation.Day, timing: String?) -> some View {
         let colorFamily = day.overall.severity?.impactColorFamily
         let accent = colorFamily?.awarenessAccent ?? .secondary
+        let headline = day.railHeadline
         let hazards = day.railComponents.map { component in
             if day.requiresComponentSeverity(component), let severity = component.severity {
                 return String(localized: "\(component.name) (\(severity.classification))")
             }
             return String(localized: component.name)
         }
+        let displayedImpacts = [headline.map { String(localized: $0) } ?? ""] + hazards
         let escalation = winter.projection.laterEscalation(after: day)
         let shape = RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous)
 
@@ -569,9 +624,7 @@ struct WinterImpactsRailButton: View {
                             .accessibilityHidden(true)
                     }
                     .font(.footnote.weight(.medium))
-                    if let headline = day.railHeadline {
-                        Text(headline).font(.headline)
-                    }
+                    if let headline { Text(headline).font(.headline) }
                     if !hazards.isEmpty {
                         Text(hazards.joined(separator: " · "))
                             .font(winterOwnsHero ? .subheadline.weight(.semibold) : .subheadline)
@@ -604,6 +657,7 @@ struct WinterImpactsRailButton: View {
                 AwarenessNavigationChevron(accent: accent)
                     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             }
+            .contentTransition(.identity)
             .multilineTextAlignment(.leading)
             .padding(.leading, 32)
             .padding(.trailing, 16)
@@ -612,9 +666,9 @@ struct WinterImpactsRailButton: View {
             .background {
                 shape.fill(TodaySurfaceStyle.content(for: colorScheme))
                     .overlay {
-                        if let tint = colorFamily?.awarenessBackgroundTint {
-                            AwarenessSemanticTint(accent: tint, isQuiet: false)
-                        }
+                        AwarenessSemanticTint(accent: colorFamily?.awarenessBackgroundTint ?? .clear, isQuiet: false)
+                            .animation(SkyAwareMotion.message(reduceMotion), value: colorFamily)
+                            .geometryGroup()
                     }
                     .overlay(alignment: .leading) {
                         Capsule()
@@ -641,6 +695,13 @@ struct WinterImpactsRailButton: View {
             TodayActivityDot(isActive: winter.refreshActive, accessibilityLabel: "Refreshing Winter Impacts")
                 .padding(12)
         }
+        .keyframeAnimator(initialValue: CGFloat.zero, trigger: displayedImpacts) { content, offset in
+            content.offset(y: offset)
+        } keyframes: { _ in
+            MoveKeyframe(reduceMotion ? 0 : -5)
+            SpringKeyframe(0, duration: 0.30, spring: .smooth(duration: 0.30))
+        }
+        .transition(.identity)
     }
 }
 
@@ -671,6 +732,7 @@ extension WSSISeverity.ImpactColorFamily {
 
 #if DEBUG
 struct WinterImpactsDetailFixture: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var connectivity: RuntimeConnectivityState
     private let offline: Bool
     private let location = WSSIAcceptedAssessment.Location(
@@ -692,6 +754,12 @@ struct WinterImpactsDetailFixture: View {
     @State private var missingRegionContext = false
     @State private var calmForecast = false
     @State private var hasFireAssessment = true
+    @State private var calibrationWarning = false
+    @State private var calibrationTime = Date.now
+
+    private var calibratesMotion: Bool {
+        ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_CALIBRATION"] == "1"
+    }
 
     private var heroDay: Int? {
         ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_HERO_DAY"].flatMap(Int.init)
@@ -710,7 +778,9 @@ struct WinterImpactsDetailFixture: View {
             ? .notAttempted : .manifestFailed(.httpStatus(503, retryAfterSeconds: nil))
 
         Group {
-            if railFixture {
+            if calibratesMotion {
+                railToday.task { setCalibrationForecast(.minor) }
+            } else if railFixture {
                 railToday
                     .task {
                         let periods = heroDay.map { day in
@@ -745,18 +815,22 @@ struct WinterImpactsDetailFixture: View {
     }
 
     private var railToday: some View {
-        VStack(spacing: 0) {
+        let alerts = fixtureAlerts
+        let calm = calmForecast || calibratesMotion
+        return VStack(spacing: 0) {
             NavigationStack {
                 ScrollView {
                     SummaryView(
                         locationDisplayName: "Test area",
-                        stormRisk: calmForecast ? .allClear : .enhanced,
-                        severeRisk: calmForecast ? .allClear : .tornado(probability: 0.10),
-                        fireRisk: hasFireAssessment ? (calmForecast ? .clear : .elevated) : nil,
-                        alerts: heroDay == nil ? [warning] : Array([watch, warning].prefix(alertCount)),
+                        stormRisk: calm ? .allClear : .enhanced,
+                        severeRisk: calm ? .allClear : .tornado(probability: 0.10),
+                        fireRisk: hasFireAssessment ? (calm ? .clear : .elevated) : nil,
+                        alerts: alerts,
                         locationTimeZone: .gmt,
                         todayContentState: .current,
-                        localAlertsDisplayState: .current(content: .populated, source: .cached),
+                        localAlertsDisplayState: .current(
+                            content: calibratesMotion && alerts.isEmpty ? .empty : .populated, source: .cached
+                        ),
                         readinessState: missingRegionContext ? .locationUnavailable : .ready,
                         resolutionState: .init(), showsOfflineToken: offline,
                         onOpenMapLayer: { _ in }, onOpenAlerts: {}, onOpenOutlooks: {}
@@ -765,37 +839,14 @@ struct WinterImpactsDetailFixture: View {
                 }
                 .accessibilityIdentifier("summary-scroll")
             }
-            .environment(\.todayWinterImpacts, .init(
-                accepted: $liveAssessment,
-                refreshActive: $refreshActive,
-                locationAt: { _ in
-                    moved ? .init(point: .init(latitude: 38, longitude: -105), h3Cell: 2, observedAt: .now) : location
-                },
-                locationExpiry: { nil },
-                isEnabled: { true }
-            ))
+            .environment(\.todayWinterImpacts, railInputs)
 
-            HStack {
-                if ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_ACTIVITY"] == "1" {
-                    Button("Toggle refresh") { refreshActive.toggle() }
+            Group {
+                if calibratesMotion {
+                    calibrationControls
+                } else {
+                    railControls
                 }
-                if heroDay != nil {
-                    Button("Remove highest alert") { alertCount = max(0, alertCount - 1) }
-                    Button("Toggle regional context") { missingRegionContext.toggle() }
-                }
-                Button("Accept updated forecast") {
-                    if calmForecast { hasFireAssessment = false }
-                    calmForecast = heroDay != nil
-                    let now = Date.now
-                    var periods = [period(2, .snowAmount, .match(.minor), now: now)]
-                    if heroDay == nil {
-                        periods.append(period(2, .overallImpact, .confirmedNoImpact, now: now))
-                    }
-                    liveAssessment = .init(
-                        location: location, periods: periods, refreshStatus: .reconciled([])
-                    )
-                }
-                Button("Move outside forecast") { moved = true }
             }
             .font(.caption)
             .dynamicTypeSize(.medium)
@@ -805,14 +856,91 @@ struct WinterImpactsDetailFixture: View {
         }
     }
 
+    private var fixtureAlerts: [AlertDTO] {
+        if calibratesMotion {
+            return calibrationWarning ? [alert(title: "Severe Thunderstorm Warning", at: calibrationTime)] : []
+        }
+        return heroDay == nil ? [warning] : Array([watch, warning].prefix(alertCount))
+    }
+
+    private var railInputs: TodayWinterImpactsInputs {
+        .init(
+            accepted: $liveAssessment,
+            refreshActive: $refreshActive,
+            locationAt: { _ in
+                moved ? .init(point: .init(latitude: 38, longitude: -105), h3Cell: 2, observedAt: .now) : location
+            },
+            locationExpiry: { nil },
+            isEnabled: { true }
+        )
+    }
+
+    private var railControls: some View {
+        HStack {
+            if ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_ACTIVITY"] == "1" {
+                Button("Toggle refresh") { refreshActive.toggle() }
+            }
+            if heroDay != nil {
+                Button("Remove highest alert") { alertCount = max(0, alertCount - 1) }
+                Button("Toggle regional context") { missingRegionContext.toggle() }
+            }
+            Button("Accept updated forecast") {
+                if calmForecast { hasFireAssessment = false }
+                calmForecast = heroDay != nil
+                let now = Date.now
+                var periods = [period(2, .snowAmount, .match(.minor), now: now)]
+                if heroDay == nil {
+                    periods.append(period(2, .overallImpact, .confirmedNoImpact, now: now))
+                }
+                let updated = WSSIAcceptedAssessment(location: location, periods: periods, refreshStatus: .reconciled([]))
+                railInputs.presentAccepted(updated, reduceMotion: reduceMotion)
+            }
+            Button("Move outside forecast") { moved = true }
+        }
+    }
+
+    private var calibrationControls: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Button("Accept Minor") { setCalibrationForecast(.minor) }
+                    .accessibilityValue(reduceMotion ? "Reduce Motion on" : "Reduce Motion off")
+                Button("Accept Major") { setCalibrationForecast(.major) }
+                Button("Accept No Impact") { setCalibrationForecast(nil) }
+            }
+            HStack {
+                Button("Toggle refresh") { refreshActive.toggle() }
+                Button("Toggle warning") { calibrationWarning.toggle() }
+            }
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private func setCalibrationForecast(_ severity: WSSISeverity?) {
+        let time = calibrationTime
+        let overall: WSSIPointAssessment.Impact = severity.map { .match($0) } ?? .confirmedNoImpact
+        var periods = [period(1, .overallImpact, overall, now: time)]
+        if let severity {
+            periods.append(period(1, .snowAmount, .match(severity), now: time))
+            periods.append(period(2, .overallImpact, .match(.minor), now: time))
+            if severity == .major {
+                periods.append(period(1, .snowLoad, .match(.moderate), now: time))
+                periods.append(period(1, .iceAccumulation, .match(.moderate), now: time))
+                periods.append(period(1, .blowingSnow, .match(.moderate), now: time))
+            }
+        }
+        periods.append(period(3, .overallImpact, .match(.major), expired: true, now: time))
+        let updated = WSSIAcceptedAssessment(location: location, periods: periods, refreshStatus: .reconciled([]))
+        railInputs.presentAccepted(updated, reduceMotion: reduceMotion)
+    }
+
     private var warning: AlertDTO { alert(title: "Severe Thunderstorm Warning") }
     private var watch: AlertDTO { alert(title: "Tornado Watch") }
 
-    private func alert(title: String) -> AlertDTO {
+    private func alert(title: String, at time: Date = .now) -> AlertDTO {
         AlertDTO(
-            id: title, messageId: title, currentRevisionSent: .now,
+            id: title, messageId: title, currentRevisionSent: time,
             title: title, headline: "A severe thunderstorm is nearby.",
-            issued: .now - 900, expires: .now + 3_600, ends: .now + 3_600,
+            issued: time - 900, expires: time + 3_600, ends: time + 3_600,
             messageType: "Alert", sender: "NWS Test Office", severity: "Extreme", urgency: "Immediate",
             certainty: "Likely", description: "A severe thunderstorm is nearby.", instruction: "Seek shelter.",
             response: "Execute", areaSummary: "Test area",

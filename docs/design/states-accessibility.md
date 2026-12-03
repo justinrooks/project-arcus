@@ -927,6 +927,13 @@ Apply the [Tactile Precision](foundations.md#tactile-precision) design principle
 
 User-driven feedback may be more energetic than weather-driven movement, while both remain restrained and recognizable. Haptic feedback, when appropriate, acknowledges deliberate interaction rather than background updates.
 
+### Winter Impacts reference interactions
+
+- **Detail forecast selection** keeps the selector above the variable-height forecast. A changed day gets an immediate selection outline and native selection haptic. The new forecast takes its natural space immediately, and when the hero contracts, the breakdown and forecast information follow as the surplus height settles. The tint blends behind readable text. [Detail implementation](../../Sources/Features/WinterImpacts/WinterImpactsDetailView.swift)
+- **Today accepted forecast changes** show the new classification, hazards, and timing together. An existing Winter Impacts rail settles in place when its displayed impacts change. When a supporting rail leaves, the following sections ease into that space. Reapplying the same forecast stays settled, and warnings keep their existing precedence. [Rail implementation](../../Sources/Features/WinterImpacts/WinterImpactsDetailView.swift), [Today hero implementation](../../Sources/Features/Summary/PrimaryAwarenessHeroView.swift)
+
+The product owner approved these two reference interactions on iPhone during the [#1019 calibration](https://github.com/justinrooks/project-arcus/issues/1019).
+
 ## Motion Priority
 
 Correct state presentation comes first.

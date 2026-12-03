@@ -43,6 +43,7 @@ struct PrimaryAwarenessHeroView: View {
                 .accessibilityLabel(contract.label)
                 .accessibilityValue(contract.value)
                 .accessibilityIdentifier("summary-primary-awareness")
+                .transition(.identity)
         } else {
             Button {
                 handle(action: action)
@@ -61,6 +62,7 @@ struct PrimaryAwarenessHeroView: View {
             .accessibilityValue([winterTiming, contract.value].compactMap { $0 }.joined(separator: ". "))
             .accessibilityHintIfNeeded(contract.hint)
             .accessibilityIdentifier("summary-primary-awareness")
+            .transition(.identity)
         }
     }
 
@@ -134,6 +136,7 @@ struct PrimaryAwarenessHeroView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(18)
+        .contentTransition(.identity)
         .background {
             RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous)
                 .fill(colorScheme == .dark ? Color.cardBackground : TodaySurfaceStyle.content(for: colorScheme))
