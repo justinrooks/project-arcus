@@ -132,7 +132,7 @@ struct WinterImpactsPresentation: Sendable {
     /// Short labels retain the official day identity when multiple slots have the same local start label.
     func outlookLabels(at time: Date, timeZone: TimeZone?) -> [Int: String] {
         let labels = days.map { day in
-            let interval = day.overall.sourceInterval ?? day.railProduct?.sourceInterval
+            let interval = day.railProduct?.sourceInterval ?? day.overall.sourceInterval
             let dayLabel = String(localized: "Day \(day.number)")
             let startLabel = interval.map { ForecastWindow(interval: $0).startLabel(at: time, timeZone: timeZone) }
             return (day: day.number, dayLabel: dayLabel, startLabel: startLabel)

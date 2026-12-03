@@ -205,6 +205,28 @@ struct WinterImpactsPresentationTests {
         #expect(WSSISeverity.allCases.map(\.impactColorFamily) == [.blueGray, .yellow, .orange, .red, .purple])
     }
 
+    @Test(arguments: [true, false])
+    func outlookUsesApplicableImpactWindowAndRetainsOverallProvenance(overallExpired: Bool) throws {
+        let overallStart = overallExpired ? -86_400.0 : 0
+        let overall = period(1, .overallImpact, overallExpired ? .match(.major) : .noMatchUnknownCoverage,
+                             startsAfter: overallStart)
+        let snow = period(1, .snowAmount, .match(.minor), startsAfter: 86_400, revisionNumber: 2)
+        let provenanceOnly = period(2, .overallImpact, .match(.major), startsAfter: -86_400)
+        let snapshot = project([overall, snow, provenanceOnly], at: start)
+
+        let day = try #require(snapshot.railDay(winterOwnsHero: false))
+        let anchor = try #require(day.railProduct)
+        #expect(day.number == 1)
+        #expect(anchor.product == .snowAmount)
+        #expect(anchor.revision == snow.assessment.revision)
+        #expect(anchor.sourceInterval == DateInterval(start: start + 86_400, duration: 3600))
+        #expect(day.overall.impact == (overallExpired ? .expired : .noMatchUnknownCoverage))
+        #expect(day.overall.revision == overall.assessment.revision)
+        #expect(day.overall.sourceInterval == DateInterval(start: start + overallStart, duration: 3600))
+        #expect(snapshot.days[1].railProduct == nil)
+        #expect(snapshot.outlookLabels(at: start, timeZone: .gmt) == [1: "Tomorrow", 2: "Yesterday", 3: "Day 3"])
+    }
+
     @Test func sourceWindowControlsRolloverEvenThroughRefreshFailure() throws {
         let day1 = period(1, .overallImpact, .match(.extreme))
         let day2 = period(2, .overallImpact, .match(.major), startsAfter: 3600)
