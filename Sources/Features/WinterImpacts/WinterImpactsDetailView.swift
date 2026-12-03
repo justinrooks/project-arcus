@@ -156,8 +156,8 @@ private struct WinterImpactHero: View {
     let notice: LocalizedStringKey?
 
     var body: some View {
-        let severity = day.overall.severity
-        let accent = severity?.impactColorFamily.awarenessAccent ?? .winterForecastSupporting
+        let colorFamily = day.overall.severity?.impactColorFamily
+        let accent = colorFamily?.awarenessAccent ?? .winterForecastSupporting
         let icon = day.overall.impact == .confirmedNoImpact && !day.hasConflictingNoImpact
             ? "checkmark.circle" : "snowflake"
         VStack(alignment: .leading, spacing: 6) {
@@ -191,8 +191,8 @@ private struct WinterImpactHero: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .background {
-            if severity != nil {
-                AwarenessSemanticTint(accent: accent, isQuiet: false)
+            if let tint = colorFamily?.awarenessBackgroundTint {
+                AwarenessSemanticTint(accent: tint, isQuiet: false)
                     .clipShape(.rect(cornerRadius: SkyAwareRadius.card))
             }
         }
@@ -534,7 +534,8 @@ struct WinterImpactsRailButton: View {
     }
 
     private func button(for day: WinterImpactsPresentation.Day, timing: String?) -> some View {
-        let accent = day.overall.severity?.impactColorFamily.awarenessAccent ?? .secondary
+        let colorFamily = day.overall.severity?.impactColorFamily
+        let accent = colorFamily?.awarenessAccent ?? .secondary
         let hazards = day.railComponents.map { component in
             if day.requiresComponentSeverity(component), let severity = component.severity {
                 return String(localized: "\(component.name) (\(severity.classification))")
@@ -600,8 +601,8 @@ struct WinterImpactsRailButton: View {
             .background {
                 shape.fill(TodaySurfaceStyle.content(for: colorScheme))
                     .overlay {
-                        if day.overall.severity != nil {
-                            AwarenessSemanticTint(accent: accent, isQuiet: false)
+                        if let tint = colorFamily?.awarenessBackgroundTint {
+                            AwarenessSemanticTint(accent: tint, isQuiet: false)
                         }
                     }
                     .overlay(alignment: .leading) {
@@ -633,13 +634,22 @@ struct WinterImpactsRailButton: View {
 }
 
 extension WSSISeverity.ImpactColorFamily {
-    var awarenessAccent: Color {
+    var awarenessAccent: Color { awarenessColor(forBackground: false) }
+
+    var awarenessBackgroundTint: Color { awarenessColor(forBackground: true) }
+
+    private func awarenessColor(forBackground: Bool) -> Color {
         Color(uiColor: UIColor { traits in
             let dark = traits.userInterfaceStyle == .dark
             switch self {
             case .blueGray: return dark ? UIColor(red: 0.57, green: 0.69, blue: 0.80, alpha: 1)
                 : UIColor(red: 0.29, green: 0.42, blue: 0.54, alpha: 1)
-            case .yellow: return dark ? .systemYellow : UIColor(red: 0.53, green: 0.40, blue: 0.03, alpha: 1)
+            case .yellow:
+                if dark { return UIColor(red: 0.87, green: 0.79, blue: 0.40, alpha: 1) }
+                // The light gradient uses a softer gold so the accent can stay readable.
+                return forBackground
+                    ? UIColor(red: 0.95, green: 0.85, blue: 0.25, alpha: 1)
+                    : UIColor(red: 0.51, green: 0.465, blue: 0.005, alpha: 1)
             case .orange: return dark ? .systemOrange : UIColor(red: 0.71, green: 0.31, blue: 0.05, alpha: 1)
             case .red: return dark ? .systemRed : UIColor(red: 0.72, green: 0.20, blue: 0.25, alpha: 1)
             case .purple: return dark ? .systemPurple : UIColor(red: 0.49, green: 0.27, blue: 0.66, alpha: 1)
