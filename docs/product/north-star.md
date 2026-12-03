@@ -310,11 +310,12 @@ The supporting categories must not disappear simply because one category becomes
 The established selection priority is:
 
 1. Active warning or watch.
-2. Non-clear severe threat.
-3. Non-clear storm risk.
-4. Elevated fire risk.
-5. Resolving state.
-6. Quiet state.
+2. Eligible Winter Impacts forecast.
+3. Non-clear severe threat.
+4. Non-clear storm risk.
+5. Elevated fire risk.
+6. Resolving state.
+7. Quiet state.
 
 Preserve the existing domain rules that determine the most relevant active warning or watch.
 
@@ -345,6 +346,12 @@ Quiet states should remain calm but visually distinctive. Elevated states should
 
 The detailed gradient, surface, color, geometry, and navigation-affordance rules belong in `docs/design/today.md`.
 
+### Winter Impacts
+
+Winter Impacts is an opt-in, contextual forecast beneath the awareness family. Use NOAA's accepted Overall Impact for the current point. Day 1 qualifies for the hero at Moderate or higher and Day 2 at Major or higher. Day 3 can appear on the supporting card. The strongest eligible Overall wins, with the earliest source start breaking severity ties. An official warning or watch retains priority regardless of the winter preference.
+
+Individual hazards can establish winter relevance even when Overall is unavailable, has unknown coverage, or confirms no local impact. Preserve each assessment and source window independently. Component relevance never qualifies the hero or establishes an Overall level. The [Winter Impacts presentation guidance](../design/today.md#winter-impacts) defines the card and Detail experience.
+
 ## 8.4 Navigation Must Reflect Meaning
 
 Today's Awareness cards are meaningful navigation surfaces.
@@ -354,7 +361,7 @@ Preserve established destinations:
 - Storm Risk opens the appropriate categorical risk Map layer.
 - Severe Risk opens the relevant severe-hazard Map layer.
 - Fire Risk opens the fire-weather Map layer.
-- The primary hero opens its established Alerts or Map destination when one exists.
+- The primary hero opens its established Alerts or Map destination when one exists. The winter hero and supporting card open Winter Impacts Detail on their displayed source period. Winter Impacts Map owns any later Map routing.
 
 The primary hero may also be noninteractive.
 

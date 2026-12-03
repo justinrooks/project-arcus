@@ -175,7 +175,7 @@ final class SkyAwareUITests: XCTestCase {
 
             let scroll = app.scrollViews["summary-scroll"]
             let rail = app.buttons["summary-winter-impacts-rail"]
-            scrollUntilHittable(rail, in: scroll)
+            scrollToWinterRail(rail, in: scroll)
             XCTAssertTrue(rail.isHittable)
             XCTAssertGreaterThan(rail.frame.minY, fire.frame.maxY)
             XCTAssertFalse(rail.label.contains("Day 2"))
@@ -220,7 +220,7 @@ final class SkyAwareUITests: XCTestCase {
             ].exists)
             attachScreenshot(app, named: "winter-impacts-component-conflict-\(appearance)")
             app.navigationBars["Winter Impacts"].buttons.firstMatch.tap()
-            scrollUntilHittable(rail, in: scroll)
+            scrollToWinterRail(rail, in: scroll)
             XCTAssertTrue(rail.label.contains("Overall shows no local impact"))
             XCTAssertTrue(rail.label.contains("Snow accumulation (Minor)"))
             attachScreenshot(app, named: "winter-impacts-rail-conflict-\(appearance)")
@@ -266,7 +266,7 @@ final class SkyAwareUITests: XCTestCase {
         let rail = app.buttons["summary-winter-impacts-rail"]
         XCTAssertTrue(rail.waitForExistence(timeout: 5))
         if !accessibilityText {
-            scrollUntilHittable(rail, in: scroll)
+            scrollToWinterRail(rail, in: scroll)
             XCTAssertTrue(rail.label.contains(day == 1 ? "Moderate Impacts" : "Major Impacts"))
             attachScreenshot(app, named: "winter-impacts-official-rail-day\(day)-\(appearance)")
             scroll.swipeDown()
@@ -297,7 +297,7 @@ final class SkyAwareUITests: XCTestCase {
         scrollUntilHittable(hero, in: scroll)
         let screenshotVariant = accessibilityText ? "\(appearance)-ax-xxxl" : appearance
         attachScreenshot(app, named: "winter-impacts-hero-day\(day)-\(screenshotVariant)")
-        scrollUntilHittable(rail, in: scroll)
+        scrollToWinterRail(rail, in: scroll)
         if accessibilityText, rail.frame.maxY > scroll.frame.maxY - 16 {
             let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
             let end = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))
@@ -321,7 +321,7 @@ final class SkyAwareUITests: XCTestCase {
         app.buttons["Toggle regional context"].tap()
         detail.buttons.firstMatch.tap()
         XCTAssertFalse(hero.exists)
-        scrollUntilHittable(rail, in: scroll)
+        scrollToWinterRail(rail, in: scroll)
         XCTAssertTrue(rail.isHittable)
         rail.tap()
         XCTAssertTrue(detail.waitForExistence(timeout: 5))
@@ -335,7 +335,7 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertFalse(hero.exists)
         app.buttons["Accept updated forecast"].tap()
         XCTAssertEqual(heroElement.label, "Risk Data Unavailable")
-        scrollUntilHittable(rail, in: scroll)
+        scrollToWinterRail(rail, in: scroll)
         XCTAssertTrue(rail.isHittable)
         rail.tap()
         XCTAssertTrue(detail.waitForExistence(timeout: 5))
@@ -345,6 +345,21 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertEqual(heroElement.label, "Risk Data Unavailable")
         XCTAssertFalse(rail.exists)
         app.terminate()
+    }
+
+    @MainActor
+    private func scrollToWinterRail(_ rail: XCUIElement, in scroll: XCUIElement) {
+        let lower = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+        let upper = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.36))
+        // Short drags keep the rail within reach at the largest accessibility text size.
+        for _ in 0..<12 {
+            if rail.exists && rail.isHittable { return }
+            let isAboveViewport = rail.exists && rail.frame.midY < scroll.frame.minY
+            let start = isAboveViewport ? upper : lower
+            let end = isAboveViewport ? lower : upper
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0)
+        }
+        XCTAssertTrue(rail.isHittable, "Expected the Winter Impacts rail to be reachable.")
     }
 
     @MainActor
