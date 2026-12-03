@@ -914,6 +914,19 @@ Avoid unnecessary:
 - Sudden changes in scroll position.
 - Repeated content re-entry.
 
+## Tactile Precision in State Transitions
+
+Apply the [Tactile Precision](foundations.md#tactile-precision) design principle to both deliberate user actions and accepted weather changes.
+
+- Acknowledge user actions promptly with appropriate native feedback. Keep selection explicit and controls predictable through repeated or interrupted interactions.
+- Coordinate necessary changes in container size, insertion, removal, and neighboring positions at the smallest composition that owns their spatial relationship. Keep content readable throughout, including when movement reverses.
+- Preserve applicable accepted content, selection identity, and scroll context. Do not introduce artificial intermediate weather states or animate ordinary refresh as a new content entrance.
+- Present new weather meaning immediately. Decorative movement must never delay, obscure, or soften urgent information.
+- Prefer native SwiftUI layout, transitions, and scoped animation transactions. Avoid competing animations, blanket screen-level animation, and custom animation infrastructure without demonstrated need.
+- Respect Reduce Motion and adaptive layout. Preserve full content, reading order, and reachability rather than fixing heights solely to prevent movement.
+
+User-driven feedback may be more energetic than weather-driven movement, while both remain restrained and recognizable. Haptic feedback, when appropriate, acknowledges deliberate interaction rather than background updates.
+
 ## Motion Priority
 
 Correct state presentation comes first.
