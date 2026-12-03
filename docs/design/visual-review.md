@@ -380,6 +380,16 @@ Review applicable:
 - Dynamic Type.
 - Native interaction.
 
+### Motion and Interaction Craftsmanship
+
+For meaningful motion or interaction changes, evaluate the [Tactile Precision](foundations.md#tactile-precision) principle in the rendered experience, not just its settled screenshots or source.
+
+Review representative transitions for immediate acknowledgment, coordinated resizing and repositioning, readable content throughout, clean settlement, stable interaction targets, and restraint when information is unchanged. Verify applicable accepted-state continuity and immediate weather meaning, including under Reduce Motion.
+
+Exercise repeated or interrupted interactions when relevant. Use short runtime recordings for temporal defects and physical-device interaction when judging tactile feedback or subjective motion quality; disclose evidence limitations. Passing tests and static screenshots alone do not establish experiential quality.
+
+For broader motion refinements, calibrate a representative user-driven interaction and a representative data-driven transition with the product owner before extending the approved treatment across surfaces. Keep iterations bounded, preserve successful existing behavior, and avoid expanding validation into an unrelated audit.
+
 ## Step 6: Evaluate Regressions
 
 Check that the change did not:
