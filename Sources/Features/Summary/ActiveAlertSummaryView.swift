@@ -206,7 +206,8 @@ struct ActiveAlertSummaryView: View {
     private var contentStateContainer: some View {
         ZStack(alignment: .topLeading) {
             contentStateView
-                .transition(.opacity)
+                // Keep the layout transition, but switch the alert and empty copy on the first frame.
+                .transition(.identity)
         }
         .animation(contentStateAnimation, value: contentState)
         .frame(
@@ -372,6 +373,10 @@ private struct ActiveAlertSection<Item: Identifiable, Row: View>: View {
                     } label: {
                         HStack(spacing: 8) {
                             row(item)
+                                .transaction { transaction in
+                                    // A concurrent row-count change must not fade in new threat details.
+                                    transaction.animation = nil
+                                }
 
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
@@ -392,6 +397,7 @@ private struct ActiveAlertSection<Item: Identifiable, Row: View>: View {
                         )
                     )
                     .accessibilityIdentifier("\(identifierPrefix)-row-\(String(describing: item.id))")
+                    .transition(.identity)
                 }
 
                 if items.count > limit {
@@ -420,6 +426,8 @@ private struct ActiveAlertSection<Item: Identifiable, Row: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .animation(SkyAwareMotion.disclosure(reduceMotion), value: visibleItems.count)
+            .transition(.identity)
         }
     }
 }

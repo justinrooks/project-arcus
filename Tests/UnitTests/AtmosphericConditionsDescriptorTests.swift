@@ -190,6 +190,28 @@ struct AtmosphericConditionsDescriptorTests {
         #expect(model.secondaryMetrics[2].value == "30.00 inHg")
     }
 
+    @Test("accepted metric changes preserve row identity and leave unchanged metrics settled")
+    func acceptedMetricMotionInputs() {
+        let before = AtmosphericConditionsDisplayModel(weather: sampleWeather())
+        let refreshed = AtmosphericConditionsDisplayModel(weather: sampleWeather())
+        #expect(refreshed == before)
+
+        let after = AtmosphericConditionsDisplayModel(weather: sampleWeather(
+            visibility: .init(value: 10, unit: .miles),
+            pressureTrend: "rising",
+            humidity: 0.6
+        ))
+        #expect(after.secondaryMetrics.map(\.id) == before.secondaryMetrics.map(\.id))
+        #expect(after.secondaryMetrics.map(\.rollValue) == [nil, 10, 30, 60, nil])
+        #expect(after.secondaryMetrics[1].detail == "Good")
+        #expect(after.secondaryMetrics[2].accessibilityValue == "30.00 inHg, Rising")
+        #expect(after.secondaryMetrics[0] == before.secondaryMetrics[0])
+        #expect(after.secondaryMetrics[4] == before.secondaryMetrics[4])
+
+        let unavailable = AtmosphericConditionsDisplayModel(weather: nil)
+        #expect(unavailable.secondaryMetrics.allSatisfy { $0.rollValue == nil })
+    }
+
     @Test("cached weather payload decodes when visibility was not previously stored")
     func cachedWeatherPayloadWithoutVisibilityRemainsReadable() throws {
         let oldPayload = """
@@ -203,6 +225,7 @@ struct AtmosphericConditionsDescriptorTests {
     private func sampleWeather(
         visibility: Measurement<UnitLength>? = .init(value: 8, unit: .miles),
         pressureTrend: String = "steady",
+        humidity: Double = 0.4,
         windGust: Measurement<UnitSpeed>? = nil
     ) -> SummaryWeather {
         SummaryWeather(
@@ -211,7 +234,7 @@ struct AtmosphericConditionsDescriptorTests {
             conditionText: "Clear",
             asOf: .now,
             dewPoint: .init(value: 48, unit: .fahrenheit),
-            humidity: 0.4,
+            humidity: humidity,
             windSpeed: .init(value: 8, unit: .milesPerHour),
             windGust: windGust,
             windDirection: "N",

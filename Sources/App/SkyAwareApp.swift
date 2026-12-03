@@ -391,6 +391,11 @@ private extension SkyAwareApp {
 #if DEBUG
         if isUITestStaticHome && ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_DETAIL"] == "1" {
             WinterImpactsDetailFixture()
+        } else if isUITestStaticHome && ProcessInfo.processInfo.environment["UI_TESTS_TODAY_MOTION"] == "1" {
+            TodayMotionFixture(
+                initialAlerts: Array(Self.makeUITestSeedWatches(includesWarningDetails: false).prefix(1)),
+                expandedAlerts: Array(Self.uiTestSeedWatches.prefix(2))
+            )
         } else {
             standardHomeView
         }
@@ -622,6 +627,10 @@ private extension SkyAwareApp {
     }
 
     static var uiTestSeedWatches: [AlertDTO] {
+        makeUITestSeedWatches()
+    }
+
+    private static func makeUITestSeedWatches(includesWarningDetails: Bool = true) -> [AlertDTO] {
         let warningIssued = Date().addingTimeInterval(-900)
         let issued = Date().addingTimeInterval(-1_800)
         let olderIssued = Date().addingTimeInterval(-2_400)
@@ -648,11 +657,11 @@ private extension SkyAwareApp {
                 geometryData: nil,
                 tornadoDetection: nil,
                 tornadoDamageThreat: nil,
-                maxWindGust: "70",
-                maxHailSize: "2.00",
+                maxWindGust: includesWarningDetails ? "70" : nil,
+                maxHailSize: includesWarningDetails ? "2.00" : nil,
                 windThreat: nil,
                 hailThreat: nil,
-                thunderstormDamageThreat: "Destructive",
+                thunderstormDamageThreat: includesWarningDetails ? "Destructive" : nil,
                 flashFloodDetection: nil,
                 flashFloodDamageThreat: nil
             ),

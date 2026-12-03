@@ -892,6 +892,10 @@ A genuine accepted change may justify restrained presentation feedback.
 
 The transition should not obscure the new information or its meaning.
 
+On Today, current temperature and accepted visibility, pressure, and humidity readings roll in place. Visibility's descriptor uses a short opacity transition. The decorative air-quality icon can blend its accent while the new AQI value and category appear together immediately. Availability changes and Reduce Motion use immediate updates.
+
+When Local Alerts changes structure, show the current warning rows or confirmed-empty copy immediately. Allow brief layout motion for necessary growth or contraction and preserve alert precedence and stable row identities.
+
 ## Spatial Continuity
 
 Prefer keeping important elements in stable positions.
