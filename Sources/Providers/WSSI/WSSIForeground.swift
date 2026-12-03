@@ -121,6 +121,14 @@ struct WSSIAcceptedAssessment: Sendable {
     let periods: [Period]
     /// The latest completed local refresh in this admission, independent of the accepted store.
     let refreshStatus: RefreshStatus
+    let preferenceRevision: UInt64?
+
+    init(location: Location, periods: [Period], refreshStatus: RefreshStatus, preferenceRevision: UInt64? = nil) {
+        self.location = location
+        self.periods = periods
+        self.refreshStatus = refreshStatus
+        self.preferenceRevision = preferenceRevision
+    }
 }
 
 protocol WSSIAssessmentReading: Sendable {
@@ -347,6 +355,11 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
         return state.enabled && state.revision == appliedPreferenceRevision
     }
 
+    nonisolated func allowsPresentation(of assessment: WSSIAcceptedAssessment) -> Bool {
+        guard let preference = preferenceAdmission?.snapshot() else { return true }
+        return preference.enabled && preference.revision == assessment.preferenceRevision
+    }
+
     #if DEBUG
     func waitForRefresh() async {
         while let task { await task.value }
@@ -368,7 +381,7 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
         let latest = await currentLocation()
         guard admitted == admission, preferenceRevision == preferenceAdmission?.snapshot().revision, latest == location, generation == assessmentGeneration else { return nil }
         try Task.checkCancellation()
-        return .init(location: location, periods: periods, refreshStatus: status)
+        return .init(location: location, periods: periods, refreshStatus: status, preferenceRevision: preferenceRevision)
     }
 
     func geometry(

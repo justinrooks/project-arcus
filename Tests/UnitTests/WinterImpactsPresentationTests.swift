@@ -361,6 +361,37 @@ struct WinterImpactsPresentationTests {
         }
     }
 
+    @Test func stationaryHandoffRequiresUnbrokenPointAuthorityAndAnUnexpiredSource() {
+        let observed = WSSIAcceptedAssessment.Location(
+            point: location.point, h3Cell: location.h3Cell, observedAt: start
+        )
+        let current = WSSIAcceptedAssessment.Location(
+            point: observed.point, h3Cell: observed.h3Cell, observedAt: start + 20
+        )
+        let moved = WSSIAcceptedAssessment.Location(
+            point: .init(latitude: 39.00001, longitude: -105), h3Cell: observed.h3Cell, observedAt: start + 20
+        )
+        let accepted = WSSIAcceptedAssessment(
+            location: observed, periods: [period(1, .overallImpact, .match(.major), duration: 60)],
+            refreshStatus: .notAttempted
+        )
+        func project(
+            _ point: WSSIAcceptedAssessment.Location?, since: Date?, at time: Date, enabled: Bool = true
+        ) -> WinterImpactsPresentation.Impact {
+            WinterImpactsPresentation(
+                accepted: accepted, currentLocation: point, enabled: enabled, at: time, stationarySince: since
+            ).days[0].overall.impact
+        }
+        #expect(project(current, since: start, at: start + 59) == .match(.major))
+        #expect(project(current, since: start, at: start + 60) == .expired)
+        #expect(project(current, since: nil, at: start + 20) == .offLocation)
+        // The new continuity boundary is after the assessed fix following a return or permission reset.
+        #expect(project(current, since: start + 20, at: start + 20) == .offLocation)
+        #expect(project(moved, since: start, at: start + 20) == .offLocation)
+        #expect(project(nil, since: start, at: start + 20) == .offLocation)
+        #expect(project(current, since: start, at: start + 20, enabled: false) == .disabled)
+    }
+
     private func project(
         _ periods: [WSSIAcceptedAssessment.Period], at time: Date,
         refreshStatus: WSSIAcceptedAssessment.RefreshStatus = .notAttempted

@@ -201,6 +201,17 @@ struct HomeRefreshPipelineTests {
         override var authorizationStatus: CLAuthorizationStatus { simulatedStatus }
     }
 
+    private final class ManualPresenceAuthorization: CLLocationManager {
+        override var authorizationStatus: CLAuthorizationStatus { .authorizedWhenInUse }
+        override var accuracyAuthorization: CLAccuracyAuthorization { .fullAccuracy }
+
+        // This fixture drives session authorization directly across suspension points.
+        override var delegate: (any CLLocationManagerDelegate)? {
+            get { nil }
+            set {}
+        }
+    }
+
     private actor PresenceRecorder: LocationPresenceEnqueuing {
         var count = 0
         var succeeds = false
@@ -4540,7 +4551,7 @@ struct HomeRefreshPipelineTests {
         var latest: LocationSnapshot? = fallback.snapshot
         let location = LocationSession(
             locationClient: .init(snapshot: { await MainActor.run { latest } }, updates: { AsyncStream { $0.finish() } }),
-            locationManager: LocationManager(manager: PresenceAuthorization(), onUpdate: { _ in .accepted }),
+            locationManager: LocationManager(manager: ManualPresenceAuthorization(), onUpdate: { _ in .accepted }),
             locationContextResolver: PresenceContextResolver(context: fallback, offline: true),
             locationUploadCoordinator: NoOpLocationUploadCoordinator(), presenceNow: { clock.now }
         )
@@ -5015,7 +5026,7 @@ struct HomeRefreshPipelineTests {
                 now: time, visibleRevision: visible, startupProjection: regional, currentContext: context,
                 pipeline: pipeline, isUITestStaticMode: false, acceptedLocation: session.acceptedLocationForPresentation,
                 fire: .current(committed, point: point, source: source, at: time,
-                               stationarySince: session.fireStationaryEvidenceStart(for: point))
+                               stationarySince: session.stationaryEvidenceStart(for: point))
             )
             let panel = PrimaryAwarenessPanel(
                 stormRisk: presentation.stormRisk, severeRisk: presentation.severeRisk, fireRisk: presentation.fireRisk,

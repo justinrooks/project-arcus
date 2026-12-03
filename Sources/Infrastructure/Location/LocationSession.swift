@@ -23,7 +23,7 @@ enum LocationStartupState: Equatable {
 @MainActor
 @Observable
 final class LocationSession: Sendable {
-    static let foregroundMaximumAcceptedLocationAge: TimeInterval = 5 * 60
+    nonisolated static let foregroundMaximumAcceptedLocationAge: TimeInterval = 5 * 60
 
     private var isUITestStaticHome: Bool {
         ProcessInfo.processInfo.environment["UI_TESTS_STATIC_HOME"] == "1"
@@ -52,12 +52,12 @@ final class LocationSession: Sendable {
     private var observationNotBefore: Date? {
         didSet {
             if let observationNotBefore, observationNotBefore != .distantFuture {
-                fireStationaryEvidenceNotBefore = observationNotBefore
+                stationaryEvidenceNotBefore = observationNotBefore
             }
         }
     }
-    // Resolving context clears its cutoff, but it cannot restore pre-invalidation Fire evidence.
-    private var fireStationaryEvidenceNotBefore: Date?
+    // Resolving context clears its cutoff, but it cannot restore pre-invalidation point evidence.
+    private var stationaryEvidenceNotBefore: Date?
     @ObservationIgnored
     private var isPresenceEnrichmentSuppressed = false
     @ObservationIgnored
@@ -98,7 +98,7 @@ final class LocationSession: Sendable {
         self.presenceNow = presenceNow
         let evidenceCutoff = locationUploadCoordinator.minimumLocationObservationTimestamp
         self.observationNotBefore = evidenceCutoff
-        self.fireStationaryEvidenceNotBefore = evidenceCutoff == .distantFuture ? nil : evidenceCutoff
+        self.stationaryEvidenceNotBefore = evidenceCutoff == .distantFuture ? nil : evidenceCutoff
         self.durableContextCache = durableContextCache
         self.retentionCoordinator = retentionCoordinator
         self.onContextPublished = onContextPublished
@@ -162,9 +162,9 @@ final class LocationSession: Sendable {
         return acceptedPoint(currentSnapshot, at: time)
     }
 
-    func fireStationaryEvidenceStart(for point: LocationSnapshot?) -> Date? {
+    func stationaryEvidenceStart(for point: LocationSnapshot?) -> Date? {
         guard let start = point?.stationarySince else { return nil }
-        return max(start, fireStationaryEvidenceNotBefore ?? .distantPast)
+        return max(start, stationaryEvidenceNotBefore ?? .distantPast)
     }
 
     /// A fix can still identify the user's last accepted location after its assessment window closes.
