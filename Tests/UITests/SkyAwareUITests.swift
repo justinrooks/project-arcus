@@ -1094,16 +1094,27 @@ final class SkyAwareUITests: XCTestCase {
         }
         XCTAssertTrue(motionSetting.waitForExistence(timeout: 10))
         let originalMotionValue = try XCTUnwrap(motionSetting.value as? String)
+        let restingFrame = motionSetting.frame
         func setReduceMotion(_ value: String) {
             settings.activate()
             guard motionSetting.value as? String != value else { return }
+            // Settings can report the row while its outgoing app-switch animation still offsets it.
+            let settled = XCTNSPredicateExpectation(
+                predicate: NSPredicate { element, _ in (element as? XCUIElement)?.frame == restingFrame },
+                object: motionSetting
+            )
+            guard XCTWaiter.wait(for: [settled], timeout: 5) == .completed else {
+                XCTFail("Expected the Reduce Motion row to settle after switching to Settings.")
+                return
+            }
             // Settings exposes the full row as a switch. The control itself is at the trailing edge.
             motionSetting.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
             let changed = XCTNSPredicateExpectation(
                 predicate: NSPredicate(format: "value == %@", value),
                 object: motionSetting
             )
-            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed)
+            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed,
+                           "Expected Settings to report Reduce Motion value \(value).")
         }
         defer {
             setReduceMotion(originalMotionValue)

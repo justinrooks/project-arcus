@@ -107,6 +107,7 @@ The established section order is:
    - Storm Risk.
    - Severe Risk.
    - Fire Risk.
+   - Winter Impacts rail, when eligible.
 3. Local Alerts.
 4. Atmospheric Conditions.
 5. Storm Setup, when eligible.
@@ -1266,6 +1267,12 @@ Winter Impacts shows independent WSSI activity on its eligible rail, including w
 The indicator uses a neutral dot in a reserved slot. It appears only while the section is onscreen and eligible. Initial no-cache resolution, offline and unavailable states, and manual refresh failures retain their own meaning and presentation. The native pull-to-refresh affordance remains available in both Standard and Detailed Storm Mode.
 
 [States and Accessibility](states-accessibility.md#quiet-refreshing) owns the behavior and accessibility rules.
+
+## Accepted Content Changes
+
+Keep Today anchored during refresh. Apply Roll, Glide, and Blend to the changed readings, descriptors, and accents defined in [States and Accessibility](states-accessibility.md#meaningful-changes). Let Local Alerts expand or contract as needed while the current warning content and its accessible meaning are available immediately.
+
+Keep applicable Fire evidence visible during a stationary reassessment. Movement, source replacement, expiry, and authorization changes can retire that evidence. Follow the [Fire point-assessment contract](../architecture/ingestion-and-state.md#fire-point-assessment-pilot) for when the prior assessment remains applicable.
 
 ---
 

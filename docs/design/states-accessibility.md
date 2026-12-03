@@ -210,7 +210,7 @@ Avoid transitions such as:
 
 - Populated → Loading → Populated.
 - Alert → No Alerts → Updated Alert.
-- Known Risk → Quiet → Updated Risk.
+- Known Risk → Quiet or Unknown → Updated Risk.
 - Map Polygons → Empty Map → Updated Polygons.
 
 when the intermediate state exists only because a refresh or ingestion operation is incomplete.
@@ -340,7 +340,7 @@ When accepted content exists and a routine refresh is underway:
 
 Today shows a neutral Breathe dot only when admitted work for an eligible section lasts at least 400 ms. The dot uses a 2.5-second cycle and a 200 ms fade in its reserved space. Offscreen sections show activity on arrival only if the work is still running. Reduce Motion uses a static dot with the same section-specific accessibility label. Routine activity and completion do not trigger accessibility announcements.
 
-One indicator serves a shared lane, at the anchor defined in [Today](today.md#refresh-activity). Keep accepted content visually settled. A dot communicates ongoing work. Accepted results and meaningful failures follow their own presentation rules.
+One indicator serves a shared lane, at the anchor defined in [Today](today.md#refresh-activity). Routine refresh has no aggregate indicator or header narration. Keep accepted content visually settled. A dot communicates ongoing work. Accepted results and meaningful failures follow their own presentation rules.
 
 ## Unchanged Information
 
@@ -892,7 +892,7 @@ A genuine accepted change may justify restrained presentation feedback.
 
 The transition should not obscure the new information or its meaning.
 
-On Today, current temperature and accepted visibility, pressure, and humidity readings roll in place. Visibility's descriptor uses a short opacity transition. The decorative air-quality icon can blend its accent while the new AQI value and category appear together immediately. Availability changes and Reduce Motion use immediate updates.
+On Today, Roll replaces current temperature and accepted visibility, pressure, and humidity readings in place. Glide uses a short opacity transition for visibility's descriptor. Blend changes the decorative air-quality icon's accent while the new AQI value and category appear together immediately. Availability changes and Reduce Motion use immediate updates. [Breathe](#quiet-refreshing) follows eligible section activity independently of these content changes.
 
 When Local Alerts changes structure, show the current warning rows or confirmed-empty copy immediately. Allow brief layout motion for necessary growth or contraction and preserve alert precedence and stable row identities.
 
