@@ -980,6 +980,20 @@ Unchanged information remains settled. Meaningful changes evolve coherently. Wea
 
 See [Motion and State Transitions](states-accessibility.md#17-motion-and-state-transitions) for behavioral requirements and [Visual Review](visual-review.md) for acceptance.
 
+## Flow
+
+SkyAware should evolve between meaningful, resolved presentations rather than expose the intermediate states of data acquisition, reconciliation, and assessment.
+
+Preserve recognizable context and applicable accepted information while new evidence is being resolved. Where current applicability is temporarily undetermined, retain clearly identified last-resolved information when appropriate.
+
+Allow independently resolved weather information to advance according to its meaning, urgency, and validity. Do not unnecessarily synchronize unrelated domains or translate internal processing progress into visible content changes.
+
+Unchanged meaning remains settled. Meaningful changes flow purposefully into the next resolved state.
+
+Never sacrifice truthful presentation, geographic applicability, source validity, accessibility, or immediate authoritative warning delivery for visual continuity.
+
+See [Flow in State Ownership](states-accessibility.md#flow-in-state-ownership) for the behavioral boundary.
+
 ## 14.1 Appropriate Motion
 
 Examples include:
