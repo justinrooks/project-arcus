@@ -172,6 +172,22 @@ It determines whether the user sees:
 
 Presentation must not invent a new meteorological conclusion from transient activity.
 
+## Flow in State Ownership
+
+Apply [Flow](foundations.md#flow) through three distinct responsibilities:
+
+- Acquisition observes, retrieves, validates, and accepts authoritative evidence independently of presentation.
+- Assessment resolves that evidence against the relevant location, source revision, validity, and domain rules.
+- Presentation communicates meaningful resolved information, together with truthful availability and activity context.
+
+These responsibilities need not advance at the same cadence. A new observation or partial reconciliation is not inherently a new visible weather state. Equivalent resolved meaning stays settled; related changes should advance coherently without requiring unrelated domains to finish together.
+
+Keep applicable accepted information visible. During bounded reassessment, clearly identified last-resolved context may remain visible when appropriate, without representing an unverified previous point as current. Historical context must not authorize current risk classification, confirmed quiet, or notification decisions. Retire it when retention is no longer appropriate, including loss of permission, incompatible movement, or source expiry. Preserve the [point-assessment contract](../architecture/location-and-lifecycle.md#point-assessment-contract); proximity or a shared H3 cell alone does not establish applicability.
+
+Do not expose incidental unknown or undetermined processing states as resolved outcomes. Communicate genuinely unknown, unavailable, expired, or failed-without-usable-cache outcomes honestly. Activity feedback remains separate. Current conditions and atmospheric readings may advance responsively; slower forecast domains may reconcile deliberately. Authoritative alerts and meaningful urgent changes take precedence without waiting for unrelated work.
+
+Use existing state ownership. Flow does not prescribe a universal debounce, a global presentation transaction, or a new coordinator. Validate retention and publication policies within the owning domain before implementation.
+
 ## Ownership Boundary
 
 Views should consume established state and presentation models.
