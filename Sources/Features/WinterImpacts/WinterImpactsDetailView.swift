@@ -586,18 +586,64 @@ struct WinterImpactsRailButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lastRailLayout: RailLayout?
 
     let winter: TodayWinterImpactsDisplay
     let winterOwnsHero: Bool
+    private let restingVerticalPadding: CGFloat = 13
+
+    private struct RailLayout: Equatable {
+        let height: CGFloat
+        let topSpacing: CGFloat
+    }
 
     var body: some View {
-        if let day = winter.projection.railDay(winterOwnsHero: winterOwnsHero),
-           let product = day.railProduct {
-            button(for: day, timing: winter.timing(for: product.sourceInterval))
+        let day = winter.projection.railDay(winterOwnsHero: winterOwnsHero)
+        let railProduct = day?.railProduct
+        let animatesRail = !reduceMotion && winter.projection.location != nil
+        KeyframeAnimator(initialValue: CGFloat(1), trigger: railProduct != nil) { progress in
+            if let day, let railProduct {
+                let remaining = animatesRail ? 1 - progress : 0
+                let verticalPadding = restingVerticalPadding - 11 * remaining
+                let topSpacing = 16 - 11 * remaining
+                button(for: day, timing: winter.timing(for: railProduct.sourceInterval),
+                       verticalPadding: verticalPadding,
+                       accentOpacity: winterOwnsHero ? 1 - 0.65 * remaining : 1)
+                    .onGeometryChange(for: RailLayout.self) { geometry in
+                        RailLayout(height: geometry.size.height, topSpacing: topSpacing)
+                    } action: { layout in
+                        lastRailLayout = layout
+                    }
+                    .padding(.top, topSpacing)
+                    .transition(.identity)
+            } else if animatesRail, let lastRailLayout, progress < 1 {
+                // Retain only the measured space for the decorative exit. Weather and its tap target leave immediately.
+                let remaining = 1 - progress
+                railSurface
+                    .frame(height: lastRailLayout.height * remaining)
+                    .opacity(remaining)
+                    .padding(.top, lastRailLayout.topSpacing * remaining)
+                    .transition(.identity)
+            }
+        } keyframes: { _ in
+            MoveKeyframe(animatesRail ? 0 : 1)
+            SpringKeyframe(1, duration: 0.36, spring: .smooth(duration: 0.36))
         }
     }
 
-    private func button(for day: WinterImpactsPresentation.Day, timing: String?) -> some View {
+    private var railSurface: some View {
+        let shape = RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous)
+        return shape.fill(TodaySurfaceStyle.content(for: colorScheme))
+            .overlay {
+                shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.14 : 0.08), lineWidth: 1)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    private func button(
+        for day: WinterImpactsPresentation.Day, timing: String?, verticalPadding: CGFloat, accentOpacity: Double
+    ) -> some View {
         let colorFamily = day.overall.severity?.impactColorFamily
         let accent = colorFamily?.awarenessAccent ?? .secondary
         let headline = day.railHeadline
@@ -661,28 +707,26 @@ struct WinterImpactsRailButton: View {
             .multilineTextAlignment(.leading)
             .padding(.leading, 32)
             .padding(.trailing, 16)
-            .padding(.vertical, 13)
+            .padding(.vertical, verticalPadding)
             .frame(minHeight: 44)
             .background {
-                shape.fill(TodaySurfaceStyle.content(for: colorScheme))
+                railSurface
                     .overlay {
                         AwarenessSemanticTint(accent: colorFamily?.awarenessBackgroundTint ?? .clear, isQuiet: false)
+                            .opacity(accentOpacity)
                             .animation(SkyAwareMotion.message(reduceMotion), value: colorFamily)
                             .geometryGroup()
                     }
                     .overlay(alignment: .leading) {
                         Capsule()
                             .fill(accent)
+                            .opacity(accentOpacity)
                             .frame(width: 5)
                             .padding(.leading, 12)
                             .padding(.vertical, 12)
                             .accessibilityHidden(true)
                     }
                     .clipShape(shape)
-            }
-            .overlay {
-                shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.14 : 0.08), lineWidth: 1)
-                    .allowsHitTesting(false)
             }
             .contentShape(shape)
         }
