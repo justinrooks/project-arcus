@@ -15,8 +15,10 @@ struct PrimaryAwarenessHeroView: View {
 
     @ScaledMetric(relativeTo: .title2) private var iconColumnWidth: CGFloat = 32
     @ScaledMetric(relativeTo: .caption) private var chevronClearance: CGFloat = 16
-    @State private var forecastHeight: CGFloat = 0
+    @State private var acceptedHeight: CGFloat = 0
+    @State private var switchesBetweenQuietAndWinter = false
     private let heroColumnSpacing: CGFloat = 14
+    private let cardPadding: CGFloat = 18
 
     let primary: SummaryAwarenessPrimaryState
     let action: SummaryAwarenessDestination
@@ -36,18 +38,84 @@ struct PrimaryAwarenessHeroView: View {
             : AnyLayout(HStackLayout(alignment: .top, spacing: heroColumnSpacing))
     }
 
-    private var supportsForecastMotion: Bool {
+    private var hasAcceptedContent: Bool {
         switch primary {
-        case .alert, .loading, .unavailable: false
-        case .severe, .storm, .fire, .winter, .quiet, .quietWithWinterForecast: true
+        case .loading, .unavailable: false
+        case .alert, .severe, .storm, .fire, .winter, .quiet, .quietWithWinterForecast: true
         }
     }
 
     var body: some View {
+        let displayedContent = hasAcceptedContent && !reduceMotion
+            ? [primary.title, primary.detail, alertInstruction ?? ""] : nil
+        let settlesForecast = displayedContent != nil && !isAlert
+        let displayedForecast = settlesForecast ? displayedContent : nil
+
+        // Keep the settling motion outside the button/static branches so a change in
+        // actionability can still settle with the rest of the awareness composition.
+        KeyframeAnimator(initialValue: CGFloat(1), trigger: displayedForecast) { progress in
+            let settlesWinterHandoff = settlesForecast && switchesBetweenQuietAndWinter
+            let remaining = settlesWinterHandoff ? 1 - progress : 0
+            ZStack(alignment: .topLeading) {
+                actionContent(
+                    compactPadding: primary.source == .winterImpacts ? 6 - 5 * remaining : 6,
+                    anchorsQuietContent: settlesWinterHandoff && primary.isQuiet
+                )
+            }
+            .background { heroSurface(trigger: displayedContent, accentOpacity: 1 - 0.5 * remaining) }
+            .offset(y: settlesForecast ? -5 * (1 - progress) : 0)
+        } keyframes: { _ in
+            MoveKeyframe(settlesForecast ? 0 : 1)
+            SpringKeyframe(1, duration: 0.30, spring: .smooth(duration: 0.30))
+        }
+        .onChange(of: primary) { previous, current in
+            switchesBetweenQuietAndWinter =
+                (previous.isQuiet && current.source == .winterImpacts)
+                || (previous.source == .winterImpacts && current.isQuiet)
+        }
+    }
+
+    private func heroSurface(trigger: [String]?, accentOpacity: Double) -> some View {
+        let shape = RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous)
+        let tint = showsSemanticTint && primary.allowsSemanticTint ? accentColor : .clear
+        return shape.fill(colorScheme == .dark ? Color.cardBackground : TodaySurfaceStyle.content(for: colorScheme))
+            .overlay {
+                // Settle the current tint. The outgoing severity and guidance leave immediately.
+                AwarenessSemanticTint(accent: tint, isQuiet: primary.isQuiet, isHero: true)
+                    .clipShape(shape)
+                    .overlay {
+                        shape.strokeBorder(
+                            isAlert
+                                ? accentColor.opacity(colorScheme == .dark ? 0.48 : 0.38)
+                                : .primary.opacity(colorScheme == .dark ? 0.08 : (colorSchemeContrast == .increased ? 0.14 : 0.06)),
+                            lineWidth: isAlert ? 1 : (colorScheme == .dark ? 0.7 : (colorSchemeContrast == .increased ? 1 : 0.5))
+                        )
+                    }
+                    .keyframeAnimator(initialValue: 1.0, trigger: trigger) { decoration, opacity in
+                        decoration.opacity(trigger == nil ? 1 : opacity)
+                    } keyframes: { _ in
+                        MoveKeyframe(trigger == nil ? 1.0 : 0.35)
+                        CubicKeyframe(1.0, duration: 0.28)
+                    }
+            }
+            .overlay(alignment: .topLeading) {
+                Capsule(style: .continuous)
+                    .fill(accentColor)
+                    .opacity(accentOpacity)
+                    .frame(width: 4)
+                    .padding(.vertical, 16)
+                    .padding(.leading, 12)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func actionContent(compactPadding: CGFloat, anchorsQuietContent: Bool) -> some View {
         let contract = primary.accessibilityContract
 
         if action == .none {
-            heroContent
+            heroContent(compactPadding: compactPadding, anchorsQuietContent: anchorsQuietContent)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(contract.label)
                 .accessibilityValue(contract.value)
@@ -57,7 +125,7 @@ struct PrimaryAwarenessHeroView: View {
             Button {
                 handle(action: action)
             } label: {
-                heroContent
+                heroContent(compactPadding: compactPadding, anchorsQuietContent: anchorsQuietContent)
                     .contentShape(RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous))
             }
             .buttonStyle(
@@ -75,8 +143,9 @@ struct PrimaryAwarenessHeroView: View {
         }
     }
 
-    private var heroContent: some View {
-        let measuresForecast = supportsForecastMotion
+    private func heroContent(compactPadding: CGFloat, anchorsQuietContent: Bool) -> some View {
+        let measuresAcceptedContent = hasAcceptedContent && !reduceMotion
+        let hasMeasuredContent = measuresAcceptedContent && acceptedHeight > 0
         return VStack(alignment: .leading, spacing: 14) {
             if let timing = alertTiming {
                 timingRow(timing)
@@ -145,54 +214,24 @@ struct PrimaryAwarenessHeroView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(18)
+        .padding(.horizontal, cardPadding)
         .contentTransition(.identity)
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { geometry in
-            measuresForecast ? geometry.size.height : 0
+            measuresAcceptedContent ? geometry.size.height : 0
         } action: { height in
-            // Growth and changes in warning or availability need their new layout immediately.
-            let contraction = height > 0 && height < forecastHeight
-            withAnimation(!reduceMotion && contraction ? .smooth(duration: 0.30) : nil) {
-                forecastHeight = height
+            let resizesAcceptedContent = height > 0 && acceptedHeight > 0
+            withAnimation(resizesAcceptedContent ? .smooth(duration: 0.30) : nil) {
+                acceptedHeight = height
             }
         }
-        .frame(minHeight: measuresForecast && !reduceMotion ? forecastHeight : nil, alignment: .top)
-        .background {
-            let tint = showsSemanticTint && primary.allowsSemanticTint ? accentColor : .clear
-            RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous)
-                .fill(colorScheme == .dark ? Color.cardBackground : TodaySurfaceStyle.content(for: colorScheme))
-                .overlay {
-                    if measuresForecast {
-                        AwarenessSemanticTint(accent: tint, isQuiet: primary.isQuiet, isHero: true)
-                            .animation(SkyAwareMotion.message(reduceMotion), value: tint)
-                            .geometryGroup()
-                            .transition(.identity)
-                    } else if showsSemanticTint, primary.allowsSemanticTint {
-                        AwarenessSemanticTint(accent: tint, isQuiet: primary.isQuiet, isHero: true)
-                            .transition(.identity)
-                    }
-                }
-        }
-        .overlay(alignment: .leading) {
-            Capsule(style: .continuous)
-                .fill(accentColor)
-                .frame(width: 4)
-                .padding(.vertical, 16)
-                .padding(.leading, 12)
-                .accessibilityHidden(true)
-        }
+        // Keep the new content fully readable while the card restores its resting
+        // padding. The same frame sizes the button, its surface, and the stack below.
+        .padding(.top, hasMeasuredContent && !anchorsQuietContent ? compactPadding : cardPadding)
+        .padding(.bottom, hasMeasuredContent ? compactPadding : cardPadding)
+        .frame(minHeight: hasMeasuredContent ? acceptedHeight + 2 * cardPadding : nil,
+               alignment: anchorsQuietContent ? .top : .center)
         .clipShape(RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous)
-                .strokeBorder(
-                    isAlert
-                        ? accentColor.opacity(colorScheme == .dark ? 0.48 : 0.38)
-                        : .primary.opacity(colorScheme == .dark ? 0.08 : (colorSchemeContrast == .increased ? 0.14 : 0.06)),
-                    lineWidth: isAlert ? 1 : (colorScheme == .dark ? 0.7 : (colorSchemeContrast == .increased ? 1 : 0.5))
-                )
-                .allowsHitTesting(false)
-        }
     }
 
     @ViewBuilder

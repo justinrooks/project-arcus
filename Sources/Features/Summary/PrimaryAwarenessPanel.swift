@@ -41,7 +41,7 @@ struct PrimaryAwarenessPanel: View {
 
     var body: some View {
         let primary = primaryState
-        return VStack(spacing: 16) {
+        return VStack(spacing: 0) {
             awarenessCards(primary)
             if let winter {
                 WinterImpactsRailButton(

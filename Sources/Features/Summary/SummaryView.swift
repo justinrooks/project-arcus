@@ -430,7 +430,7 @@ struct SummaryView: View {
                 timeZone: locationTimeZone == .autoupdatingCurrent ? nil : locationTimeZone
             ) { winter in
                 if isLocationUnavailable {
-                    VStack(spacing: 16) {
+                    VStack(spacing: 0) {
                         locationUnavailableCard
                         if let winter {
                             WinterImpactsRailButton(
