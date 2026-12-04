@@ -54,6 +54,7 @@ struct HomeView: View {
     @State private var locationReliabilityRailLastEligibilityReason: LocationReliabilitySummaryRailEligibilityReason?
     @State private var showsLocationReliabilitySheet: Bool = false
     @State private var fireExpiryTick: Date?
+    private let completedFireReassessment: HomeVisibleRevision.Fire.Reassessment?
     private var isUITestStaticMode: Bool {
         ProcessInfo.processInfo.environment["UI_TESTS_STATIC_HOME"] == "1"
     }
@@ -80,12 +81,18 @@ struct HomeView: View {
         let fireSource = acceptedFireSources.count == 1 ? acceptedFireSources.first : nil
         let usesLegacyFire = isUITestStaticMode || isPreviewMode
         let acceptedLocation = usesLegacyFire ? nil : locationSession.acceptedLocationForPresentation
+        let historicalCutoff = selectedTab == .today && scenePhase == .active
+            ? locationSession.historicalContextCutoff(at: now) : nil
         let fire = usesLegacyFire ? .legacy : HomeVisibleRevision.Fire.current(
             fireProjections.count == 1 ? fireProjections.first?.record : nil,
             point: point, source: fireSource, at: now,
-            stationarySince: selectedTab == .today ? locationSession.stationaryEvidenceStart(for: point) : nil
+            stationarySince: selectedTab == .today ? locationSession.stationaryEvidenceStart(for: point) : nil,
+            historicalCutoff: historicalCutoff, completed: completedFireReassessment
         )
-        let fireDeadline = [locationSession.acceptedPointExpiresAt, fireSource?.expires, fire.observationExpiresAt]
+        let placemarkDeadline = acceptedLocation?.previousPlacemarkWhileResolving?.observedAt
+            .addingTimeInterval(LocationSession.foregroundMaximumAcceptedLocationAge)
+        let presentationDeadline = [locationSession.acceptedPointExpiresAt, fireSource?.expires,
+                                    fire.observationExpiresAt, placemarkDeadline]
             .compactMap { $0 }
             .filter { $0 > now }
             .min()
@@ -101,7 +108,7 @@ struct HomeView: View {
                 pipeline: refreshPipeline,
                 isUITestStaticMode: isUITestStaticMode,
                 acceptedLocation: acceptedLocation,
-                fire: fire
+                fire: fire, historicalCutoff: historicalCutoff
             )
             let readinessState = readinessState(presentation: presentation)
             let todayContentState = todayContentState(
@@ -131,11 +138,11 @@ struct HomeView: View {
                 cancelPendingReviewRequest()
             }
         }
-        .task(id: fireDeadline) {
-            guard let fireDeadline else { return }
+        .task(id: presentationDeadline) {
+            guard let presentationDeadline else { return }
             do {
-                try await Task.sleep(for: .seconds(max(0, fireDeadline.timeIntervalSinceNow)))
-                fireExpiryTick = fireDeadline
+                try await Task.sleep(for: .seconds(max(0, presentationDeadline.timeIntervalSinceNow)))
+                fireExpiryTick = presentationDeadline
             } catch { /* A new point or source replaces this deadline. */ }
         }
         .onChange(of: refreshPipeline.manualRefreshAccessibilityEvent) { _, event in
@@ -164,7 +171,8 @@ struct HomeView: View {
         pipeline: HomeRefreshPipeline,
         isUITestStaticMode: Bool,
         acceptedLocation: LocationSnapshot? = nil,
-        fire: HomeVisibleRevision.Fire = .legacy
+        fire: HomeVisibleRevision.Fire = .legacy,
+        historicalCutoff: Date? = nil
     ) -> HomePresentationSnapshot {
         // Production presents accepted revisions; avoid observing discarded static-test payloads.
         HomePresentationSnapshot(
@@ -187,7 +195,8 @@ struct HomeView: View {
             isUITestStaticMode: isUITestStaticMode,
             now: now,
             acceptedLocation: acceptedLocation,
-            fire: fire
+            fire: fire,
+            historicalCutoff: historicalCutoff
         )
     }
 
@@ -275,7 +284,7 @@ struct HomeView: View {
     ) -> TodayContentState {
         TodayContentState.from(
             readinessState: readinessState,
-            hasCachedContent: presentation.projection != nil || presentation.fireRisk != nil,
+            hasCachedContent: presentation.hasCachedContent,
             hasLiveContent: (presentation.projection == nil && presentation.isCurrentContextResolvedInPipeline) || (
                 isUITestStaticMode && (
                     !refreshPipeline.mesos.isEmpty ||
@@ -324,8 +333,10 @@ struct HomeView: View {
         initialOutlook: ConvectiveOutlookDTO? = nil,
         initialRefreshInFlight: Bool = false,
         initialStormSetupRefreshInFlight: Bool = false,
-        initialStormSetupAttemptResult: HomeStormSetupRefreshResult? = nil
+        initialStormSetupAttemptResult: HomeStormSetupRefreshResult? = nil,
+        completedFireReassessment: HomeVisibleRevision.Fire.Reassessment? = nil
     ) {
+        self.completedFireReassessment = completedFireReassessment
         _refreshPipeline = State(
             initialValue: HomeRefreshPipeline(
                 initialSnap: initialSnap,
@@ -384,6 +395,7 @@ struct HomeView: View {
             stormRisk: presentation.stormRisk,
             severeRisk: presentation.severeRisk,
             fireRisk: presentation.fireRisk,
+            previousFireRisk: presentation.previousFireRisk,
             mesos: presentation.mesos,
             alerts: presentation.alerts,
             outlook: displayedOutlook,

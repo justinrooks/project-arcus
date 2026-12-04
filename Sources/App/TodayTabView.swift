@@ -17,6 +17,7 @@ struct TodayTabView: View {
     let stormRisk: StormRiskLevel?
     let severeRisk: SevereWeatherThreat?
     let fireRisk: FireRiskLevel?
+    var previousFireRisk: FireRiskLevel? = nil
     let mesos: [MdDTO]
     let alerts: [AlertDTO]
     let outlook: ConvectiveOutlookDTO?
@@ -105,6 +106,7 @@ struct TodayTabView: View {
                         stormRisk: stormRisk,
                         severeRisk: severeRisk,
                         fireRisk: fireRisk,
+                        previousFireRisk: previousFireRisk,
                         mesos: mesos,
                         alerts: alerts,
                         outlook: outlook,

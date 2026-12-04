@@ -660,6 +660,54 @@ struct LocationSessionTests {
     }
 
     @Test @MainActor
+    func displayHistoryCannotReturnAfterCellExitOrPrecisionReset() async throws {
+        let clock = PresenceClock()
+        let start = clock.now
+        let provider = LocationProvider(geocoder: LocationManagerTests.OfflineGeocoder(), nowProvider: { start + 10 })
+        let core = LocationManagerTests.StubAuthorizationManager(status: .authorizedAlways)
+        let manager = LocationManager(manager: core, onUpdate: { _ in .accepted })
+        let session = LocationSession(locationClient: makeLocationClient(provider: provider), locationManager: manager,
+            locationContextResolver: ControlledResolver(), locationUploadCoordinator: NoOpLocationUploadCoordinator(),
+            presenceNow: { clock.now })
+
+        func accept(longitude: Double, at time: Date) async throws -> LocationSnapshot {
+            let decision = await provider.send(update: .init(
+                coordinates: .init(latitude: 39.51, longitude: longitude),
+                timestamp: time, accuracy: 25, forceAcceptance: true
+            ))
+            try #require(decision == .accepted)
+            let accepted = try #require(await provider.snapshot())
+            try #require(await waitUntilAsync { session.currentSnapshot?.hasSameObservation(as: accepted) == true })
+            return accepted
+        }
+
+        let first = try await accept(longitude: -104.9999, at: start - 4)
+        let nearby = try await accept(longitude: -105.0001, at: start - 3)
+        try #require(first.h3Cell == nearby.h3Cell && !first.hasSamePoint(as: nearby))
+        #expect(session.historicalContextCutoff(at: start) == first.timestamp)
+
+        let outside = try await accept(longitude: -104.5, at: start - 2)
+        try #require(outside.h3Cell != first.h3Cell)
+        let returned = try await accept(longitude: -104.9999, at: start - 1)
+        try #require(returned.h3Cell == first.h3Cell)
+        #expect(session.historicalContextCutoff(at: start) == returned.timestamp)
+
+        core.stubAccuracy = .reducedAccuracy
+        manager.locationManagerDidChangeAuthorization(core)
+        try #require(await waitUntilAsync { session.accuracyAuthorization == .reducedAccuracy })
+        #expect(session.historicalContextCutoff(at: start) == nil)
+        core.stubAccuracy = .fullAccuracy
+        manager.locationManagerDidChangeAuthorization(core)
+        try #require(await waitUntilAsync { session.accuracyAuthorization == .fullAccuracy })
+        #expect(session.historicalContextCutoff(at: start) == nil)
+
+        let restored = try await accept(longitude: -105.0001, at: start + 1)
+        try #require(restored.h3Cell == first.h3Cell)
+        #expect(session.historicalContextCutoff(at: restored.timestamp) == start)
+        #expect(session.historicalContextCutoff(at: restored.timestamp + LocationSession.foregroundMaximumAcceptedLocationAge) == nil)
+    }
+
+    @Test @MainActor
     func accuracyRecoveryRejectsCachedEvidence() async throws {
         let (publications, published) = AsyncStream<Void>.makeStream()
         defer { published.finish() }

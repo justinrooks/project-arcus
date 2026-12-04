@@ -30,6 +30,11 @@ struct LocationUpdate: Sendable {
 }
 
 struct LocationSnapshot: Sendable, Equatable {
+    struct ResolvedPlacemark: Sendable, Equatable {
+        let name: String
+        let observedAt: Date
+    }
+
     let coordinates: CLLocationCoordinate2D
     let timestamp: Date
     let accuracy: CLLocationAccuracy
@@ -39,6 +44,16 @@ struct LocationSnapshot: Sendable, Equatable {
     var h3Cell: Int64?
     /// Process-local continuity from accepted captures. Excluded from observation identity and persistence.
     fileprivate(set) var stationarySince: Date? = nil
+    /// Process-local bounds for display history. Cell continuity never establishes point applicability.
+    fileprivate(set) var reassessmentCellSince: Date? = nil
+    fileprivate(set) var previousPlacemarkWhileResolving: ResolvedPlacemark? = nil
+
+    var withoutPlacemark: Self {
+        var observation = self
+        observation.placemarkSummary = nil
+        observation.previousPlacemarkWhileResolving = nil
+        return observation
+    }
 
     func hasSamePoint(as other: LocationSnapshot) -> Bool {
         coordinates.latitude == other.coordinates.latitude &&
@@ -56,7 +71,8 @@ struct LocationSnapshot: Sendable, Equatable {
         lhs.timestamp == rhs.timestamp &&
         lhs.accuracy == rhs.accuracy &&
         lhs.placemarkSummary == rhs.placemarkSummary &&
-        lhs.h3Cell == rhs.h3Cell
+        lhs.h3Cell == rhs.h3Cell &&
+        lhs.previousPlacemarkWhileResolving == rhs.previousPlacemarkWhileResolving
     }
 }
 
@@ -215,6 +231,16 @@ actor LocationProvider {
             // Reset on every movement, including fixes a presentation consumer has yet to observe.
             let stationarySince = previous?.hasSamePoint(as: snap) == true ? previous?.stationarySince : nil
             snap.stationarySince = stationarySince ?? snap.timestamp
+            if let previous, previous.h3Cell == resolvedH3Cell {
+                snap.reassessmentCellSince = previous.reassessmentCellSince ?? previous.timestamp
+                if snap.placemarkSummary == nil {
+                    snap.previousPlacemarkWhileResolving = previous.placemarkSummary.map {
+                        .init(name: $0, observedAt: previous.timestamp)
+                    } ?? previous.previousPlacemarkWhileResolving
+                }
+            } else {
+                snap.reassessmentCellSince = snap.timestamp
+            }
             LocationEnrichmentDiagnostics.begin(snap)
             saveAndYieldSnapshot(snap, reason: "accepted-update")
             
@@ -240,27 +266,26 @@ actor LocationProvider {
             return current
         }
 
-        do {
-            let work: (id: UUID, observation: LocationSnapshot, task: Task<String, Error>)
-            if let pending = placemarkWork, pending.observation.hasSameObservation(as: observation) {
-                work = pending
-            } else {
-                placemarkWork?.task.cancel()
-                let geocoder = self.geocoder
-                work = (UUID(), observation, Task {
-                    try await withTimeout(timeout: timeout) {
-                        try await geocoder.reverseGeocode(observation.coordinates)
-                    }
-                })
-                placemarkWork = work
-            }
-            defer { if placemarkWork?.id == work.id { placemarkWork = nil } }
-            let place = try await work.task.value
-            return applyPlacemark(place, to: observation)
-        } catch {
-            // Keep any display metadata that another matching request already resolved.
-            return lastSnapshot.flatMap { $0.hasSameObservation(as: observation) ? $0 : nil } ?? observation
+        let work: (id: UUID, observation: LocationSnapshot, task: Task<String, Error>)
+        if let pending = placemarkWork, pending.observation.hasSameObservation(as: observation) {
+            work = pending
+        } else {
+            placemarkWork?.task.cancel()
+            let geocoder = self.geocoder
+            work = (UUID(), observation, Task {
+                try await withTimeout(timeout: timeout) {
+                    try await geocoder.reverseGeocode(observation.coordinates)
+                }
+            })
+            placemarkWork = work
         }
+        let place = try? await work.task.value
+        if placemarkWork?.id == work.id {
+            placemarkWork = nil
+            if let place { applyPlacemark(place, to: observation) }
+            retirePreviousPlacemark(for: observation)
+        }
+        return lastSnapshot.flatMap { $0.hasSameObservation(as: observation) ? $0 : nil } ?? observation
     }
 
     // MARK: Placemark Helpers
@@ -268,17 +293,25 @@ actor LocationProvider {
         _ = await ensurePlacemark(for: observation, refreshDisplay: true)
     }
 
-    private func applyPlacemark(_ summary: String, to observation: LocationSnapshot) -> LocationSnapshot {
+    private func applyPlacemark(_ summary: String, to observation: LocationSnapshot) {
         guard var current = lastSnapshot, current.hasSameObservation(as: observation) else {
-            return observation
+            return
         }
         // An empty response is not useful enrichment and must not erase a known display name.
-        guard !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return current }
+        guard !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if current.placemarkSummary != summary {
             current.placemarkSummary = summary
+            current.previousPlacemarkWhileResolving = nil
             saveAndYieldSnapshot(current, reason: "placemark-enriched")
         }
-        return current
+    }
+
+    private func retirePreviousPlacemark(for observation: LocationSnapshot) {
+        guard var current = lastSnapshot, current.hasSameObservation(as: observation),
+              current.previousPlacemarkWhileResolving != nil else { return }
+        current.previousPlacemarkWhileResolving = nil
+        observationAuthority.accept(current)
+        continuations.values.forEach { $0.yield(current) }
     }
 
     private func resolveH3Cell(for coord: CLLocationCoordinate2D) -> Int64? {

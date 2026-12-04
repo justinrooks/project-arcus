@@ -13,6 +13,7 @@ extension HomeView {
         let stormRisk: StormRiskLevel?
         let severeRisk: SevereWeatherThreat?
         let fireRisk: FireRiskLevel?
+        let previousFireRisk: FireRiskLevel?
         let hasAcceptedLocation: Bool
         let weather: SummaryWeather?
         let airQuality: AirQualityCurrentResponse?
@@ -24,6 +25,8 @@ extension HomeView {
         let locationTimeZone: TimeZone
         let isCurrentContextResolvedInPipeline: Bool
         let isCurrentContextCommittedAlertSnapshot: Bool
+
+        var hasCachedContent: Bool { projection != nil || fireRisk != nil || previousFireRisk != nil }
 
         init(
             visibleRevision: HomeVisibleRevision?,
@@ -45,7 +48,8 @@ extension HomeView {
             isUITestStaticMode: Bool,
             now: Date,
             acceptedLocation: LocationSnapshot? = nil,
-            fire: HomeVisibleRevision.Fire = .legacy
+            fire: HomeVisibleRevision.Fire = .legacy,
+            historicalCutoff: Date? = nil
         ) {
             func appliesToAcceptedLocation(_ h3Cell: Int64) -> Bool {
                 acceptedLocation?.h3Cell.map { $0 == h3Cell } ?? true
@@ -90,7 +94,16 @@ extension HomeView {
             self.locationSnapshot = displaySnapshot ?? (isUITestStaticMode ? pipelineSnap : nil)
             if acceptedLocation != nil {
                 let name = displaySnapshot?.placemarkSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
-                locationDisplayName = name?.isEmpty == false ? name : "Current location"
+                if let name, !name.isEmpty {
+                    locationDisplayName = name
+                } else if let previous = acceptedLocation?.previousPlacemarkWhileResolving,
+                          let historicalCutoff, previous.observedAt >= historicalCutoff,
+                          now < previous.observedAt + LocationSession.foregroundMaximumAcceptedLocationAge,
+                          !previous.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    locationDisplayName = String(localized: "Last resolved · \(previous.name)")
+                } else {
+                    locationDisplayName = "Current location"
+                }
             } else if let projection, let currentContext,
                HomeProjection.projectionKey(for: currentContext) == projection.projectionKey,
                currentContext.snapshot.timestamp >= (visibleRevision?.locationDisplay?.locationTimestamp ?? projection.locationTimestamp) {
@@ -109,8 +122,13 @@ extension HomeView {
             switch fire {
             case .legacy:
                 self.fireRisk = visibleRevision?.fireRisk ?? (isUITestStaticMode ? pipelineFireRisk : nil)
+                self.previousFireRisk = nil
             case .point(let assessment):
                 self.fireRisk = assessment?.risk
+                self.previousFireRisk = nil
+            case .historical(let assessment):
+                self.fireRisk = nil
+                self.previousFireRisk = assessment.risk
             }
             self.weather = visibleRevision?.weather ?? (isUITestStaticMode ? pipelineWeather : nil)
             self.airQuality = visibleRevision?.airQuality ?? (isUITestStaticMode ? pipelineAirQuality : nil)

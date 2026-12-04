@@ -59,7 +59,8 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
         isSevereRiskResolving: Bool,
         isFireRiskResolving: Bool,
         isOffline: Bool,
-        winter: WinterImpactsPresentation? = nil
+        winter: WinterImpactsPresentation? = nil,
+        hasHistoricalFire: Bool = false
     ) -> SummaryAwarenessPrimaryState {
         if let alert = Self.activeAlert(from: alerts) {
             return .alert(title: alert.title, detail: alert.detail, timing: alert.timing, instruction: alert.instruction)
@@ -79,6 +80,14 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
 
         if let fireRisk, fireRisk != .clear, isMeaningfullyElevated(fireRisk) {
             return .fire(fireRisk)
+        }
+
+        if hasHistoricalFire || winter?.isHistorical == true {
+            return .loading(
+                title: "Local Assessment",
+                detail: "Updating for your location…",
+                symbolName: "clock.arrow.trianglehead.2.counterclockwise.rotate.90"
+            )
         }
 
         if stormRisk == nil || severeRisk == nil || fireRisk == nil {

@@ -137,6 +137,7 @@ struct SummaryView: View {
     let stormRisk: StormRiskLevel?
     let severeRisk: SevereWeatherThreat?
     let fireRisk: FireRiskLevel?
+    let previousFireRisk: FireRiskLevel?
     let mesos: [MdDTO]
     let alerts: [AlertDTO]
     let outlook: ConvectiveOutlookDTO?
@@ -176,6 +177,7 @@ struct SummaryView: View {
         stormRisk: StormRiskLevel? = nil,
         severeRisk: SevereWeatherThreat? = nil,
         fireRisk: FireRiskLevel? = nil,
+        previousFireRisk: FireRiskLevel? = nil,
         mesos: [MdDTO] = [],
         alerts: [AlertDTO] = [],
         outlook: ConvectiveOutlookDTO? = nil,
@@ -208,6 +210,7 @@ struct SummaryView: View {
         self.stormRisk = stormRisk
         self.severeRisk = severeRisk
         self.fireRisk = fireRisk
+        self.previousFireRisk = previousFireRisk
         self.mesos = mesos
         self.alerts = alerts
         self.outlook = outlook
@@ -300,7 +303,8 @@ struct SummaryView: View {
                 showsOfflineToken: showsOfflineToken,
                 onOpenMapLayer: onOpenMapLayer,
                 onOpenAlerts: onOpenAlerts,
-                winter: winter
+                winter: winter,
+                previousFireRisk: previousFireRisk
             )
         }
     }

@@ -4883,6 +4883,70 @@ struct HomeRefreshPipelineTests {
         func reverseGeocode(_ coord: CLLocationCoordinate2D) async throws -> String { "Denver, CO" }
     }
 
+    @Test("Same-cell Fire handoff through production ingestion", arguments: [false, true])
+    func sameCellFireHandoff(crossesBoundary: Bool) async throws {
+        let container = try fireAssessmentContainer()
+        let store = HomeProjectionStore(modelContainer: container)
+        let now = Date()
+        let issued = spcTimestamp(now - 3600)
+        _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+            data: makeFireData(issue: issued, valid: issued, expire: spcTimestamp(now + 3600)),
+            transport: .live, now: { now }
+        )
+        let a = CLLocationCoordinate2D(latitude: 39.51, longitude: -104.9999)
+        let b = CLLocationCoordinate2D(latitude: 39.51, longitude: crossesBoundary ? -105.0001 : -104.9998)
+        let cell = try SwiftyH3Hasher().h3Cell(for: a)
+        let nextCell = try SwiftyH3Hasher().h3Cell(for: b)
+        try #require(cell == nextCell)
+        let first = makeContext(latitude: a.latitude, longitude: a.longitude, h3Cell: cell,
+                                timestamp: now.timeIntervalSince1970 - 2)
+        let next = makeContext(latitude: b.latitude, longitude: b.longitude, h3Cell: nextCell,
+                               timestamp: now.timeIntervalSince1970 - 1)
+        let location = FakeLocationSession(currentContext: first, preparedContext: nil)
+        let coordinator = fireAssessmentCoordinator(
+            container: container, repo: FireRiskRepo(modelContainer: container), location: location,
+            spc: FakeSpcProvider(), snapshotStore: FailingHomeSnapshotReader()
+        )
+        _ = try await coordinator.enqueueAndWait(.init(trigger: .foregroundFireObservation, fireObservation: first.snapshot))
+        let original = try #require(await store.currentFireProjection(for: first.snapshot))
+        #expect(original.risk == .critical)
+
+        location.latestFireObservation = next.snapshot
+        let gate = AsyncGate()
+        let replacement = Task {
+            try await HomeFireAssessmentDelivery.$observer.withValue({ _ in await gate.wait() }) {
+                try await coordinator.enqueueAndWait(.init(trigger: .foregroundFireObservation, fireObservation: next.snapshot))
+            }
+        }
+        let suspended = await waitUntil { await gate.isWaiting() }
+        let source = try? SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container))
+        func present(at time: Date, cutoff: Date, completed: HomeVisibleRevision.Fire.Reassessment? = nil) -> HomeVisibleRevision.Fire {
+            .current(original, point: next.snapshot, source: source, at: time,
+                     historicalCutoff: cutoff, completed: completed)
+        }
+        let between = present(at: now, cutoff: first.snapshot.timestamp)
+        await gate.open()
+        _ = try await replacement.value
+        try #require(suspended)
+        #expect(between == .historical(original))
+        let presentation = HomeView.presentationSnapshot(
+            now: now, visibleRevision: nil, startupProjection: nil, currentContext: nil,
+            pipeline: HomeRefreshPipeline(), isUITestStaticMode: false, acceptedLocation: next.snapshot, fire: between
+        )
+        #expect(presentation.hasCachedContent && presentation.previousFireRisk == .critical)
+        #expect(presentation.fireRisk == nil)
+        #expect(present(at: now, cutoff: next.snapshot.timestamp) == .point(nil))
+        let expiry = first.snapshot.timestamp + LocationSession.foregroundMaximumAcceptedLocationAge
+        #expect(present(at: expiry, cutoff: first.snapshot.timestamp) == .point(nil))
+        #expect(present(at: now, cutoff: first.snapshot.timestamp,
+                        completed: .init(observation: next.snapshot, projection: nil)) == .point(nil))
+        let updated = try #require(await store.currentFireProjection(for: next.snapshot))
+        #expect(present(at: .now, cutoff: first.snapshot.timestamp,
+                        completed: .init(observation: next.snapshot, projection: updated)) == .point(updated))
+        #expect(updated.observation.hasSameObservation(as: next.snapshot))
+        #expect(updated.risk == (crossesBoundary ? .clear : .critical))
+    }
+
     @Test("Fire rejects supersession between spatial assessment and durable save",
           arguments: FireCommitInterruption.allCases)
     func fireProjectionCommitFences(interruption: FireCommitInterruption) async throws {
