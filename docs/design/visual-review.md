@@ -390,6 +390,8 @@ Exercise repeated or interrupted interactions when relevant. Use short runtime r
 
 For broader motion refinements, calibrate a representative user-driven interaction and a representative data-driven transition with the product owner before extending the approved treatment across surfaces. Keep iterations bounded, preserve successful existing behavior, and avoid expanding validation into an unrelated audit.
 
+For changes affecting [Flow](foundations.md#flow), inspect representative refresh, foreground return, and reassessment sequences where relevant. Compare unchanged and meaningfully changed resolved presentations; check that intermediate processing does not cause unnecessary reset, re-entry, or loss of context. Verify truthful last-resolved labeling, actual unavailability, geographic and source validity boundaries, and immediate alert precedence. Reuse existing evidence and exercise only the affected behavior.
+
 ## Step 6: Evaluate Regressions
 
 Check that the change did not:
