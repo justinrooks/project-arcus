@@ -6,7 +6,9 @@ struct WinterImpactsDetailView: View {
     private let inputs: TodayWinterImpactsInputs
     private let timeZone: TimeZone?
     @Environment(RuntimeConnectivityState.self) private var connectivity: RuntimeConnectivityState?
-    @State private var selectedDay: Int
+    private let initialDay: Int
+    @State private var selection: WinterImpactsPresentation.OutlookPeriod.Identity?
+    @State private var selectionFeedback = 0
     @State private var clockChange = Date.distantPast
 
     init(
@@ -27,7 +29,7 @@ struct WinterImpactsDetailView: View {
     }
 
     init(initialDay: Int, inputs: TodayWinterImpactsInputs, timeZone: TimeZone?) {
-        _selectedDay = State(initialValue: (1...3).contains(initialDay) ? initialDay : 1)
+        self.initialDay = initialDay
         self.inputs = inputs
         self.timeZone = timeZone
     }
@@ -37,34 +39,48 @@ struct WinterImpactsDetailView: View {
         let revisions = inputs.revisions
         let dates = revisions.flatMap { [$0.validFrom, $0.validTo] } + inputs.locationDeadlines
         let midnights = timeZone.map { zone -> [Date] in
-            guard let lastStart = revisions.map(\.validFrom).max(),
-                  let lastEnd = revisions.map(\.validTo).max() else { return [] }
-            var calendar = Calendar(identifier: .gregorian)
-            calendar.timeZone = zone
-            // An ended slot can still change from Today to Yesterday to a named date.
-            let labelHorizon = calendar.date(
-                byAdding: .day, value: 3, to: calendar.startOfDay(for: lastStart)
-            ) ?? lastEnd
+            guard let lastEnd = revisions.map(\.validTo).max() else { return [] }
             return WinterImpactsPresentation.ForecastWindow.calendarBoundaries(
-                after: now, before: max(lastEnd, labelHorizon), timeZone: zone
+                after: now, before: lastEnd, timeZone: zone
             )
         } ?? []
         TimelineView(.explicit([now] + Set((dates + midnights).filter { $0 > now }).sorted())) { context in
             let time = max(context.date, .now)
             let projection = inputs.projection(at: time)
-            if let day = projection.days.first(where: { $0.number == selectedDay }) {
-                ScrollView {
-                    WinterImpactsDetailContent(
-                        day: day, projection: projection, selectedDay: $selectedDay,
-                        isOffline: connectivity?.generalPathAvailability == .unavailable,
-                        time: time, timeZone: timeZone
-                    )
-                    .padding(16)
+            let periods = projection.outlook(at: time, timeZone: timeZone)
+            let selected = WinterImpactsPresentation.selectedOutlookPeriod(
+                in: periods, initialDay: initialDay, previous: selection, at: time
+            )
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    WinterOutlook(periods: periods, selected: selected?.identity) { identity in
+                        selection = identity
+                        selectionFeedback += 1
+                    }
+                    if let day = selected?.day {
+                        WinterImpactsDetailContent(
+                            day: day, projection: projection,
+                            isOffline: connectivity?.generalPathAvailability == .unavailable,
+                            time: time, timeZone: timeZone
+                        )
+                    } else {
+                        ContentUnavailableView {
+                            Label(projection.outlookUnavailableTitle, systemImage: "snowflake")
+                        }
+                        .accessibilityIdentifier("winter-outlook-unavailable")
+                    }
                 }
-                .animation(nil, value: revisions)
-                .accessibilityIdentifier("winter-detail-scroll")
+                .padding(16)
+            }
+            .animation(nil, value: revisions)
+            .accessibilityIdentifier("winter-detail-scroll")
+            .onChange(of: selected?.identity, initial: true) { _, identity in
+                // The tile and Detail already render the same resolved period.
+                // Remember its window for the next accepted update or clock boundary.
+                if let identity { selection = identity }
             }
         }
+        .sensoryFeedback(.selection, trigger: selectionFeedback)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             clockChange = .now
         }
@@ -81,7 +97,6 @@ struct WinterImpactsDetailView: View {
 private struct WinterImpactsDetailContent: View {
     let day: WinterImpactsPresentation.Day
     let projection: WinterImpactsPresentation
-    @Binding var selectedDay: Int
     let isOffline: Bool
     let time: Date
     let timeZone: TimeZone?
@@ -118,17 +133,6 @@ private struct WinterImpactsDetailContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            WinterOutlook(
-                days: projection.days, labels: projection.outlookLabels(at: time, timeZone: timeZone),
-                selectedDay: $selectedDay
-            )
-            forecastContent
-        }
-        .contentTransition(.identity)
-    }
-
-    private var forecastContent: some View {
-        VStack(alignment: .leading, spacing: 20) {
             WinterImpactHero(day: day, time: time, timeZone: timeZone, notice: savedForecastNotice)
             VStack(alignment: .leading, spacing: 8) {
                 Text("Impact Breakdown").font(.headline).accessibilityAddTraits(.isHeader)
@@ -144,6 +148,7 @@ private struct WinterImpactsDetailContent: View {
             }
             WinterForecastInformation(day: day, timeZone: timeZone)
         }
+        .contentTransition(.identity)
     }
 }
 
@@ -216,9 +221,9 @@ private struct WinterOutlook: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    let days: [WinterImpactsPresentation.Day]
-    let labels: [Int: String]
-    @Binding var selectedDay: Int
+    let periods: [WinterImpactsPresentation.OutlookPeriod]
+    let selected: WinterImpactsPresentation.OutlookPeriod.Identity?
+    let onSelect: (WinterImpactsPresentation.OutlookPeriod.Identity) -> Void
 
     var body: some View {
         let layout = typeSize >= .xxxLarge
@@ -227,36 +232,25 @@ private struct WinterOutlook: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Winter Outlook").font(.headline).accessibilityAddTraits(.isHeader)
             layout {
-                ForEach(days, id: \.number) { day in
-                    let selected = day.number == selectedDay
-                    let accent = day.overall.severity?.impactColorFamily.awarenessAccent ?? .secondary
+                ForEach(periods, id: \.day.number) { period in
+                    let isSelected = period.identity == selected
+                    let accent = period.day.overall.severity?.impactColorFamily.awarenessAccent ?? .secondary
                     Button {
-                        guard !selected else { return }
-                        selectedDay = day.number
+                        if !isSelected { onSelect(period.identity) }
                     } label: {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(labels[day.number] ?? String(localized: "Day \(day.number)"))
-                                .font(.subheadline.weight(.semibold))
-                            Capsule().fill(accent).frame(height: 3).accessibilityHidden(true)
-                            Text(day.detailOutlookClassification)
-                                .font(.footnote.weight(.medium))
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .padding(10)
-                        .cardBackground(cornerRadius: SkyAwareRadius.card)
+                        tile(title: Text(period.label), classification: Text(period.day.detailOutlookClassification),
+                             accent: accent)
                         .overlay {
                             RoundedRectangle(cornerRadius: SkyAwareRadius.card)
-                                .fill(.primary.opacity(selected ? 0.07 : 0))
+                                .fill(.primary.opacity(isSelected ? 0.07 : 0))
                                 .animation(reduceMotion ? nil : .snappy(duration: 0.24, extraBounce: -0.08),
-                                           value: selected)
+                                           value: isSelected)
                                 .allowsHitTesting(false)
                         }
                         .overlay {
                             RoundedRectangle(cornerRadius: SkyAwareRadius.card)
-                                .strokeBorder(.primary.opacity(selected ? 0.8 : 0), lineWidth: 2)
-                                .animation(nil, value: selected)
+                                .strokeBorder(.primary.opacity(isSelected ? 0.8 : 0), lineWidth: 2)
+                                .animation(nil, value: isSelected)
                                 .allowsHitTesting(false)
                         }
                         .contentShape(.rect)
@@ -264,12 +258,31 @@ private struct WinterOutlook: View {
                     .buttonStyle(SkyAwarePressableButtonStyle(
                         cornerRadius: SkyAwareRadius.card, pressedScale: reduceMotion ? 1 : 0.985
                     ))
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .accessibilityIdentifier("winter-outlook-day-\(day.number)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("winter-outlook-day-\(period.day.number)")
+                }
+                ForEach(periods.count..<3, id: \.self) { position in
+                    tile(title: Text("Forecast"), classification: Text("Unavailable"), accent: .secondary)
+                        .foregroundStyle(.secondary)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Forecast period unavailable")
+                        .accessibilityIdentifier("winter-outlook-unavailable-\(position + 1)")
                 }
             }
         }
-        .sensoryFeedback(.selection, trigger: selectedDay)
+    }
+
+    private func tile(title: Text, classification: Text, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            title.font(.subheadline.weight(.semibold))
+            Capsule().fill(accent).frame(height: 3).accessibilityHidden(true)
+            classification.font(.footnote.weight(.medium))
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .padding(10)
+        .cardBackground(cornerRadius: SkyAwareRadius.card)
     }
 }
 
@@ -855,6 +868,25 @@ struct WinterImpactsDetailFixture: View {
                             moved = true
                         }
                     }
+            } else if ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_ROLLOVER"] == "1" {
+                NavigationStack {
+                    NavigationLink("Open rollover forecast") {
+                        if let liveAssessment {
+                            WinterImpactsDetailView(
+                                initialDay: 1, accepted: liveAssessment, currentLocation: location,
+                                enabled: true, timeZone: .gmt
+                            )
+                        } else {
+                            ProgressView().task {
+                                let opened = Date.now
+                                liveAssessment = .init(location: location, periods: [
+                                    period(1, .overallImpact, .match(.major), now: opened, duration: 3_615),
+                                    period(2, .overallImpact, .match(.minor), now: opened)
+                                ], refreshStatus: status)
+                            }
+                        }
+                    }
+                }
             } else if calibratesMotion {
                 railToday.task { setCalibrationForecast(.minor) }
             } else if railFixture {
@@ -1064,14 +1096,14 @@ struct WinterImpactsDetailFixture: View {
 
     private func period(
         _ day: Int, _ product: WSSIProduct, _ impact: WSSIPointAssessment.Impact,
-        expired: Bool = false, now: Date = .now, windowShift: TimeInterval = 0
+        expired: Bool = false, now: Date = .now, windowShift: TimeInterval = 0, duration: TimeInterval = 86_400
     ) -> WSSIAcceptedAssessment.Period {
         let start = (expired ? now - 172_800 : now + Double(day - 1) * 86_400 - 3_600) + windowShift
         return .init(assessment: .init(
             product: product, day: day, point: location.point,
             revision: .init(
                 revision: UUID(), issuedAt: min(now, start) - 3600 - windowShift,
-                validFrom: start, validTo: start + 86_400,
+                validFrom: start, validTo: start + duration,
                 gisFileDate: nil, gisIngestDate: nil, retrievedAt: .now, geometryPath: "/geometry"
             ),
             validity: expired ? .expired : day == 1 ? .valid : .notYetValid,

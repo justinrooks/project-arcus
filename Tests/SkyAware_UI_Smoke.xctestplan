@@ -54,6 +54,7 @@
         "SkyAwareUITests\/testUnavailableStorageShowsExplicitRetryInsteadOfConditionsLoading()",
         "SkyAwareUITests\/testWinterImpactsDiscoveryPersistsDismissalAndEnablement()",
         "SkyAwareUITests\/testWinterImpactsDetailOpensOnSelectedDayAndSwitchesProducts()",
+        "SkyAwareUITests\/testWinterImpactsDetailRollsOverAtSourceExpiry()",
         "SkyAwareUITests\/testWinterImpactsRailOpensComponentOnlyDay()",
         "SkyAwareUITests\/testTodayLocalAlertsRefreshAndScrollingRemainUsableAtAccessibilityTextSize()"
       ],

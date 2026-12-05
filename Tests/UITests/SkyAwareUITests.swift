@@ -149,6 +149,38 @@ final class SkyAwareUITests: XCTestCase {
     }
 
     @MainActor
+    func testWinterImpactsDetailRollsOverAtSourceExpiry() {
+        let app = XCUIApplication()
+        app.launchEnvironment["UI_TESTS_FORCE_ONBOARDING_COMPLETE"] = "1"
+        app.launchEnvironment["UI_TESTS_LOCATION_AUTH_MODE"] = "authorized"
+        app.launchEnvironment["UI_TESTS_SUPPRESS_LOCATION_RESTRICTED_SHEET"] = "1"
+        app.launchEnvironment["UI_TESTS_STATIC_HOME"] = "1"
+        app.launchEnvironment["UI_TESTS_WINTER_IMPACTS_DETAIL"] = "1"
+        app.launchEnvironment["UI_TESTS_WINTER_IMPACTS_ROLLOVER"] = "1"
+        app.launch()
+
+        let entry = app.buttons["Open rollover forecast"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+        let first = app.buttons["winter-outlook-day-1"]
+        let next = app.buttons["winter-outlook-day-2"]
+        let hero = app.staticTexts["winter-classification-Overall_Impact"]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        XCTAssertTrue(first.isSelected)
+        XCTAssertEqual(hero.label, "Major Impacts")
+        XCTAssertTrue(next.exists)
+        XCTAssertFalse(next.isSelected)
+        attachScreenshot(app, named: "winter-outlook-before-source-expiry")
+
+        XCTAssertTrue(first.waitForNonExistence(timeout: 22))
+        XCTAssertTrue(next.isSelected)
+        XCTAssertEqual(hero.label, "Minor Impacts")
+        XCTAssertTrue(app.descendants(matching: .any)["winter-outlook-unavailable-2"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["winter-outlook-unavailable-3"].exists)
+        attachScreenshot(app, named: "winter-outlook-after-source-expiry")
+    }
+
+    @MainActor
     func testTodayHandoffAfterForegroundLocationReassessment() {
         for scenario in ["equivalent", "crossing"] {
             let app = XCUIApplication()
@@ -200,7 +232,7 @@ final class SkyAwareUITests: XCTestCase {
             XCTAssertTrue(previousNotice.waitForNonExistence(timeout: 5))
             XCTAssertTrue(app.buttons["winter-outlook-day-1"].isSelected)
             let overall = app.staticTexts["winter-classification-Overall_Impact"]
-            XCTAssertEqual(overall.label, scenario == "crossing" ? "Forecast Unavailable" : "Major Impacts")
+            XCTAssertEqual(overall.label, scenario == "crossing" ? "Impact unknown" : "Major Impacts")
             attachScreenshot(app, named: "reassessment-resolved-detail-\(scenario)")
             app.terminate()
         }
@@ -287,10 +319,11 @@ final class SkyAwareUITests: XCTestCase {
             rail.tap()
             XCTAssertTrue(app.navigationBars["Winter Impacts"].waitForExistence(timeout: 5))
             app.buttons["Move outside forecast"].tap()
-            let moved = XCTNSPredicateExpectation(
-                predicate: NSPredicate(format: "label == %@", "Unavailable for this location"), object: snow
-            )
-            XCTAssertEqual(XCTWaiter.wait(for: [moved], timeout: 5), .completed)
+            let unavailable = app.staticTexts["winter-outlook-unavailable"]
+            XCTAssertTrue(unavailable.waitForExistence(timeout: 5))
+            XCTAssertEqual(unavailable.label, "Unavailable for this location")
+            XCTAssertFalse(app.buttons["winter-outlook-day-2"].exists)
+            XCTAssertFalse(snow.exists)
             app.navigationBars["Winter Impacts"].buttons.firstMatch.tap()
             XCTAssertTrue(hero.waitForExistence(timeout: 5))
             XCTAssertFalse(rail.exists)
@@ -398,7 +431,9 @@ final class SkyAwareUITests: XCTestCase {
         rail.tap()
         XCTAssertTrue(detail.waitForExistence(timeout: 5))
         app.buttons["Move outside forecast"].tap()
-        XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "Unavailable for this location")
+        let unavailable = app.staticTexts["winter-outlook-unavailable"]
+        XCTAssertTrue(unavailable.waitForExistence(timeout: 5))
+        XCTAssertEqual(unavailable.label, "Unavailable for this location")
         detail.buttons.firstMatch.tap()
         XCTAssertEqual(heroElement.label, "Risk Data Unavailable")
         XCTAssertFalse(rail.exists)
@@ -519,17 +554,13 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertTrue(differentWindow.exists)
         attachScreenshot(app, named: "winter-impacts-detail-matched-\(appearance)")
 
-        scrollUntilHittable(day3, in: scroll)
-        XCTAssertTrue(day3.isHittable)
-        day3.tap()
-        XCTAssertTrue(day3.isSelected)
-        XCTAssertEqual(overall.label, "Forecast period ended")
-        XCTAssertEqual(snow.label, "Forecast unavailable")
-        XCTAssertEqual(app.staticTexts["winter-classification-Blowing_Snow"].label, "Forecast period ended")
-        XCTAssertFalse(notice.exists)
+        let placeholder = app.descendants(matching: .any)["winter-outlook-unavailable-3"]
+        XCTAssertTrue(placeholder.exists)
+        XCTAssertFalse(day3.exists)
+        XCTAssertTrue(day1.isSelected)
 
         let snowName = app.staticTexts["Snow accumulation"]
-        scrollUntilHittable(snowName, in: scroll)
+        scrollUntilHittable(snowName, in: scroll, timeout: offline ? 45 : 8)
         XCTAssertTrue(snowName.isHittable)
         attachScreenshot(app, named: "winter-impacts-detail-breakdown-\(appearance)")
 
@@ -543,7 +574,7 @@ final class SkyAwareUITests: XCTestCase {
         sourceDetails.tap()
         XCTAssertTrue(sourceDay.waitForExistence(timeout: 3))
         scrollUntilHittable(sourceDay, in: scroll)
-        XCTAssertEqual(sourceDay.label, "WSSI · Day 3")
+        XCTAssertEqual(sourceDay.label, "WSSI · Day 1")
         let issuance = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Issued ")).firstMatch
         XCTAssertTrue(issuance.exists)
         XCTAssertTrue(issuance.label.hasSuffix("GMT"), "Issuance should use the assessed location's time zone.")

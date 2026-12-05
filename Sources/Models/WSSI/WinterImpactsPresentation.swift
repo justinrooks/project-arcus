@@ -26,6 +26,13 @@ struct WinterImpactsPresentation: Sendable {
             revision.map { DateInterval(start: $0.validFrom, end: $0.validTo) }
         }
 
+        var hasApplicableForecast: Bool {
+            switch impact {
+            case .match, .noMatchUnknownCoverage, .confirmedNoImpact: true
+            case .disabled, .offLocation, .unavailable, .expired: false
+            }
+        }
+
         var name: LocalizedStringResource {
             switch product {
             case .overallImpact: "Overall Impact"
@@ -106,7 +113,21 @@ struct WinterImpactsPresentation: Sendable {
             hasComponentOnlyRelevance || component.impactRank > overall.impactRank
         }
 
-        private var detailPeriodEnded: Bool {
+        private var hasApplicableComponent: Bool { components.contains(where: \.hasApplicableForecast) }
+
+        fileprivate var outlookTimingProduct: Product? {
+            if let product = detailTimingProduct, product.hasApplicableForecast { return product }
+            return outlookTimingProductForComponents
+        }
+
+        private var outlookTimingProductForComponents: Product? {
+            components.filter(\.hasApplicableForecast).min {
+                ($0.revision?.validFrom ?? .distantFuture) < ($1.revision?.validFrom ?? .distantFuture)
+            }
+        }
+
+        fileprivate var detailPeriodEnded: Bool {
+            guard !hasApplicableComponent else { return false }
             if overall.impact == .expired { return true }
             guard overall.impact == .unavailable else { return false }
             let knownComponents = components.filter { $0.revision != nil }
@@ -116,15 +137,20 @@ struct WinterImpactsPresentation: Sendable {
         var detailHeadline: LocalizedStringResource {
             if let headline = railHeadline { return headline }
             if detailPeriodEnded { return "Forecast period ended" }
+            if hasApplicableComponent && !overall.hasApplicableForecast { return "Overall Forecast Unavailable" }
             switch overall.impact {
             case .confirmedNoImpact: return "No Winter Impacts Expected"
-            case .unavailable, .noMatchUnknownCoverage: return "Forecast Unavailable"
+            case .unavailable: return "Forecast Unavailable"
             default: return overall.detailClassification
             }
         }
 
         var detailOutlookClassification: LocalizedStringResource {
             if hasComponentOnlyRelevance || detailPeriodEnded { return detailHeadline }
+            if hasApplicableComponent && !overall.hasApplicableForecast {
+                return components.contains { $0.impact == .noMatchUnknownCoverage }
+                    ? "Impact unknown" : "Overall forecast unavailable"
+            }
             return overall.detailClassification
         }
 
@@ -145,6 +171,11 @@ struct WinterImpactsPresentation: Sendable {
                     return "Individual winter hazards are forecast. An Overall impact level is unavailable."
                 }
             }
+            if hasApplicableComponent && !overall.hasApplicableForecast {
+                return overall.impact == .expired
+                    ? "The Overall forecast period ended. Component forecasts are still available."
+                    : "Component forecasts are available."
+            }
             switch overall.impact {
             case .noMatchUnknownCoverage: return "Overall coverage is unverified for this location."
             case .confirmedNoImpact: return "The Overall forecast indicates no winter impacts at this location."
@@ -161,6 +192,7 @@ struct WinterImpactsPresentation: Sendable {
 
         var detailTimingProduct: Product? {
             if hasComponentOnlyRelevance { return railProduct }
+            if !overall.hasApplicableForecast && hasApplicableComponent { return outlookTimingProductForComponents }
             if detailOverallWindow != nil { return overall }
             return nil
         }
@@ -226,21 +258,66 @@ struct WinterImpactsPresentation: Sendable {
         return .init(day: later, isHigher: baseline != nil)
     }
 
-    /// Short labels retain the official day identity when multiple slots have the same local start label.
-    func outlookLabels(at time: Date, timeZone: TimeZone?) -> [Int: String] {
-        let labels = days.map { day in
-            let interval = day.detailTimingProduct?.sourceInterval
-                ?? day.components.compactMap(\.sourceInterval).min { $0.start < $1.start }
-            let dayLabel = String(localized: "Day \(day.number)")
-            let startLabel = interval.map { ForecastWindow(interval: $0).startLabel(at: time, timeZone: timeZone) }
-            return (day: day.number, dayLabel: dayLabel, startLabel: startLabel)
+    struct OutlookPeriod: Sendable {
+        struct Identity: Equatable, Sendable {
+            let sourceDay: Int
+            let window: DateInterval
         }
-        let counts = Dictionary(grouping: labels.compactMap(\.startLabel), by: { $0 })
-        return Dictionary(uniqueKeysWithValues: labels.map { item in
-            guard let start = item.startLabel else { return (item.day, item.dayLabel) }
-            let label = counts[start]?.count == 1 ? start : String(localized: "\(start) · \(item.dayLabel)")
-            return (item.day, label)
-        })
+
+        let day: Day
+        let identity: Identity
+        var label: String
+    }
+
+    func outlook(at time: Date, timeZone: TimeZone?) -> [OutlookPeriod] {
+        let periods = days.compactMap { day -> OutlookPeriod? in
+            guard let interval = day.outlookTimingProduct?.sourceInterval else { return nil }
+            return OutlookPeriod(
+                day: day, identity: .init(sourceDay: day.number, window: interval),
+                label: ForecastWindow(interval: interval).outlookLabel(at: time, timeZone: timeZone)
+            )
+        }.sorted { $0.identity.window.start < $1.identity.window.start }
+        let labelCounts = Dictionary(grouping: periods, by: \.label)
+        return periods.map { period in
+            guard labelCounts[period.label]?.count != 1 else { return period }
+            var period = period
+            let sourceDay = period.day.number
+            period.label = String(localized: "\(period.label) · Day \(sourceDay)")
+            return period
+        }
+    }
+
+    static func selectedOutlookPeriod(
+        in periods: [OutlookPeriod], initialDay: Int, previous: OutlookPeriod.Identity?, at time: Date
+    ) -> OutlookPeriod? {
+        guard let previous else {
+            return periods.first { $0.day.number == initialDay } ?? periods.first
+        }
+        guard time < previous.window.end else { return periods.first }
+        let exact = periods.filter { $0.identity.window == previous.window }
+        if let match = exact.first(where: { $0.day.number == previous.sourceDay }) ?? exact.first {
+            return match
+        }
+
+        // Only a unique greatest positive overlap provides a clear replacement.
+        let overlaps = periods.compactMap { period -> (period: OutlookPeriod, duration: TimeInterval)? in
+            let window = period.identity.window
+            let start = max(window.start, previous.window.start, time)
+            let end = min(window.end, previous.window.end)
+            guard start < end else { return nil }
+            return (period, end.timeIntervalSince(start))
+        }.sorted { $0.duration > $1.duration }
+        if let best = overlaps.first, overlaps.dropFirst().first?.duration != best.duration {
+            return best.period
+        }
+        return periods.first
+    }
+
+    var outlookUnavailableTitle: LocalizedStringResource {
+        if days.first?.overall.impact == .disabled { return "Winter Impacts is off" }
+        if days.first?.overall.impact == .offLocation { return "Unavailable for this location" }
+        if days.contains(where: \.detailPeriodEnded) { return "Forecast periods ended" }
+        return "Forecast unavailable"
     }
 
     init(
@@ -377,11 +454,26 @@ extension WinterImpactsPresentation {
             return String(localized: "\(first) into \(last)")
         }
 
-        func startLabel(at time: Date, timeZone: TimeZone?) -> String {
+        func outlookLabel(at time: Date, timeZone: TimeZone?) -> String {
             guard let timeZone else { return interval.start.formatted(Self.absoluteFormat(timeZone: nil)) }
+            if interval.start <= time { return String(localized: "Today") }
+
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = timeZone
-            return dayLabel(calendar.startOfDay(for: interval.start), relativeTo: time, calendar: calendar)
+            let boundaries = [interval.start]
+                + Self.calendarBoundaries(after: interval.start, before: interval.end, timeZone: timeZone)
+                + [interval.end]
+            // Measure actual elapsed time (including DST). Earlier dates win an exact tie.
+            var predominantStart = interval.start
+            var longest: TimeInterval = 0
+            for (start, end) in zip(boundaries, boundaries.dropFirst()) {
+                let duration = end.timeIntervalSince(start)
+                if duration > longest {
+                    longest = duration
+                    predominantStart = start
+                }
+            }
+            return dayLabel(calendar.startOfDay(for: predominantStart), relativeTo: time, calendar: calendar)
         }
 
         /// UTC is the absolute provenance fallback when the assessed location's zone is unavailable.
