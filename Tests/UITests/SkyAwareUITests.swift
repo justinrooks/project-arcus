@@ -347,6 +347,7 @@ final class SkyAwareUITests: XCTestCase {
         app.launchEnvironment["UI_TESTS_WINTER_IMPACTS_RAIL"] = "1"
         app.launchEnvironment["UI_TESTS_COLOR_SCHEME"] = appearance
         app.launchEnvironment["UI_TESTS_WINTER_IMPACTS_HERO_DAY"] = String(day)
+        let initialClassification = day == 1 ? "Moderate Impacts" : "No Winter Impacts Expected"
         if accessibilityText {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         }
@@ -397,8 +398,8 @@ final class SkyAwareUITests: XCTestCase {
             scrollToWinterRail(rail, in: scroll)
             rail.tap()
             XCTAssertTrue(app.navigationBars["Winter Impacts"].waitForExistence(timeout: 5))
-            XCTAssertTrue(app.buttons["winter-outlook-day-\(day)"].isSelected)
-            XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "\(severity) Impacts")
+            XCTAssertTrue(app.buttons["winter-outlook-day-1"].isSelected)
+            XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, initialClassification)
             app.terminate()
             return
         }
@@ -408,7 +409,8 @@ final class SkyAwareUITests: XCTestCase {
 
         XCTAssertTrue(app.navigationBars["Winter Impacts"].waitForExistence(timeout: 5))
         let detail = app.navigationBars["Winter Impacts"]
-        XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "\(severity) Impacts")
+        XCTAssertTrue(app.buttons["winter-outlook-day-1"].isSelected)
+        XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, initialClassification)
         app.buttons["Toggle regional context"].tap()
         detail.buttons.firstMatch.tap()
         XCTAssertFalse(hero.exists)
@@ -416,7 +418,7 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertTrue(rail.isHittable)
         rail.tap()
         XCTAssertTrue(detail.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, "\(severity) Impacts")
+        XCTAssertEqual(app.staticTexts["winter-classification-Overall_Impact"].label, initialClassification)
         app.buttons["Toggle regional context"].tap()
         detail.buttons.firstMatch.tap()
         app.buttons["Accept updated forecast"].tap()
@@ -501,7 +503,7 @@ final class SkyAwareUITests: XCTestCase {
         }
         app.launch()
 
-        let entry = app.buttons["Open Day 2"]
+        let entry = app.buttons["Open Winter Impacts"]
         XCTAssertTrue(entry.waitForExistence(timeout: 10))
         entry.tap()
         XCTAssertTrue(app.navigationBars["Winter Impacts"].exists)
@@ -512,6 +514,10 @@ final class SkyAwareUITests: XCTestCase {
         let day3 = app.buttons["winter-outlook-day-3"]
         let overall = app.staticTexts["winter-classification-Overall_Impact"]
         let snow = app.staticTexts["winter-classification-Snow_Amount"]
+        XCTAssertTrue(day1.isSelected)
+        XCTAssertEqual(overall.label, "Moderate Impacts")
+        if !day2.isHittable { scrollUntilHittable(day2, in: scroll) }
+        day2.tap()
         XCTAssertEqual(overall.label, "Winter Impacts Possible")
         XCTAssertTrue(app.staticTexts["Individual winter hazards are forecast. Overall coverage is unverified."].exists)
         let notice = app.staticTexts[

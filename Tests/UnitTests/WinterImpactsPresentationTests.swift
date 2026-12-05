@@ -338,6 +338,22 @@ struct WinterImpactsPresentationTests {
         #expect(String(localized: period.day.detailHeadline) == "Overall Forecast Unavailable")
     }
 
+    @Test(arguments: [WSSIPointAssessment.Impact.confirmedNoImpact, .noMatchUnknownCoverage])
+    func outlookEntrySelectsOngoingEvidenceBeforeLaterImpact(impact: WSSIPointAssessment.Impact) {
+        let future = period(1, .overallImpact, .match(.major), startsAfter: 7200)
+        let ongoing = period(2, .overallImpact, impact)
+        let tied = period(3, .overallImpact, .match(.minor))
+        let snapshot = project([future, tied, ongoing], at: start)
+        #expect(WinterImpactsPresentation.selectedOutlookPeriod(
+            in: snapshot.outlook(at: start, timeZone: nil), previous: nil, at: start
+        )?.day.number == 2)
+        let beforeStart = start - 1
+        let futureOnly = project([future, ongoing], at: beforeStart)
+        #expect(WinterImpactsPresentation.selectedOutlookPeriod(
+            in: futureOnly.outlook(at: beforeStart, timeZone: nil), previous: nil, at: beforeStart
+        )?.day.number == 2)
+    }
+
     @Test func outlookSelectionFollowsWindowThroughRenumberingAndOverlap() throws {
         func outlook(_ periods: [WSSIAcceptedAssessment.Period]) -> [WinterImpactsPresentation.OutlookPeriod] {
             project(periods, at: start).outlook(at: start, timeZone: .gmt)
@@ -345,9 +361,7 @@ struct WinterImpactsPresentationTests {
         let earlier = period(1, .overallImpact, .match(.minor))
         let selected = period(3, .overallImpact, .match(.major), startsAfter: 7200)
         let before = outlook([selected, earlier])
-        let previous = try #require(WinterImpactsPresentation.selectedOutlookPeriod(
-            in: before, initialDay: 3, previous: nil, at: start
-        )?.identity)
+        let previous = try #require(before.first { $0.day.number == 3 }?.identity)
         #expect(before.map(\.day.number) == [1, 3])
         #expect(previous.sourceDay == 3)
 
@@ -356,19 +370,19 @@ struct WinterImpactsPresentationTests {
         let abutting = period(3, .overallImpact, .match(.major), startsAfter: 10_800, revisionNumber: 2)
         for replacement in [exact, shifted] {
             #expect(WinterImpactsPresentation.selectedOutlookPeriod(
-                in: outlook([abutting, replacement, earlier]), initialDay: 3, previous: previous, at: start
+                in: outlook([abutting, replacement, earlier]), previous: previous, at: start
             )?.day.number == 2)
         }
         let weakOverlap = period(3, .overallImpact, .match(.minor), startsAfter: 10_000)
         #expect(WinterImpactsPresentation.selectedOutlookPeriod(
-            in: outlook([weakOverlap, shifted, earlier]), initialDay: 3, previous: previous, at: start
+            in: outlook([weakOverlap, shifted, earlier]), previous: previous, at: start
         )?.day.number == 2)
         let tiedOverlap = period(3, .overallImpact, .match(.minor), startsAfter: 6900)
         #expect(WinterImpactsPresentation.selectedOutlookPeriod(
-            in: outlook([tiedOverlap, shifted, earlier]), initialDay: 3, previous: previous, at: start
+            in: outlook([tiedOverlap, shifted, earlier]), previous: previous, at: start
         )?.day.number == 1)
         #expect(WinterImpactsPresentation.selectedOutlookPeriod(
-            in: outlook([abutting, earlier]), initialDay: 3, previous: previous, at: start
+            in: outlook([abutting, earlier]), previous: previous, at: start
         )?.day.number == 1)
     }
 
@@ -420,7 +434,7 @@ struct WinterImpactsPresentationTests {
         #expect(rolledOutlook.map(\.day.number) == [2])
         for priorSelection in originalOutlook {
             #expect(WinterImpactsPresentation.selectedOutlookPeriod(
-                in: rolledOutlook, initialDay: 1, previous: priorSelection.identity, at: interval.start
+                in: rolledOutlook, previous: priorSelection.identity, at: interval.start
             )?.day.number == 2)
         }
         #expect(rolled.days[0].overall.impact == .expired)
@@ -470,7 +484,7 @@ struct WinterImpactsPresentationTests {
             #expect(outlook.isEmpty)
             #expect(String(localized: presentation.outlookUnavailableTitle) == title)
             #expect(WinterImpactsPresentation.selectedOutlookPeriod(
-                in: outlook, initialDay: 1, previous: nil, at: start
+                in: outlook, previous: nil, at: start
             ) == nil)
         }
         #expect(disabled.days[0].overall.impact == .disabled)

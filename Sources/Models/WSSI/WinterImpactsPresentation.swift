@@ -276,7 +276,7 @@ struct WinterImpactsPresentation: Sendable {
                 day: day, identity: .init(sourceDay: day.number, window: interval),
                 label: ForecastWindow(interval: interval).outlookLabel(at: time, timeZone: timeZone)
             )
-        }.sorted { $0.identity.window.start < $1.identity.window.start }
+        }.sorted { ($0.identity.window.start, $0.day.number) < ($1.identity.window.start, $1.day.number) }
         let labelCounts = Dictionary(grouping: periods, by: \.label)
         return periods.map { period in
             guard labelCounts[period.label]?.count != 1 else { return period }
@@ -288,10 +288,13 @@ struct WinterImpactsPresentation: Sendable {
     }
 
     static func selectedOutlookPeriod(
-        in periods: [OutlookPeriod], initialDay: Int, previous: OutlookPeriod.Identity?, at time: Date
+        in periods: [OutlookPeriod], previous: OutlookPeriod.Identity?, at time: Date
     ) -> OutlookPeriod? {
         guard let previous else {
-            return periods.first { $0.day.number == initialDay } ?? periods.first
+            return periods.first { period in
+                let window = period.identity.window
+                return window.start <= time && time < window.end
+            } ?? periods.first
         }
         guard time < previous.window.end else { return periods.first }
         let exact = periods.filter { $0.identity.window == previous.window }
