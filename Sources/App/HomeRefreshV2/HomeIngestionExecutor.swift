@@ -13,6 +13,7 @@ import ArcusCore
 enum HomeIngestionProgressScope: Sendable, Hashable {
     case location(HomeIngestionLane)
     case lane(HomeIngestionLane, refreshKey: LocationContext.RefreshKey? = nil)
+    case fireProducts(refreshKey: LocationContext.RefreshKey?)
     case outlook(refreshKey: LocationContext.RefreshKey?)
 }
 
@@ -590,6 +591,8 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                     outlooks: slowFeedAdmission.outlooks,
                     revalidatingFire: revalidatingFire,
                     includingFire: includingFire,
+                    refreshKey: context?.refreshKey,
+                    progress: progress,
                     executionMode: executionMode
                 )
                 try await throwIfBackgroundDeadlineExceeded()
@@ -1329,18 +1332,26 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
         outlooks: Bool,
         revalidatingFire: Bool,
         includingFire: Bool,
+        refreshKey: LocationContext.RefreshKey?,
+        progress: HomeIngestionRunProgress,
         executionMode: HTTPExecutionMode
     ) async -> SlowFeedSyncOutcome {
         await HTTPExecutionMode.$current.withValue(executionMode) {
-            async let mapOutcome: SpcMapSyncOutcome? = if revalidatingFire {
-                await environment.spcSync.revalidateMapProductsForFireProjection()
-            } else if maps, includingFire {
-                await environment.spcSync.syncMapProductsOutcome()
-            } else if maps {
-                await environment.spcSync.syncMapProductsWithoutFire()
-            } else {
-                nil
-            }
+            async let mapOutcome: SpcMapSyncOutcome? = {
+                if revalidatingFire || (maps && includingFire) {
+                    let scope = HomeIngestionProgressScope.fireProducts(refreshKey: refreshKey)
+                    await progress.report(.started(scope))
+                    let outcome = if revalidatingFire {
+                        await environment.spcSync.revalidateMapProductsForFireProjection()
+                    } else {
+                        await environment.spcSync.syncMapProductsOutcome()
+                    }
+                    await progress.report(.completed(scope))
+                    return outcome
+                }
+                if maps { return await environment.spcSync.syncMapProductsWithoutFire() }
+                return nil
+            }()
             async let outlookOutcome = outlooks ? environment.spcSync.syncConvectiveOutlooks() : nil
             return await .init(map: mapOutcome, outlook: outlookOutcome)
         }

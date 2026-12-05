@@ -33,8 +33,7 @@ struct SkyAwareApp: App {
     @State private var didBootstrapBGRefresh = false
     @State private var launchPresentation: LaunchPresentationState?
     @State private var onboardingLaunchContext = OnboardingLaunchContext()
-    @State private var completedFireReassessment: HomeVisibleRevision.Fire.Reassessment?
-    @State private var fireReassessmentID: UUID?
+    @State private var fireReassessment = HomeVisibleRevision.Fire.ForegroundReassessment()
     private let currentDisclaimerVersion = 1
     // No physical-device run established a residual budget after core background work.
     private nonisolated static let allowsWSSIBackgroundAcquisition = false
@@ -195,18 +194,16 @@ struct SkyAwareApp: App {
             )
         }
         .onChange(of: foregroundFireObservation, initial: true) { _, current in
-            let id = UUID()
-            fireReassessmentID = id
-            guard let deps, let current else { return }
+            guard let offer = fireReassessment.begin(current), let deps else { return }
+            let current = offer.observation
             Task {
                 _ = try? await deps.homeIngestionCoordinator.enqueueAndWait(
                     .init(trigger: .foregroundFireObservation, fireObservation: current)
                 )
                 let projection = try? await deps.homeProjectionStore.currentFireProjection(for: current)
-                guard fireReassessmentID == id,
-                      deps.locationSession.acceptedCurrentPoint(at: .now)?.hasSameObservation(as: current) == true
+                guard deps.locationSession.acceptedCurrentPoint(at: .now)?.hasSameObservation(as: current) == true
                 else { return }
-                completedFireReassessment = .init(observation: current, projection: projection)
+                fireReassessment.finish(offer, projection: projection)
             }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
@@ -444,7 +441,7 @@ private extension SkyAwareApp {
                 )
             }
         } else {
-            HomeView(completedFireReassessment: completedFireReassessment)
+            HomeView(fireReassessment: fireReassessment)
         }
     }
 

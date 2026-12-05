@@ -25,7 +25,7 @@ struct PrimaryAwarenessPanel: View {
     var winter: TodayWinterImpactsDisplay? = nil
     var previousFireRisk: FireRiskLevel? = nil
 
-    private var primaryState: SummaryAwarenessPrimaryState {
+    var primaryState: SummaryAwarenessPrimaryState {
         SummaryAwarenessPrimaryState.resolve(
             stormRisk: stormRisk,
             severeRisk: severeRisk,
@@ -34,10 +34,11 @@ struct PrimaryAwarenessPanel: View {
             todayContentState: todayContentState,
             isStormRiskResolving: resolutionState.isResolving(.stormRisk),
             isSevereRiskResolving: resolutionState.isResolving(.severeRisk),
-            isFireRiskResolving: resolutionState.isResolving(.fireRisk),
+            isFireRiskResolving: resolutionState.isFireRiskResolving,
             isOffline: showsOfflineToken,
             winter: winter?.projection,
-            hasHistoricalFire: previousFireRisk != nil
+            hasHistoricalFire: previousFireRisk != nil,
+            isLocalFireAssessmentResolving: resolutionState.localFireAssessment == .pending
         )
     }
 
@@ -212,11 +213,18 @@ struct PrimaryAwarenessPanel: View {
     }
 
     private var fireResolving: Bool {
-        SummaryView.showsRiskResolvingPlaceholder(
-            hasRiskValue: fireRisk != nil || previousFireRisk != nil,
-            todayContentState: todayContentState,
-            showsOfflineToken: showsOfflineToken
-        )
+        guard fireRisk == nil, previousFireRisk == nil else { return false }
+        switch resolutionState.localFireAssessment {
+        case .pending: return true
+        case .terminalUnavailable:
+            return !showsOfflineToken && todayContentState != .unavailable && resolutionState.isFireRiskResolving
+        case .untracked:
+            return SummaryView.showsRiskResolvingPlaceholder(
+                hasRiskValue: false,
+                todayContentState: todayContentState,
+                showsOfflineToken: showsOfflineToken
+            )
+        }
     }
 
     var stormCardValue: String {

@@ -61,7 +61,7 @@ struct WinterImpactsDetailView: View {
                         )
                     } else {
                         ContentUnavailableView {
-                            Label(projection.outlookUnavailableTitle, systemImage: "snowflake")
+                            Label(inputs.emptyOutlookTitle(projection, at: time), systemImage: "snowflake")
                         }
                         .accessibilityIdentifier("winter-outlook-unavailable")
                     }
@@ -434,6 +434,11 @@ extension Color {
 }
 
 struct TodayWinterImpactsInputs {
+    struct AssessmentRead {
+        fileprivate let id = UUID()
+        let point: WSSIAcceptedAssessment.Location
+    }
+
     let accepted: Binding<WSSIAcceptedAssessment?>
     let refreshActive: Binding<Bool>
     let locationAt: (Date) -> WSSIAcceptedAssessment.Location?
@@ -442,6 +447,29 @@ struct TodayWinterImpactsInputs {
     var stationarySinceAt: (Date) -> Date? = { _ in nil }
     var allowsAssessment: (WSSIAcceptedAssessment) -> Bool = { _ in true }
     var historicalCutoffAt: (Date) -> Date? = { _ in nil }
+
+    var assessmentRead: Binding<AssessmentRead?> = .constant(nil)
+
+    @MainActor
+    func whileAssessing(
+        _ point: WSSIAcceptedAssessment.Location,
+        read: () async throws -> WSSIAcceptedAssessment?
+    ) async rethrows -> WSSIAcceptedAssessment? {
+        let attempt = AssessmentRead(point: point)
+        assessmentRead.wrappedValue = attempt
+        defer {
+            if assessmentRead.wrappedValue?.id == attempt.id { assessmentRead.wrappedValue = nil }
+        }
+        return try await read()
+    }
+
+    func emptyOutlookTitle(_ projection: WinterImpactsPresentation, at time: Date) -> LocalizedStringResource {
+        if isEnabled(), let pending = assessmentRead.wrappedValue?.point, locationAt(time) == pending,
+           projection.location == nil {
+            return "Assessing winter impacts…"
+        }
+        return projection.outlookUnavailableTitle
+    }
 
     private var applicableAssessment: WSSIAcceptedAssessment? {
         guard let assessment = accepted.wrappedValue, allowsAssessment(assessment) else { return nil }
@@ -493,6 +521,7 @@ struct TodayWinterImpactsScope: ViewModifier {
     @AppStorage(WinterImpactsPreference.enabledKey, store: UserDefaults.shared) private var choice: Bool?
     @State private var accepted: WSSIAcceptedAssessment?
     @State private var refreshActive = false
+    @State private var assessmentRead: TodayWinterImpactsInputs.AssessmentRead?
 
     func body(content: Content) -> some View {
         let point = currentLocation(at: .now)
@@ -504,7 +533,8 @@ struct TodayWinterImpactsScope: ViewModifier {
                 return locationSession.stationaryEvidenceStart(for: locationSession.acceptedCurrentPoint(at: time))
             },
             allowsAssessment: { dependencies.wssi?.allowsPresentation(of: $0) == true },
-            historicalCutoffAt: { locationSession?.historicalContextCutoff(at: $0) }
+            historicalCutoffAt: { locationSession?.historicalContextCutoff(at: $0) },
+            assessmentRead: $assessmentRead
         )
         content
             .environment(\.todayWinterImpacts, inputs)
@@ -523,8 +553,11 @@ struct TodayWinterImpactsScope: ViewModifier {
                     return
                 }
                 for await _ in await service.assessmentUpdates() {
+                    guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
                     do {
-                        let update = try await service.presentationAssessment(at: .now, replacing: accepted)
+                        let update = try await inputs.whileAssessing(point) {
+                            try await service.presentationAssessment(at: .now, replacing: accepted)
+                        }
                         guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
                         // A held or invalidated read leaves the current presentation in place.
                         guard let update, update.location == point, service.allowsPresentation(of: update) else { continue }
