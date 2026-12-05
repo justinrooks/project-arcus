@@ -206,15 +206,24 @@ struct WinterImpactsPresentation: Sendable {
         return earliest { $0.railProduct?.revision?.validFrom }
     }
 
-    func laterEscalation(after primary: Day) -> Day? {
-        guard let baseline = primary.overall.severity, let start = primary.overall.revision?.validFrom else {
+    struct LaterImpact: Sendable {
+        let day: Day
+        let isHigher: Bool
+    }
+
+    func laterImpact(after primary: Day) -> LaterImpact? {
+        guard let start = primary.railProduct?.sourceInterval?.start else { return nil }
+        let baseline = primary.overall.severity
+        guard baseline != nil || (primary.hasComponentOnlyRelevance && !primary.hasPeriodAlignedNoImpactConflict) else {
             return nil
         }
-        return strongest { day in
-            guard let severity = day.overall.severity, severity.rank > baseline.rank,
-                  let laterStart = day.overall.revision?.validFrom, laterStart > start else { return nil }
+        let minimumRank = baseline?.rank ?? WSSISeverity.winterWeatherArea.rank
+        guard let later = strongest(by: { day in
+            guard let severity = day.overall.severity, severity.rank > minimumRank,
+                  let laterStart = day.overall.sourceInterval?.start, laterStart > start else { return nil }
             return severity
-        }
+        }) else { return nil }
+        return .init(day: later, isHigher: baseline != nil)
     }
 
     /// Short labels retain the official day identity when multiple slots have the same local start label.

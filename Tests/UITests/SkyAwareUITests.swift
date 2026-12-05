@@ -240,6 +240,8 @@ final class SkyAwareUITests: XCTestCase {
             XCTAssertTrue(rail.label.contains("Winter Impacts Possible"))
             XCTAssertTrue(rail.label.contains("Snow accumulation"))
             XCTAssertTrue(rail.label.contains("Major"))
+            XCTAssertTrue(rail.label.contains("Later: Minor Impacts"))
+            XCTAssertFalse(rail.label.contains("Higher impact"))
             if rail.frame.maxY > scroll.frame.maxY - 16 {
                 let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
                 let end = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.38))

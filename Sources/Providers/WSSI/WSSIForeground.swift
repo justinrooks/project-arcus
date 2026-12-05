@@ -122,12 +122,18 @@ struct WSSIAcceptedAssessment: Sendable {
     /// The latest completed local refresh in this admission, independent of the accepted store.
     let refreshStatus: RefreshStatus
     let preferenceRevision: UInt64?
+    /// In-memory generation of the periods and local outcome read together by the foreground actor.
+    let generation: UInt64?
 
-    init(location: Location, periods: [Period], refreshStatus: RefreshStatus, preferenceRevision: UInt64? = nil) {
+    init(
+        location: Location, periods: [Period], refreshStatus: RefreshStatus,
+        preferenceRevision: UInt64? = nil, generation: UInt64? = nil
+    ) {
         self.location = location
         self.periods = periods
         self.refreshStatus = refreshStatus
         self.preferenceRevision = preferenceRevision
+        self.generation = generation
     }
 }
 
@@ -146,6 +152,18 @@ protocol WSSIGeometryReading: Sendable {
 }
 
 actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
+    private struct PresentationBaseline {
+        let admission: UUID
+        let preferenceRevision: UInt64?
+        let location: WSSIAcceptedAssessment.Location?
+        let assessment: WSSIAcceptedAssessment?
+    }
+
+    private enum AssessmentPurpose {
+        case evidence
+        case presentation(replacing: WSSIAcceptedAssessment?)
+    }
+
     private let container: ModelContainer
     private let save: @Sendable (ModelContext) throws -> Void
     private let client: ForgeWSSIClient
@@ -171,7 +189,9 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
     private var refreshActivity: (id: UUID, preferenceRevision: UInt64?, hasStarted: Bool)?
     private var task: Task<Void, Never>?
     private var isBackgroundRefresh = false
+    private var isDrainingRefresh = false
     private var offeredWhileCancelling = false
+    private var presentationBaseline: PresentationBaseline?
 
     init(
         client: ForgeWSSIClient,
@@ -210,8 +230,8 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
     func offerRefresh() {
         guard enabled, preferenceIsCurrent else { return }
         if let task {
-            if isBackgroundRefresh { task.cancel() }
-            offeredWhileCancelling = task.isCancelled
+            if isBackgroundRefresh, !isDrainingRefresh { task.cancel() }
+            offeredWhileCancelling = task.isCancelled || isDrainingRefresh
             publishActivity()
             return
         }
@@ -252,8 +272,8 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
         let preferenceRevision = preferenceAdmission?.snapshot().revision
         let refreshID = UUID()
         refreshActivity = (refreshID, preferenceRevision, false)
-        let onWorkloadStart: @Sendable () async -> Void = { [weak self] in
-            await self?.workloadDidStart(for: refreshID)
+        let onWorkloadStart: @Sendable () async -> Bool = { [weak self] in
+            await self?.beginWorkload(refreshID, admitted: admitted, preferenceRevision: preferenceRevision) ?? false
         }
         let refresh = Task {
             let outcome = await BackgroundRefreshExecutionContext.$current.withValue(context) {
@@ -273,31 +293,86 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
                 case .disabled, .cancelled, .superseded: break
                 }
             }
-            // Report refresh completion independently of accepted-store commits.
-            assessmentDidChange()
-            task = nil
-            refreshActivity = nil
-            isBackgroundRefresh = false
-            if offeredWhileCancelling {
-                offeredWhileCancelling = false
-                offerRefresh()
+            if Task.isCancelled {
+                // The BG caller can return now. The writer may still be winding down, so retain
+                // the presentation baseline and queue any replacement behind the actual drain.
+                isDrainingRefresh = true
+                task = Task {
+                    await sync.waitForWorkloadToFinish()
+                    finishRefresh()
+                }
+                assessmentDidChange()
+                publishActivity()
+            } else {
+                finishRefresh()
             }
-            publishActivity()
         }
         task = refresh
         publishActivity()
         return refresh
     }
 
-    private func workloadDidStart(for id: UUID) {
-        guard refreshActivity?.id == id else { return }
+    private func preparePresentationBaseline(admitted: UUID, preferenceRevision: UInt64?) async {
+        guard !hasPresentationBaseline(admitted: admitted, preferenceRevision: preferenceRevision) else { return }
+        let location = await currentLocation()
+        let cached: WSSIAcceptedAssessment?
+        if let location, !Task.isCancelled {
+            // Retain the point evidence only. Today and Detail still apply source and location expiry.
+            let reader = WSSIAcceptedStore(modelContainer: container)
+            let status = refreshStatus
+            let generation = assessmentGeneration
+            if let periods = try? await reader.assess(location.point, at: location.observedAt) {
+                cached = .init(location: location, periods: periods, refreshStatus: status,
+                               preferenceRevision: preferenceRevision, generation: generation)
+            } else {
+                cached = nil
+            }
+        } else {
+            cached = nil
+        }
+        guard admitted == admission, preferenceRevision == preferenceAdmission?.snapshot().revision,
+              !Task.isCancelled, !hasPresentationBaseline(admitted: admitted, preferenceRevision: preferenceRevision) else { return }
+        presentationBaseline = .init(
+            admission: admitted, preferenceRevision: preferenceRevision, location: location, assessment: cached
+        )
+    }
+
+    private func hasPresentationBaseline(admitted: UUID, preferenceRevision: UInt64?) -> Bool {
+        presentationBaseline?.admission == admitted && presentationBaseline?.preferenceRevision == preferenceRevision
+    }
+
+    private func finishRefresh() {
+        task = nil
+        refreshActivity = nil
+        isBackgroundRefresh = false
+        isDrainingRefresh = false
+        if offeredWhileCancelling {
+            offeredWhileCancelling = false
+            offerRefresh()
+        }
+        if task == nil { presentationBaseline = nil }
+        // Settlement, including cancellation without replacement, invalidates presentation reads.
+        assessmentDidChange()
+        publishActivity()
+    }
+
+    private func beginWorkload(_ id: UUID, admitted: UUID, preferenceRevision: UInt64?) async -> Bool {
+        guard !Task.isCancelled, task?.isCancelled == false, preferenceIsCurrent else { return false }
+        // Keep preparation inside the workload so the cancelled BG waiter can return before it drains.
+        await preparePresentationBaseline(admitted: admitted, preferenceRevision: preferenceRevision)
+        guard !Task.isCancelled, task?.isCancelled == false, enabled, admitted == admission, refreshActivity?.id == id,
+              preferenceIsCurrent, preferenceRevision == preferenceAdmission?.snapshot().revision else { return false }
+        // Fence reads that started before the baseline was available and the first write was allowed.
+        assessmentDidChange()
         refreshActivity?.hasStarted = true
         publishActivity()
+        return true
     }
 
     /// A queued replacement becomes active only after the previous workload drains.
     private var isRefreshActive: Bool {
-        guard let refreshActivity, refreshActivity.hasStarted, task?.isCancelled == false, enabled else { return false }
+        guard let refreshActivity, refreshActivity.hasStarted, task?.isCancelled == false,
+              !isDrainingRefresh, enabled else { return false }
         guard let preference = preferenceAdmission?.snapshot() else { return true }
         return preference.enabled && preference.revision == appliedPreferenceRevision
             && preference.revision == refreshActivity.preferenceRevision
@@ -367,12 +442,36 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
     #endif
 
     func assessment(at time: Date) async throws -> WSSIAcceptedAssessment? {
+        try await assessment(at: time, for: .evidence)
+    }
+
+    /// A nil result leaves the shared Today/Detail presentation in place until a new invalidation.
+    func presentationAssessment(
+        at time: Date, replacing presented: WSSIAcceptedAssessment?
+    ) async throws -> WSSIAcceptedAssessment? {
+        try await assessment(at: time, for: .presentation(replacing: presented))
+    }
+
+    private func assessment(at time: Date, for purpose: AssessmentPurpose) async throws -> WSSIAcceptedAssessment? {
         let preferenceSnapshot = preferenceAdmission?.snapshot()
         guard enabled, preferenceSnapshot.map({ $0.enabled && $0.revision == appliedPreferenceRevision }) ?? true else { return nil }
         let admitted = admission
         let preferenceRevision = preferenceSnapshot?.revision
         guard let location = await currentLocation(), admitted == admission,
               preferenceRevision == preferenceAdmission?.snapshot().revision else { return nil }
+        if case .presentation(let presented) = purpose, let baseline = presentationBaseline {
+            try Task.checkCancellation()
+            let hasCurrentPresentation = presented.map { $0.location == location && allowsPresentation(of: $0) } ?? false
+            if baseline.location == location {
+                guard baseline.admission == admitted, baseline.preferenceRevision == preferenceRevision,
+                      let cached = baseline.assessment else { return nil }
+                // An immediately following refresh may start before Today reads the previous settlement.
+                if hasCurrentPresentation, presented?.generation == cached.generation { return nil }
+                return cached
+            }
+            // A new exact observation resolves independently, even during national reconciliation.
+            if hasCurrentPresentation { return nil }
+        }
         let status = refreshStatus
         let generation = assessmentGeneration
         // Use a fresh context against the committed store. A suspended writer may hold uncommitted models.
@@ -381,7 +480,19 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
         let latest = await currentLocation()
         guard admitted == admission, preferenceRevision == preferenceAdmission?.snapshot().revision, latest == location, generation == assessmentGeneration else { return nil }
         try Task.checkCancellation()
-        return .init(location: location, periods: periods, refreshStatus: status, preferenceRevision: preferenceRevision)
+        let update = WSSIAcceptedAssessment(location: location, periods: periods, refreshStatus: status,
+                                            preferenceRevision: preferenceRevision, generation: generation)
+        if case .presentation = purpose, task != nil {
+            if let baseline = presentationBaseline, baseline.location == location,
+               baseline.admission == admitted, baseline.preferenceRevision == preferenceRevision {
+                return baseline.assessment
+            }
+            // Keep the new observation's independently resolved meaning for late subscribers, too.
+            presentationBaseline = .init(
+                admission: admitted, preferenceRevision: preferenceRevision, location: location, assessment: update
+            )
+        }
+        return update
     }
 
     func geometry(

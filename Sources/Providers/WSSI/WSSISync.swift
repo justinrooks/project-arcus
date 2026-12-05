@@ -53,16 +53,17 @@ actor WSSISync {
 
     #if DEBUG
     var waiterCount: Int { waiters.count }
+    #endif
 
     func waitForWorkloadToFinish() async { await workload?.value }
-    #endif
 
     init(client: ForgeWSSIClient, store: WSSIAcceptedStore) {
         self.client = client
         self.store = store
     }
 
-    func refresh(enabled: Bool, onWorkloadStart: (@Sendable () async -> Void)? = nil) async -> Outcome {
+    /// The start callback prepares the workload and may withdraw admission before any transport begins.
+    func refresh(enabled: Bool, onWorkloadStart: (@Sendable () async -> Bool)? = nil) async -> Outcome {
         guard enabled else { return .disabled }
         while !Task.isCancelled {
             if let outcome = await joinOrWaitForWorkload(onWorkloadStart: onWorkloadStart) {
@@ -73,7 +74,7 @@ actor WSSISync {
     }
 
     // Nil releases a queued caller to start or join the next workload with its original task locals.
-    private func joinOrWaitForWorkload(onWorkloadStart: (@Sendable () async -> Void)?) async -> Outcome? {
+    private func joinOrWaitForWorkload(onWorkloadStart: (@Sendable () async -> Bool)?) async -> Outcome? {
         let id = UUID()
         let context = HTTPExecutionMode.current == .background ? BackgroundRefreshExecutionContext.current : nil
         return await withTaskCancellationHandler {
@@ -92,12 +93,12 @@ actor WSSISync {
 
     private func startWorkload(
         context: BackgroundRefreshExecutionContext?,
-        onStart: (@Sendable () async -> Void)?
+        onStart: (@Sendable () async -> Bool)?
     ) {
         executionContext = context
         workload = Task {
-            if !Task.isCancelled { await onStart?() }
-            let outcome = await reconcile()
+            let admitted = await onStart?() ?? true
+            let outcome = admitted ? await reconcile() : .disabled
             let completed = waiters
             waiters.removeAll()
             workload = nil

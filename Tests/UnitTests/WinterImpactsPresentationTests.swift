@@ -151,7 +151,9 @@ struct WinterImpactsPresentationTests {
         #expect(day.hasPeriodAlignedNoImpactConflict == (overall == .confirmedNoImpact))
         #expect(day.railComponents.map(\.product) == [.snowAmount])
         #expect(day.railComponents.allSatisfy(day.requiresComponentSeverity))
-        #expect(snapshot.laterEscalation(after: day) == nil)
+        let later = snapshot.laterImpact(after: day)
+        #expect(later?.day.number == (overall == .confirmedNoImpact ? nil : 2))
+        #expect(later?.isHigher != true)
     }
 
     @Test func detailDisclosesComponentWindowsRelativeToDisplayedAnchor() throws {
@@ -190,22 +192,39 @@ struct WinterImpactsPresentationTests {
         let snapshot = project([primary, futureDay1, futureDay2], at: start)
         let day = try #require(snapshot.railDay(winterOwnsHero: false))
         #expect(day.number == 3)
-        #expect(snapshot.laterEscalation(after: day)?.number == 2)
-        #expect(snapshot.laterEscalation(after: day)?.overall.validity == .notYetValid)
+        let later = try #require(snapshot.laterImpact(after: day))
+        #expect(later.day.number == 2)
+        #expect(later.day.overall.validity == .notYetValid)
+        #expect(later.isHigher)
 
         let highest = project([primary, futureDay2, period(1, .overallImpact, .match(.extreme), startsAfter: 3600)], at: start)
-        #expect(highest.laterEscalation(after: highest.days[2])?.number == 1)
+        #expect(highest.laterImpact(after: highest.days[2])?.day.number == 1)
 
         let noIncrease = project([primary, period(1, .overallImpact, .match(.extreme)),
                                   period(2, .overallImpact, .match(.minor), startsAfter: 1800),
                                   period(2, .iceAccumulation, .match(.extreme), startsAfter: 1800)], at: start)
-        #expect(noIncrease.laterEscalation(after: noIncrease.days[2]) == nil)
+        #expect(noIncrease.laterImpact(after: noIncrease.days[2]) == nil)
 
         let expired = project([period(3, .overallImpact, .match(.minor), duration: 7200),
                                period(1, .overallImpact, .match(.extreme), startsAfter: 1800, duration: 1800),
                                period(2, .overallImpact, .match(.winterWeatherArea), startsAfter: 3600)], at: start + 3600)
         #expect(expired.days[0].overall.impact == .expired)
-        #expect(expired.laterEscalation(after: expired.days[2]) == nil)
+        #expect(expired.laterImpact(after: expired.days[2]) == nil)
+    }
+
+    @Test func laterImpactUsesComponentWindowWhenOverallIsExpired() throws {
+        let snapshot = project([
+            period(1, .overallImpact, .match(.minor), duration: 900),
+            period(1, .snowAmount, .match(.minor), startsAfter: 3600),
+            period(2, .overallImpact, .match(.extreme), startsAfter: 3600),
+            period(3, .overallImpact, .match(.moderate), startsAfter: 7200)
+        ], at: start + 900)
+        let primary = snapshot.days[0]
+        #expect(primary.overall.impact == .expired)
+        #expect(primary.railProduct?.sourceInterval?.start == start + 3600)
+        let later = try #require(snapshot.laterImpact(after: primary))
+        #expect(later.day.number == 3)
+        #expect(!later.isHigher)
     }
 
     @Test(arguments: [
