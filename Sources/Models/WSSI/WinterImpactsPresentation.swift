@@ -4,7 +4,7 @@ import Foundation
 struct WinterImpactsPresentation: Sendable {
     enum Impact: Equatable, Sendable {
         case disabled, offLocation, unavailable, expired
-        case match(WSSISeverity), noMatchUnknownCoverage, confirmedNoImpact
+        case match(WSSISeverity), noMatchUnknownApplicability, noImpact
     }
 
     struct Product: Sendable {
@@ -28,7 +28,7 @@ struct WinterImpactsPresentation: Sendable {
 
         var hasApplicableForecast: Bool {
             switch impact {
-            case .match, .noMatchUnknownCoverage, .confirmedNoImpact: true
+            case .match, .noMatchUnknownApplicability, .noImpact: true
             case .disabled, .offLocation, .unavailable, .expired: false
             }
         }
@@ -59,15 +59,23 @@ struct WinterImpactsPresentation: Sendable {
             case .offLocation: "Unavailable for this location"
             case .unavailable: "Forecast unavailable"
             case .expired: "Forecast period ended"
-            case .noMatchUnknownCoverage: "Impact unknown"
-            case .confirmedNoImpact: "No local impact"
+            case .noMatchUnknownApplicability: "Impact unknown"
+            case .noImpact: "No Impact"
             case .match(let severity): severity.classification
+            }
+        }
+
+        var sourceInterpretation: LocalizedStringResource? {
+            switch impact {
+            case .noImpact: "The published forecast indicates no local impact for this window."
+            case .noMatchUnknownApplicability: "Forecast applicability is uncertain at this location."
+            default: nil
             }
         }
 
         fileprivate var impactRank: Int {
             if let severity { return severity.rank + 2 }
-            return impact == .confirmedNoImpact ? 1 : 0
+            return impact == .noImpact ? 1 : 0
         }
     }
 
@@ -103,7 +111,7 @@ struct WinterImpactsPresentation: Sendable {
             hasComponentOnlyRelevance ? "Winter Impacts Possible" : overall.severity?.headline
         }
 
-        var hasConflictingNoImpact: Bool { overall.impact == .confirmedNoImpact && hasComponentOnlyRelevance }
+        var hasConflictingNoImpact: Bool { overall.impact == .noImpact && hasComponentOnlyRelevance }
 
         var hasPeriodAlignedNoImpactConflict: Bool {
             hasConflictingNoImpact && overall.sourceInterval == railProduct?.sourceInterval
@@ -139,7 +147,6 @@ struct WinterImpactsPresentation: Sendable {
             if detailPeriodEnded { return "Forecast period ended" }
             if hasApplicableComponent && !overall.hasApplicableForecast { return "Overall Forecast Unavailable" }
             switch overall.impact {
-            case .confirmedNoImpact: return "No Winter Impacts Expected"
             case .unavailable: return "Forecast Unavailable"
             default: return overall.detailClassification
             }
@@ -148,7 +155,7 @@ struct WinterImpactsPresentation: Sendable {
         var detailOutlookClassification: LocalizedStringResource {
             if hasComponentOnlyRelevance || detailPeriodEnded { return detailHeadline }
             if hasApplicableComponent && !overall.hasApplicableForecast {
-                return components.contains { $0.impact == .noMatchUnknownCoverage }
+                return components.contains { $0.impact == .noMatchUnknownApplicability }
                     ? "Impact unknown" : "Overall forecast unavailable"
             }
             return overall.detailClassification
@@ -157,14 +164,14 @@ struct WinterImpactsPresentation: Sendable {
         var detailExplanation: LocalizedStringResource? {
             if hasConflictingNoImpact {
                 if hasPeriodAlignedNoImpactConflict {
-                    return "Overall shows no local impact. Individual component forecasts indicate possible impacts."
+                    return "Overall indicates No Impact for this window. Individual component forecasts indicate possible impacts."
                 }
-                return "Overall shows no local impact for a different forecast window. Individual component forecasts indicate possible impacts."
+                return "Overall indicates No Impact for a different forecast window. Individual component forecasts indicate possible impacts."
             }
             if hasComponentOnlyRelevance {
                 switch overall.impact {
-                case .noMatchUnknownCoverage:
-                    return "Individual winter hazards are forecast. Overall coverage is unverified."
+                case .noMatchUnknownApplicability:
+                    return "Individual winter hazards are forecast. Overall forecast applicability is uncertain at this location."
                 case .expired:
                     return "Individual winter hazards are forecast. The Overall forecast period ended."
                 default:
@@ -176,16 +183,12 @@ struct WinterImpactsPresentation: Sendable {
                     ? "The Overall forecast period ended. Component forecasts are still available."
                     : "Component forecasts are available."
             }
-            switch overall.impact {
-            case .noMatchUnknownCoverage: return "Overall coverage is unverified for this location."
-            case .confirmedNoImpact: return "The Overall forecast indicates no winter impacts at this location."
-            default: return overall.meaning
-            }
+            return overall.sourceInterpretation ?? overall.meaning
         }
 
         var detailOverallWindow: DateInterval? {
             switch overall.impact {
-            case .match, .confirmedNoImpact, .noMatchUnknownCoverage, .expired: overall.sourceInterval
+            case .match, .noImpact, .noMatchUnknownApplicability, .expired: overall.sourceInterval
             case .disabled, .offLocation, .unavailable: nil
             }
         }
@@ -584,8 +587,8 @@ private extension WinterImpactsPresentation.Product {
         case _ where validity == .neverAccepted: impact = .unavailable
         case .unavailable: impact = .unavailable
         case .match(let severity): impact = .match(severity)
-        case .noMatchUnknownCoverage: impact = .noMatchUnknownCoverage
-        case .confirmedNoImpact: impact = .confirmedNoImpact
+        case .noMatchUnknownApplicability: impact = .noMatchUnknownApplicability
+        case .noImpact: impact = .noImpact
         }
     }
 }

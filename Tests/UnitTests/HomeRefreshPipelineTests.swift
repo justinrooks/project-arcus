@@ -185,7 +185,7 @@ struct HomeRefreshPipelineTests {
         let moved = try #require(try await wssi.assessment(at: time))
         #expect(moved.location == .init(point: .init(new.snapshot.coordinates), h3Cell: new.h3Cell,
                                        observedAt: new.snapshot.timestamp))
-        #expect(moved.periods[0].assessment.impact == .noMatchUnknownCoverage)
+        #expect(moved.periods[0].assessment.impact == .noMatchUnknownApplicability)
 
         session.accuracyAuthorization = .reducedAccuracy
         #expect(session.acceptedCurrentPoint(at: clock.now) == nil)
