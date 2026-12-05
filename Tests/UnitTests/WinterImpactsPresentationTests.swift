@@ -257,10 +257,12 @@ struct WinterImpactsPresentationTests {
     }
 
     @Test func outlookDisambiguatesCoincidentDatesAndKeepsSourceDay() {
-        let snapshot = project([period(1, .overallImpact, .match(.minor)),
-                                period(2, .overallImpact, .match(.major), startsAfter: 3600)], at: start)
-        let labels = snapshot.outlookLabels(at: start, timeZone: .gmt)
-        #expect(labels == [1: "Today · Day 1", 2: "Today · Day 2", 3: "Day 3"])
+        let snapshot = project([period(1, .overallImpact, .match(.minor), startsAfter: 3600),
+                                period(2, .overallImpact, .match(.major))], at: start)
+        let outlook = snapshot.outlook(at: start, timeZone: .gmt)
+        #expect(outlook.map(\.day.number) == [2, 1])
+        #expect(outlook.map(\.label) == ["Today · Day 2", "Today · Day 1"])
+        #expect(snapshot.days.map(\.number) == [1, 2, 3])
         #expect(WSSISeverity.allCases.map(\.impactColorFamily) == [.blueGray, .yellow, .orange, .red, .purple])
     }
 
@@ -283,7 +285,91 @@ struct WinterImpactsPresentationTests {
         #expect(day.overall.revision == overall.assessment.revision)
         #expect(day.overall.sourceInterval == DateInterval(start: start + overallStart, duration: 3600))
         #expect(snapshot.days[1].railProduct == nil)
-        #expect(snapshot.outlookLabels(at: start, timeZone: .gmt) == [1: "Tomorrow", 2: "Yesterday", 3: "Day 3"])
+        let outlook = snapshot.outlook(at: start, timeZone: .gmt)
+        #expect(outlook.map(\.day.number) == [1])
+        #expect(outlook.map(\.label) == ["Tomorrow"])
+        #expect(snapshot.days[1].overall.sourceInterval == provenanceOnly.assessment.revision.map {
+            DateInterval(start: $0.validFrom, end: $0.validTo)
+        })
+    }
+
+    @Test func outlookUsesPredominantLocalDayAndExclusiveMidnight() throws {
+        let formatter = ISO8601DateFormatter()
+        let denver = try #require(TimeZone(identifier: "America/Denver"))
+        let evening = try #require(formatter.date(from: "2026-03-08T04:00:00Z"))
+        let midnight = evening + 3 * 3600
+        let tomorrow = midnight + 23 * 3600 // Spring-forward day in Denver.
+        let now = evening - 3600
+
+        func label(_ end: Date, at time: Date, in zone: TimeZone?) -> String {
+            WinterImpactsPresentation.ForecastWindow(interval: .init(start: evening, end: end))
+                .outlookLabel(at: time, timeZone: zone)
+        }
+        #expect(label(tomorrow, at: now, in: denver) == "Tomorrow")
+        #expect(label(tomorrow, at: now, in: .gmt) == "Today")
+        #expect(label(midnight, at: now, in: denver) == "Today")
+        #expect(label(midnight + 3 * 3600, at: now, in: denver) == "Today")
+        #expect(label(midnight + 3 * 3600 + 1, at: now, in: denver) == "Tomorrow")
+        #expect(label(tomorrow, at: midnight, in: denver) == "Today")
+        let absolute = label(tomorrow, at: now, in: nil)
+        #expect(absolute.contains("GMT") || absolute.contains("UTC"))
+    }
+
+    @Test func outlookDistinguishesUnknownOverallFromConfirmedNoImpact() {
+        let snapshot = project([
+            period(1, .overallImpact, .noMatchUnknownCoverage),
+            period(2, .overallImpact, .confirmedNoImpact)
+        ], at: start)
+        #expect(snapshot.outlook(at: start, timeZone: .gmt).map { String(localized: $0.day.detailHeadline) }
+            == ["Impact unknown", "No Winter Impacts Expected"])
+    }
+
+    @Test func outlookKeepsUnknownComponentAfterOverallExpires() throws {
+        let snapshot = project([
+            period(1, .overallImpact, .match(.major), startsAfter: -3600),
+            period(1, .blowingSnow, .noMatchUnknownCoverage)
+        ], at: start)
+        let period = try #require(snapshot.outlook(at: start, timeZone: .gmt).first)
+        #expect(period.label == "Today")
+        #expect(period.day.overall.impact == .expired)
+        #expect(period.day.detailOverallWindow?.end == start)
+        #expect(period.day.detailTimingProduct?.product == .blowingSnow)
+        #expect(String(localized: period.day.detailOutlookClassification) == "Impact unknown")
+        #expect(String(localized: period.day.detailHeadline) == "Overall Forecast Unavailable")
+    }
+
+    @Test func outlookSelectionFollowsWindowThroughRenumberingAndOverlap() throws {
+        func outlook(_ periods: [WSSIAcceptedAssessment.Period]) -> [WinterImpactsPresentation.OutlookPeriod] {
+            project(periods, at: start).outlook(at: start, timeZone: .gmt)
+        }
+        let earlier = period(1, .overallImpact, .match(.minor))
+        let selected = period(3, .overallImpact, .match(.major), startsAfter: 7200)
+        let before = outlook([selected, earlier])
+        let previous = try #require(WinterImpactsPresentation.selectedOutlookPeriod(
+            in: before, initialDay: 3, previous: nil, at: start
+        )?.identity)
+        #expect(before.map(\.day.number) == [1, 3])
+        #expect(previous.sourceDay == 3)
+
+        let exact = period(2, .overallImpact, .match(.major), startsAfter: 7200, revisionNumber: 2)
+        let shifted = period(2, .overallImpact, .match(.major), startsAfter: 7500, revisionNumber: 2)
+        let abutting = period(3, .overallImpact, .match(.major), startsAfter: 10_800, revisionNumber: 2)
+        for replacement in [exact, shifted] {
+            #expect(WinterImpactsPresentation.selectedOutlookPeriod(
+                in: outlook([abutting, replacement, earlier]), initialDay: 3, previous: previous, at: start
+            )?.day.number == 2)
+        }
+        let weakOverlap = period(3, .overallImpact, .match(.minor), startsAfter: 10_000)
+        #expect(WinterImpactsPresentation.selectedOutlookPeriod(
+            in: outlook([weakOverlap, shifted, earlier]), initialDay: 3, previous: previous, at: start
+        )?.day.number == 2)
+        let tiedOverlap = period(3, .overallImpact, .match(.minor), startsAfter: 6900)
+        #expect(WinterImpactsPresentation.selectedOutlookPeriod(
+            in: outlook([tiedOverlap, shifted, earlier]), initialDay: 3, previous: previous, at: start
+        )?.day.number == 1)
+        #expect(WinterImpactsPresentation.selectedOutlookPeriod(
+            in: outlook([abutting, earlier]), initialDay: 3, previous: previous, at: start
+        )?.day.number == 1)
     }
 
     @Test func detailUsesIndependentComponentWindowsAndOfficialOverall() throws {
@@ -328,7 +414,15 @@ struct WinterImpactsPresentationTests {
         #expect(future.days[1].overall.revision == day2.assessment.revision)
         #expect(future.days[1].overall.sourceStatus == .unavailable)
 
+        let originalOutlook = future.outlook(at: start, timeZone: .gmt)
         let rolled = project(periods, at: interval.start, refreshStatus: failure)
+        let rolledOutlook = rolled.outlook(at: interval.start, timeZone: .gmt)
+        #expect(rolledOutlook.map(\.day.number) == [2])
+        for priorSelection in originalOutlook {
+            #expect(WinterImpactsPresentation.selectedOutlookPeriod(
+                in: rolledOutlook, initialDay: 1, previous: priorSelection.identity, at: interval.start
+            )?.day.number == 2)
+        }
         #expect(rolled.days[0].overall.impact == .expired)
         #expect(rolled.days[1].overall.validity == .valid)
         #expect(rolled.heroDay?.number == 2)
@@ -336,6 +430,8 @@ struct WinterImpactsPresentationTests {
 
         let expired = project(periods, at: interval.end)
         #expect(expired.heroDay == nil)
+        #expect(expired.outlook(at: interval.end, timeZone: .gmt).isEmpty)
+        #expect(String(localized: expired.outlookUnavailableTitle) == "Forecast periods ended")
         #expect(String(localized: expired.days[1].detailHeadline) == "Forecast period ended")
         #expect(expired.days[1].detailOverallWindow == interval)
         #expect(expired.morningDay == nil)
@@ -366,6 +462,17 @@ struct WinterImpactsPresentationTests {
         let offLocation = WinterImpactsPresentation(accepted: accepted, currentLocation: moved, enabled: true, at: start)
         let noLocation = WinterImpactsPresentation(accepted: accepted, currentLocation: nil, enabled: true, at: start)
         let noCache = WinterImpactsPresentation(accepted: nil, currentLocation: moved, enabled: true, at: start)
+        for (presentation, title) in [
+            (disabled, "Winter Impacts is off"), (offLocation, "Unavailable for this location"),
+            (noLocation, "Unavailable for this location"), (noCache, "Forecast unavailable")
+        ] {
+            let outlook = presentation.outlook(at: start, timeZone: .gmt)
+            #expect(outlook.isEmpty)
+            #expect(String(localized: presentation.outlookUnavailableTitle) == title)
+            #expect(WinterImpactsPresentation.selectedOutlookPeriod(
+                in: outlook, initialDay: 1, previous: nil, at: start
+            ) == nil)
+        }
         #expect(disabled.days[0].overall.impact == .disabled)
         #expect(offLocation.days[0].overall.impact == .offLocation)
         #expect(noLocation.days[0].overall.impact == .offLocation)
