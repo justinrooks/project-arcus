@@ -4056,6 +4056,73 @@ struct HomeRefreshPipelineTests {
         #expect(terminal?.risk == nil)
     }
 
+    @Test("foreground retained Fire commits while the admitted hot-alert response is suspended")
+    func foregroundFireCommitsDuringHotAlertResponse() async throws {
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("hot-alert-overlap.store")
+        let container = try openFireAssessmentDiskStore(at: url)
+        let now = Date()
+        _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+            data: makeFireData(issue: spcTimestamp(now - 3600), valid: spcTimestamp(now - 3600),
+                               expire: spcTimestamp(now + 3600)),
+            transport: .live, now: Date.init
+        )
+        let point = makeContext(latitude: 39.5, longitude: -104.5, timestamp: now.timeIntervalSince1970 - 2)
+        let location = FakeLocationSession(currentContext: point, preparedContext: point)
+        location.fireObservationAuthority = LocationObservationAuthority(point.snapshot)
+        let gate = AsyncGate()
+        let warning = Self.fireOverlapWarning(at: now)
+        let alerts = FakeAlertProvider(activeAlerts: [warning], syncGate: gate)
+        let spc = FakeSpcProvider()
+        let store = HomeProjectionStore(modelContainer: container)
+        let coordinator = HomeIngestionCoordinator(executor: HomeIngestionExecutor(environment: .init(
+            logger: .appHomeRefresh, spcSync: spc, arcusAlertSync: alerts,
+            weatherClient: FakeWeatherClient(result: .failure), locationSession: location,
+            snapshotStore: HomeSnapshotStore(spcRisk: spc, spcOutlook: spc, arcusAlerts: alerts, arcusMesos: spc),
+            projectionStore: store, widgetSnapshotRefresher: nil, fireRiskRepo: FireRiskRepo(modelContainer: container)
+        )))
+        let hot = Task { try await coordinator.enqueueAndWait(.sessionTick) }
+        let admitted = await waitUntil { await gate.isWaiting() }
+        let fire = Task { try await coordinator.enqueueAndWait(
+            .init(trigger: .foregroundFireObservation, fireObservation: point.snapshot)
+        ) }
+        let committedBeforeRelease = await waitUntil {
+            (try? await store.currentFireProjection(for: point.snapshot))?.risk == .critical
+        }
+        let diskFireBeforeRelease = Result {
+            let reopened = try ModelContext(openFireAssessmentDiskStore(at: url))
+            let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: reopened)
+            let projection = try reopened.fetch(FetchDescriptor<HomeFireProjection>()).first?.record
+            return HomeVisibleRevision.Fire.current(projection, point: point.snapshot, source: source, at: .now)
+        }
+        let requestsBeforeRelease = await spc.syncMapProductsCount()
+        await gate.open()
+        let snapshot = try await hot.value
+        _ = try await fire.value
+
+        #expect(admitted)
+        #expect(committedBeforeRelease)
+        #expect(requestsBeforeRelease == 0)
+        #expect(await spc.syncMapProductsCount() == 0)
+        #expect(await alerts.syncCount() == 1)
+        #expect(snapshot.alerts.map(\.id) == [warning.id])
+        let regional = try #require(await store.projection(for: point))
+        let currentFire = try #require(await store.currentFireProjection(for: point.snapshot))
+        #expect(try diskFireBeforeRelease.get() == .point(currentFire))
+        #expect(regional.activeAlerts.map(\.id) == [warning.id])
+        let primary = SummaryAwarenessPrimaryState.resolve(
+            stormRisk: nil, severeRisk: nil, fireRisk: currentFire.risk, alerts: regional.activeAlerts,
+            todayContentState: .current, isStormRiskResolving: false, isSevereRiskResolving: false,
+            isFireRiskResolving: false, isOffline: false
+        )
+        guard case .alert(let title, _, _, _) = primary else {
+            Issue.record("Expected the accepted warning to take precedence over critical Fire Risk")
+            return
+        }
+        #expect(title == warning.title)
+    }
+
     @Test("foreground Fire keeps its execution opportunity beside expired background work", arguments: [false, true])
     func foregroundFireSurvivesPendingBackgroundDeadline(foregroundFirst: Bool) async throws {
         let container = try fireAssessmentContainer()
@@ -4063,13 +4130,14 @@ struct HomeRefreshPipelineTests {
         _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
             data: makeFireData(), transport: .live, now: Date.init
         )
-        let point = makeContext(latitude: 39.5, longitude: -104.5)
+        let point = makeContext(latitude: 39.5, longitude: -104.5, timestamp: Date().timeIntervalSince1970 - 2)
         let location = FakeLocationSession(currentContext: point, preparedContext: point)
         let spc = FakeSpcProvider()
         let gate = AsyncGate()
+        let store = HomeProjectionStore(modelContainer: container)
         let coordinator = fireAssessmentCoordinator(
             container: container, repo: repo, location: location, spc: spc,
-            snapshotStore: FailingHomeSnapshotReader(gate: gate)
+            snapshotStore: FailingHomeSnapshotReader(gate: gate), projectionStore: store
         )
         let recorder = FireDeliveryRecorder()
         let background = BackgroundRefreshExecutionContext(budget: .standard(start: .now))
@@ -4088,23 +4156,37 @@ struct HomeRefreshPipelineTests {
             }
             func queueForeground() -> Task<HomeSnapshot, Error> {
                 Task {
-                    try await coordinator.enqueueAndWait(
-                        .init(trigger: .foregroundFireObservation, fireObservation: point.snapshot)
-                    )
+                    try await BackgroundRefreshExecutionContext.$current.withValue(background) {
+                        try await coordinator.enqueueAndWait(
+                            .init(trigger: .foregroundFireObservation, fireObservation: point.snapshot)
+                        )
+                    }
                 }
             }
 
-            let first = foregroundFirst ? queueForeground() : queueBackground()
-            let firstQueued = await waitUntil { await coordinator.testWaiterCountForWaiterCharacterization() == 2 }
-            #expect(firstQueued)
-            let second = foregroundFirst ? queueBackground() : queueForeground()
-            let secondQueued = await waitUntil { await coordinator.testWaiterCountForWaiterCharacterization() == 3 }
-            #expect(secondQueued)
-            await background.deadlineState.markExceeded()
+            func foregroundCommitted() async -> Bool {
+                await waitUntil {
+                    (try? await store.currentFireProjection(for: point.snapshot))?.risk == .critical
+                }
+            }
+
+            let foreground: Task<HomeSnapshot, Error>
+            let bounded: Task<HomeSnapshot, Error>
+            if foregroundFirst {
+                foreground = queueForeground()
+                #expect(await foregroundCommitted())
+                bounded = queueBackground()
+                #expect(await waitUntil { await coordinator.testPendingPlanForWaiterCharacterization() != nil })
+                await background.deadlineState.markExceeded()
+            } else {
+                bounded = queueBackground()
+                #expect(await waitUntil { await coordinator.testPendingPlanForWaiterCharacterization() != nil })
+                await background.deadlineState.markExceeded()
+                foreground = queueForeground()
+                #expect(await foregroundCommitted())
+            }
             await gate.open()
 
-            let foreground = foregroundFirst ? first : second
-            let bounded = foregroundFirst ? second : first
             await #expect(throws: TestFailure.failedRead) { _ = try await active.value }
             await #expect(throws: CancellationError.self) { _ = try await bounded.value }
             do {
@@ -4117,17 +4199,173 @@ struct HomeRefreshPipelineTests {
         #expect(await spc.syncMapProductsCount() == 0)
     }
 
+    private static func fireOverlapWarning(at now: Date) -> AlertDTO {
+        AlertDTO(
+            id: "fire-overlap-warning", messageId: nil, title: "Tornado Warning", headline: "Tornado Warning",
+            issued: now - 120, expires: now + 3600, ends: now + 3600, messageType: "Alert", sender: nil,
+            severity: "Severe", urgency: "Immediate", certainty: "Observed", description: "",
+            instruction: nil, response: nil, areaSummary: "", tornadoDetection: nil,
+            tornadoDamageThreat: nil, maxWindGust: nil, maxHailSize: nil, windThreat: nil,
+            hailThreat: nil, thunderstormDamageThreat: nil, flashFloodDetection: nil, flashFloodDamageThreat: nil
+        )
+    }
+
+    @Test("overlapping ordinary and local Fire preserve the newer committed point and derived files",
+          arguments: [false, true])
+    func foregroundFireWinsOverDelayedOrdinaryAssessment(atPublication: Bool) async throws {
+        let container = try fireAssessmentContainer()
+        let maps = SpcMapBatchPersistenceRepo(modelContainer: container)
+        let store = HomeProjectionStore(modelContainer: container)
+        let repo = FireRiskRepo(modelContainer: container)
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let awareness = WeatherAwarenessSnapshotStore(directoryURL: directory)
+        let widgetFile = WidgetSnapshotStore(directoryURL: directory)
+        let widget = WidgetSnapshotRefreshCoordinator(store: widgetFile, reloadTimeline: { _ in })
+        await store.configureAwarenessSnapshots(awareness)
+
+        let now = Date()
+        let issue = spcTimestamp(now - 3600)
+        let expiry = spcTimestamp(now + 3600)
+        _ = try await maps.commitAcceptedFireBatch(
+            data: makeFireData(issue: issue, valid: issue, expire: expiry), transport: .live, now: { now - 20 }
+        )
+        let provider = LocationProvider(geocoder: FireFixtureGeocoder())
+        let firstPoint = CLLocationCoordinate2D(latitude: 39.51, longitude: -104.9999)
+        let secondPoint = CLLocationCoordinate2D(latitude: 39.51, longitude: -105.0001)
+        let cell = try SwiftyH3Hasher().h3Cell(for: firstPoint)
+        try #require(try SwiftyH3Hasher().h3Cell(for: secondPoint) == cell)
+        let first = makeContext(latitude: firstPoint.latitude, longitude: firstPoint.longitude, h3Cell: cell,
+                                timestamp: now.timeIntervalSince1970 - 10)
+        let second = makeContext(latitude: secondPoint.latitude, longitude: secondPoint.longitude, h3Cell: cell,
+                                 timestamp: now.timeIntervalSince1970 - 5)
+        func accept(_ point: LocationSnapshot) async -> Bool {
+            await provider.send(update: .init(
+                coordinates: point.coordinates, timestamp: point.timestamp, accuracy: point.accuracy, forceAcceptance: true
+            )) == .accepted
+        }
+
+        try #require(await accept(first.snapshot))
+        let location = FakeLocationSession(currentContext: first, preparedContext: first)
+        location.fireObservationAuthority = provider.observationAuthority
+        let resumedOrdinaryGate = AsyncGate()
+        let spc = FakeSpcProvider(convectiveOutlookGate: resumedOrdinaryGate)
+        let warning = Self.fireOverlapWarning(at: now)
+        let alerts = FakeAlertProvider(activeAlerts: [warning])
+        let coordinator = HomeIngestionCoordinator(executor: HomeIngestionExecutor(environment: .init(
+            logger: .appHomeRefresh, spcSync: spc, arcusAlertSync: alerts,
+            weatherClient: FakeWeatherClient(result: .failure), locationSession: location,
+            snapshotStore: HomeSnapshotStore(spcRisk: spc, spcOutlook: spc, arcusAlerts: alerts, arcusMesos: spc),
+            projectionStore: store, widgetSnapshotRefresher: widget, fireRiskRepo: repo
+        )))
+        let gate = AsyncGate()
+        if atPublication {
+            await store.setAwarenessPublicationCheckpointForTesting { _ in await gate.wait() }
+        }
+        let ordinary = Task {
+            try await HomeFireAssessmentDelivery.$observer.withValue({ _ in
+                if !atPublication { await gate.wait() }
+            }) {
+                try await coordinator.enqueueAndWait(.foregroundLocationChange, locationContext: first)
+            }
+        }
+        let suspended = await waitUntil { await gate.isWaiting() }
+        await store.setAwarenessPublicationCheckpointForTesting(nil)
+
+        // Release the older run on every failure path.
+        let winner: Result<(HomeFireProjectionRecord, WeatherAwarenessResult, WidgetSnapshot), Error>
+        do {
+            try #require(suspended)
+            let previous = try await store.currentFireProjection(for: first.snapshot)
+            #expect(previous?.risk == (atPublication ? .critical : nil))
+            try #require(await accept(second.snapshot))
+            location.latestFireObservation = second.snapshot
+            if atPublication {
+                let replacement = spcTimestamp(now - 1800)
+                _ = try await maps.commitAcceptedFireBatch(
+                    data: makeNoAreaData(issue: replacement, valid: replacement, expire: expiry),
+                    transport: .live, now: { now - 1 }
+                )
+                await store.publishFireSourceReplacement(widgetRefresher: widget)
+            }
+            let local = Task { try await coordinator.enqueueAndWait(
+                .init(trigger: .foregroundFireObservation, fireObservation: second.snapshot)
+            ) }
+            let publishedWhileSuspended = await waitUntil {
+                guard case .snapshot(let saved) = widgetFile.load() else { return false }
+                return saved.fireSource?.observedAt == second.snapshot.timestamp
+            }
+            if !publishedWhileSuspended { local.cancel() }
+            _ = await local.result
+            try #require(publishedWhileSuspended)
+            let committed = try #require(await store.currentFireProjection(for: second.snapshot))
+            let localAwareness = await awareness.read(now: .now)
+            guard case .assessment(let assessment) = localAwareness,
+                  case .snapshot(let saved) = widgetFile.load() else {
+                throw TestFailure.failedRead
+            }
+            #expect(assessment.fireSource?.observedAt == second.snapshot.timestamp)
+            #expect(assessment.fireSource?.revision == committed.revision)
+            #expect(assessment.fireSource == saved.fireSource)
+            winner = .success((committed, localAwareness, saved))
+        } catch {
+            winner = .failure(error)
+        }
+        await gate.open()
+        // The ordinary run has returned from the older Fire commit and attempted any associated
+        // file writes. It cannot yet reassess or publish from its later core transaction.
+        let resumed = await waitUntil { await resumedOrdinaryGate.isWaiting() }
+        let resumedAwareness = await awareness.read(now: .now)
+        let resumedWidget = widgetFile.load()
+        await resumedOrdinaryGate.open()
+        let result = try await ordinary.value
+        let (committed, localAwareness, localWidget) = try winner.get()
+
+        #expect(resumed)
+        #expect(resumedAwareness == localAwareness)
+        guard case .snapshot(let afterResume) = resumedWidget else {
+            Issue.record("Expected the local Fire widget to remain published while ordinary ingestion resumes")
+            return
+        }
+        #expect(afterResume.fireSource == localWidget.fireSource)
+        #expect(afterResume.fireRisk == localWidget.fireRisk)
+        #expect(afterResume.selectedAlert == localWidget.selectedAlert)
+        #expect(committed.risk == .clear)
+        #expect(committed.observation.hasSameObservation(as: second.snapshot))
+        #expect(try await store.currentFireProjection(for: second.snapshot) == committed)
+        #expect(try await store.currentFireProjection(for: first.snapshot) == nil)
+        let source = try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container))
+        #expect(committed.revision == source?.id)
+        #expect(result.alerts.map(\.id) == [warning.id])
+        #expect(result.riskProfileChange == nil)
+        #expect(await spc.syncMapProductsCount() == 0)
+        let savedAwareness = await awareness.read(now: .now)
+        guard case .assessment(let assessment) = savedAwareness, case .snapshot(let saved) = widgetFile.load() else {
+            Issue.record("Expected accepted awareness and widget files after both runs")
+            return
+        }
+        #expect(assessment.risks.fire == .clear)
+        #expect(assessment.events.map(\.id) == [warning.id])
+        #expect(saved.fireRisk?.severity == 0)
+        #expect(saved.selectedAlert?.title == warning.title)
+        #expect(assessment.fireSource == saved.fireSource)
+        #expect(saved.fireSource?.observedAt == second.snapshot.timestamp)
+        #expect(saved.fireSource?.revision == committed.revision)
+    }
+
+    private func openFireAssessmentDiskStore(at url: URL) throws -> ModelContainer {
+        let schema = Schema(versionedSchema: SkyAwarePersistenceSchema.self)
+        let configuration = ModelConfiguration(schema: schema, url: url)
+        return try ModelContainer(for: schema, migrationPlan: SkyAwarePersistenceMigrationPlan.self,
+                                  configurations: configuration)
+    }
+
     @Test("accepted Fire point changes use retained geometry before optional Home reads")
     func retainedFireAssessmentFollowsAcceptedMovement() async throws {
         let directory = try makeFeedStateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let schema = Schema(versionedSchema: SkyAwarePersistenceSchema.self)
-        let configuration = ModelConfiguration(schema: schema, url: directory.appendingPathComponent("movement.store"))
-        func reopen() throws -> ModelContainer {
-            try ModelContainer(for: schema, migrationPlan: SkyAwarePersistenceMigrationPlan.self,
-                               configurations: configuration)
-        }
-        let container = try reopen()
+        let url = directory.appendingPathComponent("movement.store")
+        let container = try openFireAssessmentDiskStore(at: url)
         let repo = FireRiskRepo(modelContainer: container)
         let feed = FeedStateStore(directoryURL: directory)
         let spc = makeSpcProviderForMapSyncTests(
@@ -4162,7 +4400,7 @@ struct HomeRefreshPipelineTests {
 
         func expectReopenedFire(at point: LocationContext) throws {
             // Read through a new container after the movement and exercise Today's cold presentation.
-            let reopened = try reopen()
+            let reopened = try openFireAssessmentDiskStore(at: url)
             let read = ModelContext(reopened)
             let source = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: read))
             let committed = try #require(try read.fetch(FetchDescriptor<HomeFireProjection>()).first?.record)
