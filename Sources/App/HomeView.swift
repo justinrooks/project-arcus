@@ -511,7 +511,7 @@ struct HomeView: View {
 
     private func summaryResolutionState(presentation: HomePresentationSnapshot) -> SummaryResolutionState {
         var state = refreshPipeline.resolutionState
-        state.isLocalFireAssessmentResolving = presentation.isFireAssessmentResolving
+        state.localFireAssessment = presentation.localFireAssessment
         return state
     }
 
@@ -519,17 +519,18 @@ struct HomeView: View {
         presentation: HomePresentationSnapshot,
         todayContentState: TodayContentState
     ) -> SummaryAwarenessPrimaryState {
-        SummaryAwarenessPrimaryState.resolve(
+        let resolutionState = summaryResolutionState(presentation: presentation)
+        return SummaryAwarenessPrimaryState.resolve(
             stormRisk: presentation.stormRisk,
             severeRisk: presentation.severeRisk,
             fireRisk: presentation.fireRisk,
             alerts: presentation.alerts,
             todayContentState: todayContentState,
-            isStormRiskResolving: refreshPipeline.resolutionState.isResolving(.stormRisk),
-            isSevereRiskResolving: refreshPipeline.resolutionState.isResolving(.severeRisk),
-            isFireRiskResolving: refreshPipeline.resolutionState.isResolving(.fireRisk),
+            isStormRiskResolving: resolutionState.isResolving(.stormRisk),
+            isSevereRiskResolving: resolutionState.isResolving(.severeRisk),
+            isFireRiskResolving: resolutionState.isFireRiskResolving,
             isOffline: runtimeConnectivityState.isOffline,
-            isLocalFireAssessmentResolving: presentation.isFireAssessmentResolving
+            isLocalFireAssessmentResolving: resolutionState.localFireAssessment == .pending
         )
     }
 

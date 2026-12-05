@@ -175,6 +175,8 @@ final class HomeRefreshPipeline {
                 if lane == .weather { state.activeSections.insert(.conditions) }
                 if lane == .slowProducts { state.activeSections.insert(.stormRisk) }
                 if lane == .hotAlerts { state.activeSections.insert(.alerts) }
+            case .fireProducts(let refreshKey):
+                if refreshKey == nil || refreshKey == currentKey { state.isFireProductResolving = true }
             case .outlook(let refreshKey):
                 if refreshKey == nil || refreshKey == currentKey { state.resolvingSections.insert(.outlook) }
             }

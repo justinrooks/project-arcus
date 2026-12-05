@@ -166,8 +166,9 @@ struct HomeVisibleRevisionTests {
         #expect(fire(first) == .resolving)
         let initialOffer = reassessment.begin(first)
         let initial = try #require(initialOffer)
+        let pending = fire(first)
         reassessment.finish(initial, projection: nil)
-        #expect(fire(first) == .point(nil))
+        #expect(fire(first) == .terminalUnavailable)
         let unavailable = fire(first)
         _ = reassessment.begin(nil)
         let retryOffer = reassessment.begin(first)
@@ -181,33 +182,34 @@ struct HomeVisibleRevisionTests {
         #expect(fire(next, foreground: false) == .point(nil))
         #expect(fire(nil) == .point(nil))
         reassessment.finish(replacement, projection: nil)
-        #expect(fire(next) == .point(nil))
-        _ = reassessment.begin(first)
+        #expect(fire(next) == .terminalUnavailable)
 
-        func panel(for fire: HomeVisibleRevision.Fire) -> PrimaryAwarenessPanel {
+        func panel(
+            for fire: HomeVisibleRevision.Fire, fireProductsResolving: Bool = false, offline: Bool = false
+        ) -> PrimaryAwarenessPanel {
             let presentation = HomeView.presentationSnapshot(
                 now: now, visibleRevision: nil, startupProjection: nil, currentContext: nil,
                 pipeline: HomeRefreshPipeline(), isUITestStaticMode: false, acceptedLocation: first, fire: fire
             )
             return PrimaryAwarenessPanel(
                 stormRisk: .allClear, severeRisk: .allClear, fireRisk: presentation.fireRisk,
-                alerts: [], todayContentState: .quietRefreshing,
-                resolutionState: .init(isLocalFireAssessmentResolving: presentation.isFireAssessmentResolving),
-                showsOfflineToken: true, onOpenMapLayer: { _ in }, onOpenAlerts: {}
+                alerts: [], todayContentState: .noCacheResolving,
+                resolutionState: .init(
+                    resolvingSections: [.conditions, .alerts, .fireRisk],
+                    localFireAssessment: presentation.localFireAssessment,
+                    isFireProductResolving: fireProductsResolving
+                ),
+                showsOfflineToken: offline, onOpenMapLayer: { _ in }, onOpenAlerts: {}
             )
         }
-        #expect(panel(for: fire(first)).fireValue == "Getting risk…")
+        #expect(panel(for: pending).fireValue == "Getting risk…")
+        #expect(panel(for: pending).primaryState.source == .loading)
         #expect(panel(for: unavailable).fireValue == "Unavailable")
-        func primary(assessing: Bool) -> SummaryAwarenessSource {
-            SummaryAwarenessPrimaryState.resolve(
-                stormRisk: .allClear, severeRisk: .allClear, fireRisk: nil, alerts: [],
-                todayContentState: .quietRefreshing, isStormRiskResolving: false,
-                isSevereRiskResolving: false, isFireRiskResolving: false, isOffline: true,
-                isLocalFireAssessmentResolving: assessing
-            ).source
-        }
-        #expect(primary(assessing: true) == .loading)
-        #expect(primary(assessing: false) == .unavailable)
+        #expect(panel(for: unavailable).primaryState.source == .unavailable)
+        #expect(panel(for: unavailable, fireProductsResolving: true).fireValue == "Getting risk…")
+        #expect(panel(for: unavailable, fireProductsResolving: true).primaryState.source == .loading)
+        #expect(panel(for: pending, offline: true).fireValue == "Getting risk…")
+        #expect(panel(for: unavailable, fireProductsResolving: true, offline: true).fireValue == "Unavailable")
     }
 
     @Test("repository observation promotes core only at an accepted core boundary")

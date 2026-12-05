@@ -31,9 +31,22 @@ extension SummarySection {
 }
 
 struct SummaryResolutionState: Equatable {
+    enum LocalFireAssessment {
+        case untracked
+        case pending
+        case terminalUnavailable
+    }
+
     var resolvingSections: Set<SummarySection> = []
     var activeSections: Set<SummarySection> = []
-    var isLocalFireAssessmentResolving = false
+    var localFireAssessment: LocalFireAssessment = .untracked
+    var isFireProductResolving = false
+
+    var isFireRiskResolving: Bool {
+        // Broad location preparation also marks Fire as resolving. Once the exact-point
+        // assessment settles, only product work can make the missing risk resolve again.
+        localFireAssessment == .terminalUnavailable ? isFireProductResolving : isResolving(.fireRisk)
+    }
 
     func isResolving(_ section: SummarySection) -> Bool {
         resolvingSections.contains(section)

@@ -14,7 +14,7 @@ extension HomeView {
         let severeRisk: SevereWeatherThreat?
         let fireRisk: FireRiskLevel?
         let previousFireRisk: FireRiskLevel?
-        let isFireAssessmentResolving: Bool
+        let localFireAssessment: SummaryResolutionState.LocalFireAssessment
         let hasAcceptedLocation: Bool
         let weather: SummaryWeather?
         let airQuality: AirQualityCurrentResponse?
@@ -120,18 +120,21 @@ extension HomeView {
             }
             self.stormRisk = visibleRevision?.stormRisk ?? (isUITestStaticMode ? pipelineStormRisk : nil)
             self.severeRisk = visibleRevision?.severeRisk ?? (isUITestStaticMode ? pipelineSevereRisk : nil)
-            self.isFireAssessmentResolving = fire == .resolving
             switch fire {
             case .legacy:
+                self.localFireAssessment = .untracked
                 self.fireRisk = visibleRevision?.fireRisk ?? (isUITestStaticMode ? pipelineFireRisk : nil)
                 self.previousFireRisk = nil
-            case .resolving:
+            case .resolving, .terminalUnavailable:
+                self.localFireAssessment = fire == .resolving ? .pending : .terminalUnavailable
                 self.fireRisk = nil
                 self.previousFireRisk = nil
             case .point(let assessment):
+                self.localFireAssessment = assessment.map { $0.risk == nil ? .terminalUnavailable : .untracked } ?? .untracked
                 self.fireRisk = assessment?.risk
                 self.previousFireRisk = nil
             case .historical(let assessment):
+                self.localFireAssessment = .untracked
                 self.fireRisk = nil
                 self.previousFireRisk = assessment.risk
             }

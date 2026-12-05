@@ -1107,6 +1107,7 @@ struct HomeRefreshPipelineTests {
         #expect(pipeline.resolutionState.isResolving(.stormRisk))
         #expect(pipeline.resolutionState.isResolving(.severeRisk))
         #expect(pipeline.resolutionState.isResolving(.fireRisk))
+        #expect(!pipeline.resolutionState.isFireProductResolving)
         #expect(pipeline.resolutionState.isResolving(.atmosphere))
         #expect(pipeline.resolutionState.isResolving(.alerts))
 
@@ -1128,6 +1129,7 @@ struct HomeRefreshPipelineTests {
             progressEvents: [
                 .started(.lane(.weather, refreshKey: context.refreshKey)),
                 .started(.lane(.slowProducts, refreshKey: context.refreshKey)),
+                .started(.fireProducts(refreshKey: context.refreshKey)),
             ]
         )
         let locationSession = FakeLocationSession(currentContext: context, preparedContext: context)
@@ -1152,6 +1154,7 @@ struct HomeRefreshPipelineTests {
             pipeline.resolutionState.isResolving(.outlook)
         }
         #expect(mappedSectionsResolving)
+        #expect(pipeline.resolutionState.isFireProductResolving)
         #expect(pipeline.resolutionState.isResolving(.alerts) == false)
         #expect(pipeline.resolutionState.activeSections == [.conditions, .stormRisk])
         locationSession.currentContext = makeContext(h3Cell: 222_222)
@@ -4016,6 +4019,43 @@ struct HomeRefreshPipelineTests {
         #expect(await spc.syncMapProductsCount() == 1)
     }
 
+    @Test("movement with terminal Fire evidence does not signal Fire work during convective fetch")
+    func convectiveOnlyRefreshDoesNotReportFireActivity() async throws {
+        let container = try fireAssessmentContainer()
+        let now = Date()
+        _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+            data: makeNoAreaData(issue: spcTimestamp(now - 3600), valid: spcTimestamp(now - 3600),
+                                 expire: spcTimestamp(now + 3600)),
+            transport: .live, now: { now }
+        )
+        let point = makeContext(latitude: 51, longitude: -104.5, timestamp: now.timeIntervalSince1970 - 2)
+        let location = FakeLocationSession(currentContext: point, preparedContext: point)
+        let gate = AsyncGate()
+        let store = HomeProjectionStore(modelContainer: container)
+        let coordinator = fireAssessmentCoordinator(
+            container: container, repo: FireRiskRepo(modelContainer: container), location: location,
+            spc: FakeSpcProvider(), snapshotStore: FailingHomeSnapshotReader(), projectionStore: store
+        )
+        let slowProducts = HomeIngestionProgressScope.lane(.slowProducts, refreshKey: point.refreshKey)
+        let run = Task {
+            try await coordinator.enqueueAndWait(
+                .init(trigger: .foregroundLocationChange, locationContext: point),
+                progress: { progress in
+                    let fireProducts = HomeIngestionProgressScope.fireProducts(refreshKey: point.refreshKey)
+                    #expect(!progress.activeScopes.contains(fireProducts))
+                    if progress.latestEvent == .started(slowProducts) { await gate.wait() }
+                }
+            )
+        }
+        let gated = await waitUntil { await gate.isWaiting() }
+        let terminal = try? await store.currentFireProjection(for: point.snapshot)
+        await gate.open()
+        await #expect(throws: TestFailure.failedRead) { _ = try await run.value }
+        #expect(gated)
+        #expect(terminal?.observation.hasSameObservation(as: point.snapshot) == true)
+        #expect(terminal?.risk == nil)
+    }
+
     @Test("foreground Fire keeps its execution opportunity beside expired background work", arguments: [false, true])
     func foregroundFireSurvivesPendingBackgroundDeadline(foregroundFirst: Bool) async throws {
         let container = try fireAssessmentContainer()
@@ -4939,7 +4979,7 @@ struct HomeRefreshPipelineTests {
         let expiry = first.snapshot.timestamp + LocationSession.foregroundMaximumAcceptedLocationAge
         #expect(present(at: expiry, cutoff: first.snapshot.timestamp) == .point(nil))
         #expect(present(at: now, cutoff: first.snapshot.timestamp,
-                        completed: .init(observation: next.snapshot, projection: nil)) == .point(nil))
+                        completed: .init(observation: next.snapshot, projection: nil)) == .terminalUnavailable)
         let updated = try #require(await store.currentFireProjection(for: next.snapshot))
         #expect(present(at: .now, cutoff: first.snapshot.timestamp,
                         completed: .init(observation: next.snapshot, projection: updated)) == .point(updated))

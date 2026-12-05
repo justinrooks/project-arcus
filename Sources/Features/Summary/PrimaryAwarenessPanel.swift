@@ -25,7 +25,7 @@ struct PrimaryAwarenessPanel: View {
     var winter: TodayWinterImpactsDisplay? = nil
     var previousFireRisk: FireRiskLevel? = nil
 
-    private var primaryState: SummaryAwarenessPrimaryState {
+    var primaryState: SummaryAwarenessPrimaryState {
         SummaryAwarenessPrimaryState.resolve(
             stormRisk: stormRisk,
             severeRisk: severeRisk,
@@ -34,11 +34,11 @@ struct PrimaryAwarenessPanel: View {
             todayContentState: todayContentState,
             isStormRiskResolving: resolutionState.isResolving(.stormRisk),
             isSevereRiskResolving: resolutionState.isResolving(.severeRisk),
-            isFireRiskResolving: resolutionState.isResolving(.fireRisk),
+            isFireRiskResolving: resolutionState.isFireRiskResolving,
             isOffline: showsOfflineToken,
             winter: winter?.projection,
             hasHistoricalFire: previousFireRisk != nil,
-            isLocalFireAssessmentResolving: resolutionState.isLocalFireAssessmentResolving
+            isLocalFireAssessmentResolving: resolutionState.localFireAssessment == .pending
         )
     }
 
@@ -214,11 +214,17 @@ struct PrimaryAwarenessPanel: View {
 
     private var fireResolving: Bool {
         guard fireRisk == nil, previousFireRisk == nil else { return false }
-        return resolutionState.isLocalFireAssessmentResolving || SummaryView.showsRiskResolvingPlaceholder(
-            hasRiskValue: false,
-            todayContentState: todayContentState,
-            showsOfflineToken: showsOfflineToken
-        )
+        switch resolutionState.localFireAssessment {
+        case .pending: return true
+        case .terminalUnavailable:
+            return !showsOfflineToken && todayContentState != .unavailable && resolutionState.isFireRiskResolving
+        case .untracked:
+            return SummaryView.showsRiskResolvingPlaceholder(
+                hasRiskValue: false,
+                todayContentState: todayContentState,
+                showsOfflineToken: showsOfflineToken
+            )
+        }
     }
 
     var stormCardValue: String {

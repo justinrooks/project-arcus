@@ -8,6 +8,7 @@ struct HomeVisibleRevision: Sendable, Equatable {
         case legacy
         case point(HomeFireProjectionRecord?)
         case resolving
+        case terminalUnavailable
         case historical(HomeFireProjectionRecord)
 
         struct Reassessment: Equatable {
@@ -49,7 +50,12 @@ struct HomeVisibleRevision: Sendable, Equatable {
         ) -> Self {
             guard let point else { return .point(nil) }
             let outcome = completed.flatMap { $0.observation.hasSameObservation(as: point) ? $0 : nil }
-            let unresolved: Self = isForegroundResolving ? .resolving : .point(nil)
+            let unresolved: Self
+            if isForegroundResolving {
+                unresolved = .resolving
+            } else {
+                unresolved = outcome == nil ? .point(nil) : .terminalUnavailable
+            }
             guard let source else { return unresolved }
             // The exact record can already be durable while the view's query is still observing the old row.
             if let committed, committed.applies(to: point, source: source, at: time) { return .point(committed) }
@@ -75,7 +81,7 @@ struct HomeVisibleRevision: Sendable, Equatable {
 
         @MainActor var observationExpiresAt: Date? {
             let record: HomeFireProjectionRecord? = switch self {
-            case .legacy, .resolving: nil
+            case .legacy, .resolving, .terminalUnavailable: nil
             case .point(let record): record
             case .historical(let record): record
             }
