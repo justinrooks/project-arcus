@@ -1,25 +1,22 @@
 import ArcusCore
 import SwiftUI
 
-/// Push from a Today entry with its selected source day and the owner's live accepted inputs.
+/// Push from a Today entry with the owner's live accepted inputs.
 struct WinterImpactsDetailView: View {
     private let inputs: TodayWinterImpactsInputs
     private let timeZone: TimeZone?
     @Environment(RuntimeConnectivityState.self) private var connectivity: RuntimeConnectivityState?
-    private let initialDay: Int
     @State private var selection: WinterImpactsPresentation.OutlookPeriod.Identity?
     @State private var selectionFeedback = 0
     @State private var clockChange = Date.distantPast
 
     init(
-        initialDay: Int,
         accepted: WSSIAcceptedAssessment?,
         currentLocation: WSSIAcceptedAssessment.Location?,
         enabled: Bool,
         timeZone: TimeZone? = nil
     ) {
         self.init(
-            initialDay: initialDay,
             inputs: .init(
                 accepted: .constant(accepted), refreshActive: .constant(false), locationAt: { _ in currentLocation },
                 locationExpiry: { nil }, isEnabled: { enabled }
@@ -28,8 +25,7 @@ struct WinterImpactsDetailView: View {
         )
     }
 
-    init(initialDay: Int, inputs: TodayWinterImpactsInputs, timeZone: TimeZone?) {
-        self.initialDay = initialDay
+    init(inputs: TodayWinterImpactsInputs, timeZone: TimeZone?) {
         self.inputs = inputs
         self.timeZone = timeZone
     }
@@ -49,7 +45,7 @@ struct WinterImpactsDetailView: View {
             let projection = inputs.projection(at: time)
             let periods = projection.outlook(at: time, timeZone: timeZone)
             let selected = WinterImpactsPresentation.selectedOutlookPeriod(
-                in: periods, initialDay: initialDay, previous: selection, at: time
+                in: periods, previous: selection, at: time
             )
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -594,8 +590,8 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
             .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
                 clockChange = .now
             }
-            .navigationDestination(item: $selectedDay) { day in
-                WinterImpactsDetailView(initialDay: day, inputs: inputs, timeZone: timeZone)
+            .navigationDestination(item: $selectedDay) { _ in
+                WinterImpactsDetailView(inputs: inputs, timeZone: timeZone)
             }
         } else {
             awareness(nil)
@@ -873,7 +869,7 @@ struct WinterImpactsDetailFixture: View {
                     NavigationLink("Open rollover forecast") {
                         if let liveAssessment {
                             WinterImpactsDetailView(
-                                initialDay: 1, accepted: liveAssessment, currentLocation: location,
+                                accepted: liveAssessment, currentLocation: location,
                                 enabled: true, timeZone: .gmt
                             )
                         } else {
@@ -894,7 +890,8 @@ struct WinterImpactsDetailFixture: View {
                     .task {
                         let periods = heroDay.map { day in
                             let now = Date.now
-                            return [
+                            let ongoing = day == 2 ? [period(1, .overallImpact, .confirmedNoImpact, now: now)] : []
+                            return ongoing + [
                                 period(day, .overallImpact, .match(day == 1 ? .moderate : .major), now: now),
                                 period(day, .snowAmount, .match(day == 1 ? .major : .minor), now: now),
                                 period(3, .overallImpact, .match(day == 1 ? .extreme : .moderate), now: now)
@@ -912,9 +909,9 @@ struct WinterImpactsDetailFixture: View {
                     period(3, .blowingSnow, .match(.major), expired: true, now: now)
                 ], refreshStatus: status)
                 NavigationStack {
-                    NavigationLink("Open Day 2") {
+                    NavigationLink("Open Winter Impacts") {
                         WinterImpactsDetailView(
-                            initialDay: 2, accepted: accepted, currentLocation: location, enabled: true, timeZone: .gmt
+                            accepted: accepted, currentLocation: location, enabled: true, timeZone: .gmt
                         )
                     }
                 }
