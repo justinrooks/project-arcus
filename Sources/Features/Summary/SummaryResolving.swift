@@ -33,6 +33,7 @@ extension SummarySection {
 struct SummaryResolutionState: Equatable {
     var resolvingSections: Set<SummarySection> = []
     var activeSections: Set<SummarySection> = []
+    var isLocalFireAssessmentResolving = false
 
     func isResolving(_ section: SummarySection) -> Bool {
         resolvingSections.contains(section)

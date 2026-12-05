@@ -148,6 +148,68 @@ struct HomeViewRefreshTriggerTests {
 struct HomeVisibleRevisionTests {
     private let key = "h3:1|county:COC001|forecast:COZ001|fire:COZ201"
 
+    @Test @MainActor func initialFirePendingIsScopedToTheEligibleObservation() throws {
+        let now = Date(timeIntervalSince1970: 1000)
+        let first = LocationSnapshot(
+            coordinates: .init(latitude: 39, longitude: -105), timestamp: now - 10, accuracy: 5, h3Cell: 1
+        )
+        let next = LocationSnapshot(
+            coordinates: .init(latitude: 39.00001, longitude: -105), timestamp: now, accuracy: 5, h3Cell: 1
+        )
+        var reassessment = HomeVisibleRevision.Fire.ForegroundReassessment()
+        func fire(_ point: LocationSnapshot?, foreground: Bool = true) -> HomeVisibleRevision.Fire {
+            .current(
+                nil, point: point, source: nil, at: now, completed: reassessment.completed,
+                isForegroundResolving: foreground && point.map(reassessment.isResolving) == true
+            )
+        }
+        #expect(fire(first) == .resolving)
+        let initialOffer = reassessment.begin(first)
+        let initial = try #require(initialOffer)
+        reassessment.finish(initial, projection: nil)
+        #expect(fire(first) == .point(nil))
+        let unavailable = fire(first)
+        _ = reassessment.begin(nil)
+        let retryOffer = reassessment.begin(first)
+        let retry = try #require(retryOffer)
+        reassessment.finish(initial, projection: nil)
+        #expect(fire(first) == .resolving)
+        let replacementOffer = reassessment.begin(next)
+        let replacement = try #require(replacementOffer)
+        reassessment.finish(retry, projection: nil)
+        #expect(fire(next) == .resolving)
+        #expect(fire(next, foreground: false) == .point(nil))
+        #expect(fire(nil) == .point(nil))
+        reassessment.finish(replacement, projection: nil)
+        #expect(fire(next) == .point(nil))
+        _ = reassessment.begin(first)
+
+        func panel(for fire: HomeVisibleRevision.Fire) -> PrimaryAwarenessPanel {
+            let presentation = HomeView.presentationSnapshot(
+                now: now, visibleRevision: nil, startupProjection: nil, currentContext: nil,
+                pipeline: HomeRefreshPipeline(), isUITestStaticMode: false, acceptedLocation: first, fire: fire
+            )
+            return PrimaryAwarenessPanel(
+                stormRisk: .allClear, severeRisk: .allClear, fireRisk: presentation.fireRisk,
+                alerts: [], todayContentState: .quietRefreshing,
+                resolutionState: .init(isLocalFireAssessmentResolving: presentation.isFireAssessmentResolving),
+                showsOfflineToken: true, onOpenMapLayer: { _ in }, onOpenAlerts: {}
+            )
+        }
+        #expect(panel(for: fire(first)).fireValue == "Getting risk…")
+        #expect(panel(for: unavailable).fireValue == "Unavailable")
+        func primary(assessing: Bool) -> SummaryAwarenessSource {
+            SummaryAwarenessPrimaryState.resolve(
+                stormRisk: .allClear, severeRisk: .allClear, fireRisk: nil, alerts: [],
+                todayContentState: .quietRefreshing, isStormRiskResolving: false,
+                isSevereRiskResolving: false, isFireRiskResolving: false, isOffline: true,
+                isLocalFireAssessmentResolving: assessing
+            ).source
+        }
+        #expect(primary(assessing: true) == .loading)
+        #expect(primary(assessing: false) == .unavailable)
+    }
+
     @Test("repository observation promotes core only at an accepted core boundary")
     func observedRevisionPromotesAtomically() {
         let old = record(at: 100, stormRisk: .slight)

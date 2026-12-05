@@ -7,6 +7,7 @@ struct HomeVisibleRevision: Sendable, Equatable {
     enum Fire: Sendable, Equatable {
         case legacy
         case point(HomeFireProjectionRecord?)
+        case resolving
         case historical(HomeFireProjectionRecord)
 
         struct Reassessment: Equatable {
@@ -14,12 +15,42 @@ struct HomeVisibleRevision: Sendable, Equatable {
             let projection: HomeFireProjectionRecord?
         }
 
+        struct ForegroundReassessment {
+            struct Offer {
+                let id = UUID()
+                let observation: LocationSnapshot
+            }
+
+            private(set) var pending: Offer?
+            private(set) var completed: Reassessment?
+
+            mutating func begin(_ observation: LocationSnapshot?) -> Offer? {
+                pending = observation.map { Offer(observation: $0) }
+                return pending
+            }
+
+            mutating func finish(_ offer: Offer, projection: HomeFireProjectionRecord?) {
+                guard pending?.id == offer.id else { return }
+                pending = nil
+                completed = .init(observation: offer.observation, projection: projection)
+            }
+
+            func isResolving(_ point: LocationSnapshot) -> Bool {
+                if pending?.observation.hasSameObservation(as: point) == true { return true }
+                // The eligible point can reach Home before SwiftUI delivers the offer callback.
+                return completed?.observation.hasSameObservation(as: point) != true
+            }
+        }
+
         @MainActor static func current(
             _ committed: HomeFireProjectionRecord?, point: LocationSnapshot?, source: SPCAcceptedFire?, at time: Date,
-            stationarySince: Date? = nil, historicalCutoff: Date? = nil, completed: Reassessment? = nil
+            stationarySince: Date? = nil, historicalCutoff: Date? = nil, completed: Reassessment? = nil,
+            isForegroundResolving: Bool = false
         ) -> Self {
-            guard let point, let source else { return .point(nil) }
+            guard let point else { return .point(nil) }
             let outcome = completed.flatMap { $0.observation.hasSameObservation(as: point) ? $0 : nil }
+            let unresolved: Self = isForegroundResolving ? .resolving : .point(nil)
+            guard let source else { return unresolved }
             // The exact record can already be durable while the view's query is still observing the old row.
             if let committed, committed.applies(to: point, source: source, at: time) { return .point(committed) }
             if let observed = outcome?.projection, observed.applies(to: point, source: source, at: time) {
@@ -28,7 +59,7 @@ struct HomeVisibleRevision: Sendable, Equatable {
 
             guard let committed, committed.observation.timestamp < point.timestamp,
                   time < committed.observation.timestamp + LocationSession.foregroundMaximumAcceptedLocationAge,
-                  source.id == committed.revision, source.isEffective(at: time) else { return .point(nil) }
+                  source.id == committed.revision, source.isEffective(at: time) else { return unresolved }
             if let stationarySince, stationarySince <= committed.observation.timestamp,
                committed.observation.hasSamePoint(as: point) {
                 return .point(committed)
@@ -39,12 +70,12 @@ struct HomeVisibleRevision: Sendable, Equatable {
                committed.observation.h3Cell == point.h3Cell {
                 return .historical(committed)
             }
-            return .point(nil)
+            return unresolved
         }
 
         @MainActor var observationExpiresAt: Date? {
             let record: HomeFireProjectionRecord? = switch self {
-            case .legacy: nil
+            case .legacy, .resolving: nil
             case .point(let record): record
             case .historical(let record): record
             }

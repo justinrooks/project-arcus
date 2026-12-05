@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import SkyAware
 
@@ -7,6 +8,69 @@ struct WinterImpactsPresentationTests {
     private let location = WSSIAcceptedAssessment.Location(
         point: .init(latitude: 39, longitude: -105), h3Cell: 1, observedAt: .distantPast
     )
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func winterOutlookShowsOnlyAnApplicablePendingAssessment() async {
+        let point = WSSIAcceptedAssessment.Location(point: location.point, h3Cell: location.h3Cell, observedAt: start)
+        let moved = WSSIAcceptedAssessment.Location(
+            point: .init(latitude: 39.00001, longitude: -105), h3Cell: point.h3Cell, observedAt: start + 1
+        )
+        let matching = WSSIAcceptedAssessment(
+            location: moved, periods: [period(1, .overallImpact, .match(.moderate))], refreshStatus: .notAttempted
+        )
+        var current: WSSIAcceptedAssessment.Location? = point
+        var accepted: WSSIAcceptedAssessment?
+        var read: TodayWinterImpactsInputs.AssessmentRead?
+        var enabled = true
+        let inputs = TodayWinterImpactsInputs(
+            accepted: .init(get: { accepted }, set: { accepted = $0 }),
+            refreshActive: .constant(false), locationAt: { _ in current },
+            locationExpiry: { nil }, isEnabled: { enabled },
+            assessmentRead: .init(get: { read }, set: { read = $0 })
+        )
+        let now = start + 1
+        func title() -> String {
+            String(localized: inputs.emptyOutlookTitle(inputs.projection(at: now), at: now))
+        }
+        #expect(title() == "Forecast unavailable")
+        let firstGate = SyncGate()
+        let first = Task {
+            await inputs.whileAssessing(point) {
+                await firstGate.suspend()
+                return nil
+            }
+        }
+        await firstGate.waitUntilSuspended()
+        #expect(title() == "Assessing winter impacts…")
+        #expect(inputs.projection(at: now).railDay(winterOwnsHero: false) == nil)
+        #expect(inputs.projection(at: now).heroDay == nil)
+        current = nil
+        #expect(title() == "Unavailable for this location")
+        current = moved
+        #expect(title() == "Forecast unavailable")
+
+        let nextGate = SyncGate()
+        let replacement = Task {
+            await inputs.whileAssessing(moved) {
+                await nextGate.suspend()
+                return matching
+            }
+        }
+        await nextGate.waitUntilSuspended()
+        await firstGate.release()
+        _ = await first.value
+        #expect(title() == "Assessing winter impacts…")
+        enabled = false
+        #expect(title() == "Winter Impacts is off")
+        enabled = true
+        await nextGate.release()
+        accepted = await replacement.value
+        #expect(inputs.projection(at: now).railDay(winterOwnsHero: false) != nil)
+        #expect(title() != "Assessing winter impacts…")
+        accepted = nil
+        _ = await inputs.whileAssessing(moved) { nil }
+        #expect(title() == "Forecast unavailable")
+    }
 
     @Test(arguments: [1, 2, 3], WSSISeverity.allCases)
     func officialOverallThresholds(day: Int, severity: WSSISeverity) {

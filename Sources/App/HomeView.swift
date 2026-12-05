@@ -54,7 +54,7 @@ struct HomeView: View {
     @State private var locationReliabilityRailLastEligibilityReason: LocationReliabilitySummaryRailEligibilityReason?
     @State private var showsLocationReliabilitySheet: Bool = false
     @State private var fireExpiryTick: Date?
-    private let completedFireReassessment: HomeVisibleRevision.Fire.Reassessment?
+    private let fireReassessment: HomeVisibleRevision.Fire.ForegroundReassessment
     private var isUITestStaticMode: Bool {
         ProcessInfo.processInfo.environment["UI_TESTS_STATIC_HOME"] == "1"
     }
@@ -87,7 +87,8 @@ struct HomeView: View {
             fireProjections.count == 1 ? fireProjections.first?.record : nil,
             point: point, source: fireSource, at: now,
             stationarySince: selectedTab == .today ? locationSession.stationaryEvidenceStart(for: point) : nil,
-            historicalCutoff: historicalCutoff, completed: completedFireReassessment
+            historicalCutoff: historicalCutoff, completed: fireReassessment.completed,
+            isForegroundResolving: scenePhase == .active && point.map(fireReassessment.isResolving) == true
         )
         let placemarkDeadline = acceptedLocation?.previousPlacemarkWhileResolving?.observedAt
             .addingTimeInterval(LocationSession.foregroundMaximumAcceptedLocationAge)
@@ -334,9 +335,9 @@ struct HomeView: View {
         initialRefreshInFlight: Bool = false,
         initialStormSetupRefreshInFlight: Bool = false,
         initialStormSetupAttemptResult: HomeStormSetupRefreshResult? = nil,
-        completedFireReassessment: HomeVisibleRevision.Fire.Reassessment? = nil
+        fireReassessment: HomeVisibleRevision.Fire.ForegroundReassessment = .init()
     ) {
-        self.completedFireReassessment = completedFireReassessment
+        self.fireReassessment = fireReassessment
         _refreshPipeline = State(
             initialValue: HomeRefreshPipeline(
                 initialSnap: initialSnap,
@@ -386,7 +387,8 @@ struct HomeView: View {
         localAlertsDisplayState: LocalAlertsDisplayState,
         stormSetupProfileAnalysisResponse: AnvilAnalyzeProfileResponse?
     ) -> some View {
-        TodayTabView(
+        let resolutionState = summaryResolutionState(presentation: presentation)
+        return TodayTabView(
             snap: presentation.locationSnapshot,
             locationDisplayName: presentation.locationDisplayName,
             stormSetup: presentation.stormSetup,
@@ -411,7 +413,7 @@ struct HomeView: View {
             todayContentState: todayContentState,
             localAlertsDisplayState: localAlertsDisplayState,
             readinessState: readinessState,
-            resolutionState: refreshPipeline.resolutionState,
+            resolutionState: resolutionState,
             isRefreshInFlight: refreshPipeline.isRefreshInFlight,
             isStormSetupRefreshInFlight: refreshPipeline.isStormSetupRefreshInFlight
                 && refreshPipeline.stormSetupActivityRefreshKey == locationSession.currentContext?.refreshKey,
@@ -507,6 +509,12 @@ struct HomeView: View {
             .toolbar(.hidden, for: .navigationBar)
     }
 
+    private func summaryResolutionState(presentation: HomePresentationSnapshot) -> SummaryResolutionState {
+        var state = refreshPipeline.resolutionState
+        state.isLocalFireAssessmentResolving = presentation.isFireAssessmentResolving
+        return state
+    }
+
     private func primaryAwarenessState(
         presentation: HomePresentationSnapshot,
         todayContentState: TodayContentState
@@ -520,7 +528,8 @@ struct HomeView: View {
             isStormRiskResolving: refreshPipeline.resolutionState.isResolving(.stormRisk),
             isSevereRiskResolving: refreshPipeline.resolutionState.isResolving(.severeRisk),
             isFireRiskResolving: refreshPipeline.resolutionState.isResolving(.fireRisk),
-            isOffline: runtimeConnectivityState.isOffline
+            isOffline: runtimeConnectivityState.isOffline,
+            isLocalFireAssessmentResolving: presentation.isFireAssessmentResolving
         )
     }
 

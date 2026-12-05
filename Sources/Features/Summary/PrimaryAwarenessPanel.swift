@@ -37,7 +37,8 @@ struct PrimaryAwarenessPanel: View {
             isFireRiskResolving: resolutionState.isResolving(.fireRisk),
             isOffline: showsOfflineToken,
             winter: winter?.projection,
-            hasHistoricalFire: previousFireRisk != nil
+            hasHistoricalFire: previousFireRisk != nil,
+            isLocalFireAssessmentResolving: resolutionState.isLocalFireAssessmentResolving
         )
     }
 
@@ -212,8 +213,9 @@ struct PrimaryAwarenessPanel: View {
     }
 
     private var fireResolving: Bool {
-        SummaryView.showsRiskResolvingPlaceholder(
-            hasRiskValue: fireRisk != nil || previousFireRisk != nil,
+        guard fireRisk == nil, previousFireRisk == nil else { return false }
+        return resolutionState.isLocalFireAssessmentResolving || SummaryView.showsRiskResolvingPlaceholder(
+            hasRiskValue: false,
             todayContentState: todayContentState,
             showsOfflineToken: showsOfflineToken
         )
