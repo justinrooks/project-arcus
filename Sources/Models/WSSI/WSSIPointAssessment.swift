@@ -7,8 +7,8 @@ struct WSSIPointAssessment: Sendable {
         case unavailable
         case invalidPoint
         case match(WSSISeverity)
-        case noMatchUnknownCoverage
-        case confirmedNoImpact
+        case noMatchUnknownApplicability
+        case noImpact
     }
 
     let product: WSSIProduct
@@ -20,14 +20,14 @@ struct WSSIPointAssessment: Sendable {
     let pollHealth: WSSIPollHealth
     let impact: Impact
 
-    /// Coverage must be verified independently for this dataset, revision and point.
+    /// A nonmatch within the supported domain describes the accepted outlook's local impact.
     /// Future periods retain their point impact; consumers use validity to distinguish them from current periods.
     static func evaluate(
         entry: WSSIManifestEntry,
         point: Coordinate2D,
         at time: Date,
         enabled: Bool = true,
-        verifiedCoverage: Bool = false,
+        inSupportedDomain: Bool = false,
         geometryData: () -> Data?
     ) throws -> Self {
         let validity: WSSIValidity
@@ -59,7 +59,7 @@ struct WSSIPointAssessment: Sendable {
             if let strongest {
                 impact = .match(strongest)
             } else {
-                impact = verifiedCoverage ? .confirmedNoImpact : .noMatchUnknownCoverage
+                impact = inSupportedDomain ? .noImpact : .noMatchUnknownApplicability
             }
         } else {
             impact = .unavailable
@@ -67,6 +67,18 @@ struct WSSIPointAssessment: Sendable {
 
         return Self(product: entry.product, day: entry.day, point: point, revision: entry.accepted,
                     validity: validity, sourceStatus: entry.sourceStatus, pollHealth: entry.pollHealth, impact: impact)
+    }
+
+    // The offline CONUS outline bounds interpretation of a nonmatch. Wire coverage remains independent.
+    private static let supportedDomain: [WSSIPolygon] = {
+        guard let url = Bundle.main.url(forResource: "WSSISupportedDomain", withExtension: "deflate"),
+              let compressed = NSData(contentsOf: url),
+              let data = try? compressed.decompressed(using: .zlib) else { return [] }
+        return (try? JSONDecoder().decode([WSSIPolygon].self, from: data as Data)) ?? []
+    }()
+
+    static func isInSupportedDomain(_ point: Coordinate2D) -> Bool {
+        supportedDomain.contains { contains(point, polygon: $0) }
     }
 
     private static func contains(_ point: Coordinate2D, polygon: WSSIPolygon) -> Bool {

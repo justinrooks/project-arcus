@@ -350,7 +350,7 @@ The detailed gradient, surface, color, geometry, and navigation-affordance rules
 
 Winter Impacts is an opt-in, contextual forecast beneath the awareness family. Use NOAA's accepted Overall Impact for the current point. Day 1 qualifies for the hero at Moderate or higher and Day 2 at Major or higher. Day 3 can appear on the supporting card. The strongest eligible Overall wins, with the earliest source start breaking severity ties. An official warning or watch retains priority regardless of the winter preference.
 
-Individual hazards can establish winter relevance even when Overall is unavailable, has unknown coverage, or confirms no local impact. Preserve each assessment and source window independently. Component relevance never qualifies the hero or establishes an Overall level. The [Winter Impacts presentation guidance](../design/today.md#winter-impacts) defines the card and Detail experience.
+Individual hazards can establish winter relevance even when Overall is unavailable, has uncertain geographic applicability, or indicates No Impact. Preserve each assessment and source window independently. Component relevance never qualifies the hero or establishes an Overall level. The [Winter Impacts presentation guidance](../design/today.md#winter-impacts) defines the card and Detail experience.
 
 ## 8.4 Navigation Must Reflect Meaning
 

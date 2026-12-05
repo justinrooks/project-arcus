@@ -145,18 +145,18 @@ struct WinterImpactsPresentationTests {
 
     @Test func partialAcceptancePreservesIndependentProductStates() throws {
         let snapshot = project([
-            period(1, .overallImpact, .noMatchUnknownCoverage),
+            period(1, .overallImpact, .noMatchUnknownApplicability),
             period(1, .snowAmount, .match(.extreme)),
-            period(1, .blowingSnow, .confirmedNoImpact)
+            period(1, .blowingSnow, .noImpact)
         ], at: start)
 
         #expect(snapshot.days.map(\.number) == [1, 2, 3])
         let day = try #require(snapshot.railDay(winterOwnsHero: false))
         #expect(day.number == 1)
-        #expect(day.overall.impact == .noMatchUnknownCoverage)
+        #expect(day.overall.impact == .noMatchUnknownApplicability)
         #expect(day.overall.coverage == .unknown)
         #expect(day.components.map(\.product) == [.snowAmount, .snowLoad, .iceAccumulation, .blowingSnow])
-        #expect(day.components.map(\.impact) == [.match(.extreme), .unavailable, .unavailable, .confirmedNoImpact])
+        #expect(day.components.map(\.impact) == [.match(.extreme), .unavailable, .unavailable, .noImpact])
         #expect(snapshot.heroDay == nil)
         #expect(snapshot.morningDay == nil)
         #expect(snapshot.days[1].overall.impact == .unavailable)
@@ -184,13 +184,13 @@ struct WinterImpactsPresentationTests {
         let snapshot = project([
             period(1, .overallImpact, .match(.minor)),
             period(1, .snowAmount, .match(.winterWeatherArea)), sameStartDifferentEnd, otherStart,
-            period(1, .blowingSnow, .noMatchUnknownCoverage)
+            period(1, .blowingSnow, .noMatchUnknownApplicability)
         ], at: start)
         let day = try #require(snapshot.railDay(winterOwnsHero: false))
         #expect(day.railComponents.map(\.product) == [.snowAmount])
         #expect(day.orderedComponents.map(\.product) == [.iceAccumulation, .snowLoad, .snowAmount, .blowingSnow])
         #expect(day.orderedComponents.first?.revision == otherStart.assessment.revision)
-        #expect(day.orderedComponents.last?.impact == .noMatchUnknownCoverage)
+        #expect(day.orderedComponents.last?.impact == .noMatchUnknownApplicability)
 
         let alignedMinor = period(1, .iceAccumulation, .match(.minor))
         let alternate = project([period(1, .overallImpact, .match(.minor)), alignedMinor,
@@ -199,7 +199,7 @@ struct WinterImpactsPresentationTests {
         #expect(!alternate.days[0].requiresComponentSeverity(alternate.days[0].railComponents[0]))
     }
 
-    @Test(arguments: [WSSIPointAssessment.Impact.confirmedNoImpact, .noMatchUnknownCoverage, .unavailable])
+    @Test(arguments: [WSSIPointAssessment.Impact.noImpact, .noMatchUnknownApplicability, .unavailable])
     func componentOnlyRelevanceRetainsActualOverall(overall: WSSIPointAssessment.Impact) throws {
         let snapshot = project([
             period(1, .overallImpact, overall),
@@ -211,18 +211,18 @@ struct WinterImpactsPresentationTests {
         #expect(day.number == 1)
         #expect(day.overall.severity == nil)
         #expect(day.hasComponentOnlyRelevance)
-        #expect(day.hasConflictingNoImpact == (overall == .confirmedNoImpact))
-        #expect(day.hasPeriodAlignedNoImpactConflict == (overall == .confirmedNoImpact))
+        #expect(day.hasConflictingNoImpact == (overall == .noImpact))
+        #expect(day.hasPeriodAlignedNoImpactConflict == (overall == .noImpact))
         #expect(day.railComponents.map(\.product) == [.snowAmount])
         #expect(day.railComponents.allSatisfy(day.requiresComponentSeverity))
         let later = snapshot.laterImpact(after: day)
-        #expect(later?.day.number == (overall == .confirmedNoImpact ? nil : 2))
+        #expect(later?.day.number == (overall == .noImpact ? nil : 2))
         #expect(later?.isHigher != true)
     }
 
     @Test func detailDisclosesComponentWindowsRelativeToDisplayedAnchor() throws {
-        let overall = period(2, .overallImpact, .noMatchUnknownCoverage)
-        let snowLoad = period(2, .snowLoad, .confirmedNoImpact)
+        let overall = period(2, .overallImpact, .noMatchUnknownApplicability)
+        let snowLoad = period(2, .snowLoad, .noImpact)
         let snowAmount = period(2, .snowAmount, .match(.major), startsAfter: 3_600)
         let day = project([overall, snowLoad, snowAmount], at: start).days[1]
         let aligned = try #require(day.components.first { $0.product == .snowLoad })
@@ -237,7 +237,7 @@ struct WinterImpactsPresentationTests {
 
     @Test func earlierOverallNoImpactDoesNotDescribeLaterComponentWindow() throws {
         let snapshot = project([
-            period(1, .overallImpact, .confirmedNoImpact),
+            period(1, .overallImpact, .noImpact),
             period(1, .snowAmount, .match(.minor), startsAfter: 3600)
         ], at: start)
         let day = try #require(snapshot.railDay(winterOwnsHero: false))
@@ -246,7 +246,7 @@ struct WinterImpactsPresentationTests {
         #expect(day.railProduct?.sourceInterval?.start == start + 3600)
         let explanation = try #require(day.detailExplanation)
         #expect(String(localized: explanation) ==
-            "Overall shows no local impact for a different forecast window. Individual component forecasts indicate possible impacts.")
+            "Overall indicates No Impact for a different forecast window. Individual component forecasts indicate possible impacts.")
     }
 
     @Test func laterEscalationRequiresStrictlyLaterAndStrongerOfficialOverall() throws {
@@ -333,7 +333,7 @@ struct WinterImpactsPresentationTests {
     @Test(arguments: [true, false])
     func outlookUsesApplicableImpactWindowAndRetainsOverallProvenance(overallExpired: Bool) throws {
         let overallStart = overallExpired ? -86_400.0 : 0
-        let overall = period(1, .overallImpact, overallExpired ? .match(.major) : .noMatchUnknownCoverage,
+        let overall = period(1, .overallImpact, overallExpired ? .match(.major) : .noMatchUnknownApplicability,
                              startsAfter: overallStart)
         let snow = period(1, .snowAmount, .match(.minor), startsAfter: 86_400, revisionNumber: 2)
         let provenanceOnly = period(2, .overallImpact, .match(.major), startsAfter: -86_400)
@@ -345,7 +345,7 @@ struct WinterImpactsPresentationTests {
         #expect(anchor.product == .snowAmount)
         #expect(anchor.revision == snow.assessment.revision)
         #expect(anchor.sourceInterval == DateInterval(start: start + 86_400, duration: 3600))
-        #expect(day.overall.impact == (overallExpired ? .expired : .noMatchUnknownCoverage))
+        #expect(day.overall.impact == (overallExpired ? .expired : .noMatchUnknownApplicability))
         #expect(day.overall.revision == overall.assessment.revision)
         #expect(day.overall.sourceInterval == DateInterval(start: start + overallStart, duration: 3600))
         #expect(snapshot.days[1].railProduct == nil)
@@ -379,19 +379,26 @@ struct WinterImpactsPresentationTests {
         #expect(absolute.contains("GMT") || absolute.contains("UTC"))
     }
 
-    @Test func outlookDistinguishesUnknownOverallFromConfirmedNoImpact() {
+    @Test func outlookDistinguishesUnknownOverallFromNoImpact() {
         let snapshot = project([
-            period(1, .overallImpact, .noMatchUnknownCoverage),
-            period(2, .overallImpact, .confirmedNoImpact)
+            period(1, .overallImpact, .noMatchUnknownApplicability),
+            period(2, .overallImpact, .noImpact),
+            period(2, .snowLoad, .noImpact)
         ], at: start)
-        #expect(snapshot.outlook(at: start, timeZone: .gmt).map { String(localized: $0.day.detailHeadline) }
-            == ["Impact unknown", "No Winter Impacts Expected"])
+        let outlook = snapshot.outlook(at: start, timeZone: .gmt)
+        let expected = ["Impact unknown", "No Impact"]
+        #expect(outlook.map { String(localized: $0.day.detailHeadline) } == expected)
+        #expect(outlook.map { String(localized: $0.day.detailOutlookClassification) } == expected)
+        let snowLoad = snapshot.days[1].components.first { $0.product == .snowLoad }
+        #expect(snowLoad.map { String(localized: $0.detailClassification) } == "No Impact")
+        #expect(snowLoad?.sourceInterpretation.map { String(localized: $0) }
+            == "The published forecast indicates no local impact for this window.")
     }
 
     @Test func outlookKeepsUnknownComponentAfterOverallExpires() throws {
         let snapshot = project([
             period(1, .overallImpact, .match(.major), startsAfter: -3600),
-            period(1, .blowingSnow, .noMatchUnknownCoverage)
+            period(1, .blowingSnow, .noMatchUnknownApplicability)
         ], at: start)
         let period = try #require(snapshot.outlook(at: start, timeZone: .gmt).first)
         #expect(period.label == "Today")
@@ -402,7 +409,7 @@ struct WinterImpactsPresentationTests {
         #expect(String(localized: period.day.detailHeadline) == "Overall Forecast Unavailable")
     }
 
-    @Test(arguments: [WSSIPointAssessment.Impact.confirmedNoImpact, .noMatchUnknownCoverage])
+    @Test(arguments: [WSSIPointAssessment.Impact.noImpact, .noMatchUnknownApplicability])
     func outlookEntrySelectsOngoingEvidenceBeforeLaterImpact(impact: WSSIPointAssessment.Impact) {
         let future = period(1, .overallImpact, .match(.major), startsAfter: 7200)
         let ongoing = period(2, .overallImpact, impact)
@@ -454,7 +461,7 @@ struct WinterImpactsPresentationTests {
         let overall = period(1, .overallImpact, .match(.minor))
         let snow = period(1, .snowAmount, .match(.major))
         let ice = period(1, .iceAccumulation, .match(.extreme), startsAfter: 1_800)
-        let quiet = period(2, .overallImpact, .confirmedNoImpact)
+        let quiet = period(2, .overallImpact, .noImpact)
         let day = project([overall, snow, ice, quiet], at: start).days[0]
 
         #expect(String(localized: day.detailHeadline) == "Minor Impacts")
@@ -467,7 +474,7 @@ struct WinterImpactsPresentationTests {
         #expect(days[0].detailOverallWindow == nil)
         #expect(days[0].detailTimingProduct?.revision == ice.assessment.revision)
         #expect(String(localized: days[0].detailHeadline) == "Winter Impacts Possible")
-        #expect(String(localized: days[1].detailHeadline) == "No Winter Impacts Expected")
+        #expect(String(localized: days[1].detailHeadline) == "No Impact")
         #expect(String(localized: days[2].detailHeadline) == "Forecast Unavailable")
 
         let ended = project([ice], at: start + 5_400).days[0]

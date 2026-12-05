@@ -268,7 +268,7 @@ struct WSSISyncTests {
         )
         let assessment = try #require(try await reopened.assessment(at: time))
         #expect(assessment.periods.compactMap { $0.assessment.revision?.revision } == fixture.revisions)
-        #expect(assessment.periods.allSatisfy { $0.assessment.impact == .noMatchUnknownCoverage })
+        #expect(assessment.periods.allSatisfy { $0.assessment.impact == .noMatchUnknownApplicability })
         _ = await backgroundLifecycle(reopened).run()
         #expect(await http.requests.map(\.path) == [SyncHTTP.manifestPath] + fixture.paths + [SyncHTTP.manifestPath])
     }
@@ -589,7 +589,7 @@ struct WSSISyncTests {
         #expect(pendingMove.railDay(winterOwnsHero: false) == nil)
         let moved = try #require(try await reader.assessment(at: time))
         #expect(moved.location == location)
-        #expect(moved.periods[3].assessment.impact == .noMatchUnknownCoverage)
+        #expect(moved.periods[3].assessment.impact == .noMatchUnknownApplicability)
 
         await foreground.setEnabled(false)
         #expect(await nextUpdate(from: activity) == false)
@@ -612,7 +612,7 @@ struct WSSISyncTests {
         #expect(retained.revision == cached.periods[3].assessment.revision)
         #expect(retained.validity == .valid)
         #expect(retained.sourceStatus == .available && retained.pollHealth == .successful)
-        #expect(retained.impact == .noMatchUnknownCoverage)
+        #expect(retained.impact == .noMatchUnknownApplicability)
 
         await foreground.offerRefresh()
         await foreground.waitForRefresh()
@@ -718,7 +718,7 @@ struct WSSISyncTests {
         await gate.release()
         let replacement = try #require(try await read.value)
         #expect(replacement.location == fresh)
-        let expected: WSSIPointAssessment.Impact = scenario == .boundaryCrossing ? .noMatchUnknownCoverage : .match(.major)
+        let expected: WSSIPointAssessment.Impact = scenario == .boundaryCrossing ? .noMatchUnknownApplicability : .match(.major)
         #expect(replacement.periods.first?.assessment.impact == expected)
         let resolved = WinterImpactsPresentation(accepted: replacement, currentLocation: fresh,
                                                 enabled: true, at: fresh.observedAt)
@@ -794,7 +794,7 @@ struct WSSISyncTests {
         location = .init(point: .init(latitude: 0.50001, longitude: 0.49999), h3Cell: 1, observedAt: time + 1)
         let moved = try? await foreground.presentationAssessment(at: location.observedAt, replacing: cached)
         #expect(moved?.location == location, "The new point resolves before another product finishes.")
-        #expect(moved?.periods[0].assessment.impact == .noMatchUnknownCoverage)
+        #expect(moved?.periods[0].assessment.impact == .noMatchUnknownApplicability)
         location = originalLocation
         await subsequentGeometry.release()
         await foreground.waitForRefresh()
@@ -838,6 +838,74 @@ struct WSSISyncTests {
         }
     }
 
+    @Test @MainActor func foregroundInterpretsSupportedNonmatchesAndIndependentComponents() async throws {
+        let fixture = SyncFixture()
+        let body = try fixture.manifest(advertised: 13)
+        let http = SyncHTTP { request, _ in
+            switch request.path {
+            case fixture.paths[6]:
+                return .init(status: 503, headers: [:], data: nil)
+            case fixture.paths[7]:
+                let empty = Data(#"{"type":"FeatureCollection","features":[]}"#.utf8)
+                return .init(status: 200, headers: [:], data: empty)
+            default:
+                let origin = request.path == fixture.paths[3]
+                    ? Coordinate2D(latitude: 33.5, longitude: -84.637) : nil
+                return try fixture.response(for: request.path, manifest: body, polygonOrigin: origin)
+            }
+        }
+        let time = try Date.ISO8601FormatStyle().parse("2026-11-24T00:00:00Z")
+        let atlanta = Coordinate2D(latitude: 33.74899, longitude: -84.38799)
+        let acrossPolygonEdge = Coordinate2D(latitude: 33.74901, longitude: -84.38801)
+        let cell = try SwiftyH3Hasher().h3Cell(for: atlanta.location)
+        try #require(try SwiftyH3Hasher().h3Cell(for: acrossPolygonEdge.location) == cell)
+        var location = WSSIAcceptedAssessment.Location(point: atlanta, h3Cell: cell, observedAt: time)
+        let foreground = WSSIForeground(
+            client: ForgeWSSIClient(origin: URL(string: "https://wssi.example.test")!, http: http),
+            container: try container(nil), enabled: true, currentLocation: { location }
+        )
+        await foreground.offerRefresh()
+        await foreground.waitForRefresh()
+
+        let accepted = try #require(try await foreground.assessment(at: time))
+        #expect(accepted.location.point == atlanta)
+        #expect(accepted.periods[0].assessment.impact == .noImpact)
+        #expect(accepted.periods[0].assessment.revision?.revision == fixture.revisions[0])
+        #expect(accepted.periods[0].coverage == .unknown)
+        #expect(accepted.periods[3].assessment.impact == .match(.moderate))
+        #expect(accepted.periods[6].assessment.impact == .unavailable)
+        #expect(accepted.periods[6].assessment.revision == nil)
+        #expect(accepted.periods[7].assessment.impact == .unavailable)
+        #expect(accepted.periods[7].assessment.revision == nil)
+        #expect(accepted.periods[9].assessment.impact == .noImpact)
+        #expect(accepted.periods[12].assessment.impact == .noImpact)
+        guard case .reconciled(let slots) = accepted.refreshStatus else {
+            Issue.record("Expected completed reconciliation with independent Snow Load failures")
+            return
+        }
+        #expect(slots[6].outcome == .failed(.httpStatus(503, retryAfterSeconds: nil), retainedRevision: nil))
+        #expect(slots[7].outcome == .failed(.invalidRepresentation, retainedRevision: nil))
+
+        location = .init(point: acrossPolygonEdge, h3Cell: cell, observedAt: time + 1)
+        let crossed = try #require(try await foreground.assessment(at: time + 1))
+        #expect(crossed.location.point == acrossPolygonEdge)
+        #expect(crossed.periods[3].assessment.revision == accepted.periods[3].assessment.revision)
+        #expect(crossed.periods[3].assessment.impact == .noImpact)
+
+        let winnipeg = Coordinate2D(latitude: 49.8951, longitude: -97.1384)
+        location = .init(point: winnipeg, h3Cell: 2, observedAt: time + 2)
+        let moved = try #require(try await foreground.assessment(at: time + 2))
+        #expect(moved.location.point == winnipeg)
+        #expect(moved.periods[0].assessment.impact == .noMatchUnknownApplicability)
+        #expect(moved.periods[3].assessment.impact == .noMatchUnknownApplicability)
+
+        let end = try #require(accepted.periods[0].assessment.revision?.validTo)
+        location = .init(point: atlanta, h3Cell: cell, observedAt: end)
+        let expired = try #require(try await foreground.assessment(at: end))
+        #expect(expired.periods[0].assessment.validity == .expired)
+        #expect(expired.periods[0].assessment.impact == .unavailable)
+    }
+
     @Test func foregroundReportsSlotFailureUntilReplacementSucceeds() async throws {
         let original = SyncFixture()
         var revised = original.replacingFirstSlot()
@@ -860,7 +928,7 @@ struct WSSISyncTests {
             container: try container(nil),
             enabled: true,
             currentLocation: {
-                .init(point: .init(latitude: 0.25, longitude: 0.75), h3Cell: 1, observedAt: time)
+                .init(point: .init(latitude: 33.749, longitude: -84.388), h3Cell: 1, observedAt: time)
             }
         )
         let reader: any WSSIAssessmentReading = foreground
@@ -875,6 +943,7 @@ struct WSSISyncTests {
                 .accepted(replacement.revisions[0]), .current(replacement.revisions[1]), .current(original.revisions[2])
             ])
         ]
+        let originalEnd = try Date.ISO8601FormatStyle().parse("2026-11-27T00:00:00Z")
         for (expectedRevisions, expectedOutcomes) in expected {
             await foreground.offerRefresh()
             await foreground.waitForRefresh()
@@ -888,6 +957,8 @@ struct WSSISyncTests {
             #expect(slots.prefix(3).map(\.day) == [1, 2, 3])
             #expect(Array(slots.prefix(3).map(\.outcome)) == expectedOutcomes)
             #expect(assessment.periods.prefix(3).compactMap { $0.assessment.revision?.revision } == expectedRevisions)
+            #expect(assessment.periods.prefix(3).allSatisfy { $0.assessment.impact == .noImpact })
+            #expect(assessment.periods[0].assessment.revision?.validTo == originalEnd)
         }
     }
 
@@ -1416,13 +1487,15 @@ struct SyncFixture: Sendable {
         return try JSONSerialization.data(withJSONObject: ["datasets": datasets, "pollFreshness": overdue ? "Overdue" : "Scheduled"])
     }
 
-    func response(for path: String, manifest: Data) throws -> HTTPResponse {
+    func response(for path: String, manifest: Data, polygonOrigin: Coordinate2D? = nil) throws -> HTTPResponse {
         if path == SyncHTTP.manifestPath { return .init(status: 200, headers: ["ETag": #""original""#], data: manifest) }
         let index = try #require(paths.firstIndex(of: path))
         let severity = corrections.contains(index) ? "Major" : (index == 3 ? "Moderate" : "Minor")
+        let x = polygonOrigin?.longitude ?? 0
+        let y = polygonOrigin?.latitude ?? 0
         let feature: [String: Any] = [
             "type": "Feature", "id": 1, "properties": ["sourceObjectId": 1, "severity": severity],
-            "geometry": ["type": "MultiPolygon", "coordinates": [[[[0, 0], [1, 0], [1, 1], [0, 0]]]]]
+            "geometry": ["type": "MultiPolygon", "coordinates": [[[[x, y], [x + 1, y], [x + 1, y + 1], [x, y]]]]]
         ]
         let geometry: [String: Any] = ["type": "FeatureCollection", "features": [feature], "metadata": metadata(index)]
         return .init(status: 200, headers: [:], data: try JSONSerialization.data(withJSONObject: geometry))

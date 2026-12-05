@@ -138,6 +138,22 @@ struct WSSISourceDecoderTests {
 private final class WSSIFixtureLocator: NSObject {}
 
 extension WSSISourceDecoderTests {
+    @Test(arguments: [
+        (33.749, -84.388, true),    // Atlanta
+        (38.9072, -77.0369, true),  // District of Columbia
+        (25.7617, -80.1918, true),  // Miami inland of the generalized shoreline
+        (49.8951, -97.1384, false), // Winnipeg
+        (61.2181, -149.9003, false), // Anchorage
+        (21.31, -157.85, false),    // Honolulu
+        (43.08109, -79.07422, false), // Niagara River international boundary
+        (44.0, -87.0, false),      // Lake Michigan
+        (39.8, -73.9, false)       // Atlantic offshore
+    ])
+    func supportedWSSIDomainUsesBundledConservativeOutline(latitude: Double, longitude: Double, eligible: Bool) {
+        let point = Coordinate2D(latitude: latitude, longitude: longitude)
+        #expect(WSSIPointAssessment.isInSupportedDomain(point) == eligible)
+    }
+
     @Test(arguments: WSSISeverity.allCases)
     func pointAssessmentSelectsStrongestContainingSeverity(_ strongest: WSSISeverity) throws {
         let entry = try manifest(allEntries()).datasets[0]
@@ -171,10 +187,10 @@ extension WSSISourceDecoderTests {
 
         for (latitude, longitude, expected) in [
             (0.0, 5.0, WSSIPointAssessment.Impact.match(.winterWeatherArea)),
-            (1.0, 3.0, .noMatchUnknownCoverage),
-            (1.25, 3.5, .noMatchUnknownCoverage),
-            (9.0, 2.0, .noMatchUnknownCoverage),
-            (20.0, 20.0, .noMatchUnknownCoverage)
+            (1.0, 3.0, .noMatchUnknownApplicability),
+            (1.25, 3.5, .noMatchUnknownApplicability),
+            (9.0, 2.0, .noMatchUnknownApplicability),
+            (20.0, 20.0, .noMatchUnknownApplicability)
         ] {
             let point = Coordinate2D(latitude: latitude, longitude: longitude)
             let result = try WSSIPointAssessment.evaluate(entry: entry, point: point, at: accepted.validFrom) { data }
@@ -239,9 +255,11 @@ extension WSSISourceDecoderTests {
         }
         #expect(disabled.impact == .disabled)
 
-        let covered = try WSSIPointAssessment.evaluate(
-            entry: snow, point: .init(latitude: 20, longitude: 20), at: accepted.validFrom, verifiedCoverage: true
+        let inland = Coordinate2D(latitude: 33.749, longitude: -84.388)
+        let nonmatch = try WSSIPointAssessment.evaluate(
+            entry: snow, point: inland, at: accepted.validFrom,
+            inSupportedDomain: WSSIPointAssessment.isInSupportedDomain(inland)
         ) { data }
-        #expect(covered.impact == .confirmedNoImpact)
+        #expect(nonmatch.impact == .noImpact)
     }
 }

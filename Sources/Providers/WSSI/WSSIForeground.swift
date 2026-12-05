@@ -514,6 +514,7 @@ private extension WSSIAcceptedStore {
     func assess(_ point: Coordinate2D, at time: Date) throws -> [WSSIAcceptedAssessment.Period] {
         assert(!Thread.isMainThread)
         let advertised = try manifest()?.document.datasets ?? []
+        let inSupportedDomain = WSSIPointAssessment.isInSupportedDomain(point)
         return try WSSIProduct.allCases.flatMap { product in
             try (1...3).map { day in
                 try Task.checkCancellation()
@@ -524,7 +525,9 @@ private extension WSSIAcceptedStore {
                     sourceStatus: status?.sourceStatus ?? .unknown, pollHealth: status?.pollHealth ?? .unknown,
                     coverage: accepted?.coverage ?? .unknown, accepted: accepted?.revision
                 )
-                let assessment = try WSSIPointAssessment.evaluate(entry: entry, point: point, at: time) {
+                let assessment = try WSSIPointAssessment.evaluate(
+                    entry: entry, point: point, at: time, inSupportedDomain: inSupportedDomain
+                ) {
                     accepted?.geometry
                 }
                 return .init(assessment: assessment, coverage: entry.coverage)
