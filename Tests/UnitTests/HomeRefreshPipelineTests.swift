@@ -4945,6 +4945,24 @@ struct HomeRefreshPipelineTests {
                         completed: .init(observation: next.snapshot, projection: updated)) == .point(updated))
         #expect(updated.observation.hasSameObservation(as: next.snapshot))
         #expect(updated.risk == (crossesBoundary ? .clear : .critical))
+
+        if crossesBoundary {
+            // Model B's committed unknown coverage while the query still returns A.
+            let unknown = HomeFireProjectionRecord(observation: updated.observation, revision: updated.revision,
+                                                   risk: nil, acceptingProcess: updated.acceptingProcess)
+            let completion = HomeVisibleRevision.Fire.Reassessment(observation: next.snapshot, projection: unknown)
+            #expect(present(at: now, cutoff: first.snapshot.timestamp, completed: completion) == .point(unknown))
+
+            let c = CLLocationCoordinate2D(latitude: a.latitude, longitude: -104.9997)
+            let thirdCell = try SwiftyH3Hasher().h3Cell(for: c)
+            try #require(thirdCell == cell)
+            let third = makeContext(latitude: c.latitude, longitude: c.longitude, h3Cell: thirdCell,
+                                    timestamp: now.timeIntervalSince1970)
+            #expect(HomeVisibleRevision.Fire.current(
+                original, point: third.snapshot, source: source, at: now,
+                historicalCutoff: first.snapshot.timestamp, completed: completion
+            ) == .point(nil))
+        }
     }
 
     @Test("Fire rejects supersession between spatial assessment and durable save",

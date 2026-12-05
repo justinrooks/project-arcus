@@ -33,7 +33,7 @@ struct HomeVisibleRevision: Sendable, Equatable {
                committed.observation.hasSamePoint(as: point) {
                 return .point(committed)
             }
-            let lastUnavailable = completed.flatMap { $0.projection == nil ? $0.observation.timestamp : nil }
+            let lastUnavailable = completed.flatMap { $0.projection?.risk == nil ? $0.observation.timestamp : nil }
             if outcome == nil, let historicalCutoff, committed.risk != nil,
                max(historicalCutoff, lastUnavailable ?? .distantPast) <= committed.observation.timestamp,
                committed.observation.h3Cell == point.h3Cell {
