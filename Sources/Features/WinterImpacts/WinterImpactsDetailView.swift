@@ -515,10 +515,10 @@ struct TodayWinterImpactsScope: ViewModifier {
                 }
                 for await _ in await service.assessmentUpdates() {
                     do {
-                        let update = try await service.assessment(at: .now)
+                        let update = try await service.presentationAssessment(at: .now, replacing: accepted)
                         guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
-                        // A revision invalidation during the read already queued a replacement read.
-                        guard let update, update.location == point else { continue }
+                        // A held or invalidated read leaves the current presentation in place.
+                        guard let update, update.location == point, service.allowsPresentation(of: update) else { continue }
                         inputs.presentAccepted(update, reduceMotion: reduceMotion)
                     } catch {
                         guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
@@ -662,7 +662,7 @@ struct WinterImpactsRailButton: View {
             return String(localized: component.name)
         }
         let displayedImpacts = [headline.map { String(localized: $0) } ?? ""] + hazards
-        let escalation = winter.projection.laterEscalation(after: day)
+        let lookahead = winter.projection.laterImpact(after: day)
         let shape = RoundedRectangle(cornerRadius: SkyAwareRadius.large, style: .continuous)
 
         return Button {
@@ -692,13 +692,15 @@ struct WinterImpactsRailButton: View {
                     if let timing {
                         Text(timing).font(.caption).todaySupportingText()
                     }
-                    if let escalation, let severity = escalation.overall.severity,
-                       let laterTiming = winter.timing(for: escalation.overall.sourceInterval) {
+                    if let lookahead, let severity = lookahead.day.overall.severity,
+                       let laterTiming = winter.timing(for: lookahead.day.overall.sourceInterval) {
                         Label {
-                            Text("Higher impact: \(severity.headline) · \(laterTiming)")
+                            Text(lookahead.isHigher
+                                 ? "Higher impact: \(severity.headline) · \(laterTiming)"
+                                 : "Later: \(severity.headline) · \(laterTiming)")
                                 .foregroundStyle(.primary)
                         } icon: {
-                            Image(systemName: "arrow.up.right")
+                            Image(systemName: lookahead.isHigher ? "arrow.up.right" : "clock")
                                 .foregroundStyle(severity.impactColorFamily.awarenessAccent)
                                 .accessibilityHidden(true)
                         }
@@ -865,7 +867,7 @@ struct WinterImpactsDetailFixture: View {
                                 period(day, .snowAmount, .match(day == 1 ? .major : .minor), now: now),
                                 period(3, .overallImpact, .match(day == 1 ? .extreme : .moderate), now: now)
                             ]
-                        } ?? dayTwo
+                        } ?? (dayTwo + [period(3, .overallImpact, .match(.minor), now: now)])
                         liveAssessment = .init(location: location, periods: periods, refreshStatus: status)
                     }
             } else {

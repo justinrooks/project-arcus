@@ -309,13 +309,14 @@ struct WSSISyncTests {
     }
 
     enum BackgroundInterruption: CaseIterable, Sendable {
-        case deadline, expiration, foreground
+        case deadline, expiration, expirationWithoutReplacement, foreground
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: BackgroundInterruption.allCases)
+    @Test(.timeLimit(.minutes(1)), arguments: BackgroundInterruption.allCases) @MainActor
     func interruptedBackgroundPreservesCoreOutcomeAndResumesInForeground(_ interruption: BackgroundInterruption) async throws {
         let fixture = SyncFixture()
         let body = try fixture.manifest(advertised: 2)
+        let firstGeometry = SyncGate()
         let request = SyncGate()
         let deadline = SyncGate()
         let foregroundManifest = SyncGate()
@@ -323,6 +324,7 @@ struct WSSISyncTests {
         let feed: Set<Feed> = [.outlookDay1, .warning]
         let http = SyncHTTP { work, index in
             #expect(await scheduled.recorded)
+            if index == 1, interruption == .foreground { await firstGeometry.suspend() }
             if index == 2 {
                 #expect(HTTPExecutionMode.current == .background)
                 await request.suspend()
@@ -339,6 +341,9 @@ struct WSSISyncTests {
             return try fixture.response(for: work.path, manifest: body)
         }
         let time = try Date.ISO8601FormatStyle().parse("2026-11-24T00:00:00Z")
+        var location = WSSIAcceptedAssessment.Location(
+            point: .init(latitude: 0.25, longitude: 0.75), h3Cell: 1, observedAt: time
+        )
         let url = try temporaryStore()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         let service = WSSIForeground(
@@ -352,9 +357,7 @@ struct WSSISyncTests {
                     try await ContinuousClock().sleep(until: instant)
                 }
             },
-            currentLocation: {
-                .init(point: .init(latitude: 0.25, longitude: 0.75), h3Cell: 1, observedAt: time)
-            }
+            currentLocation: { location }
         )
         let updates = await service.assessmentUpdates()
         #expect(await receivesSignal(from: updates))
@@ -362,6 +365,14 @@ struct WSSISyncTests {
         let core = Outcome(next: .distantFuture, result: .success, didNotify: true, feedsChanged: feed)
         let lifecycle = backgroundLifecycle(service, core: core, marker: scheduled)
         let background = Task { await lifecycle.run() }
+        var movedPresentation: WSSIAcceptedAssessment?
+        if interruption == .foreground {
+            await firstGeometry.waitUntilSuspended()
+            location = .init(point: .init(latitude: 0.26, longitude: 0.75), h3Cell: 1, observedAt: time + 1)
+            movedPresentation = try? await service.presentationAssessment(at: time + 1, replacing: nil)
+            await firstGeometry.release()
+            #expect(movedPresentation?.location == location)
+        }
         await request.waitUntilSuspended()
         #expect(await scheduled.recorded)
         #expect(await receivesSignal(from: updates), "The committed slot should publish before cancellation.")
@@ -372,7 +383,7 @@ struct WSSISyncTests {
         case .deadline:
             await deadline.waitUntilSuspended()
             await deadline.release()
-        case .expiration:
+        case .expiration, .expirationWithoutReplacement:
             background.cancel()
         case .foreground:
             await service.offerRefresh()
@@ -389,11 +400,29 @@ struct WSSISyncTests {
         #expect(partial.refreshStatus == .notAttempted)
         #expect(partial.periods[0].assessment.revision?.revision == fixture.revisions[0])
         #expect(partial.periods[1].assessment.revision == nil)
+        let draining = try await service.presentationAssessment(at: time, replacing: nil)
+        #expect(draining?.periods[0].assessment.revision == nil, "An idle dot can still mean the writer is draining.")
         #expect(await receivesSignal(from: updates), "Refresh termination should publish separately.")
         await request.release()
+        if interruption == .expirationWithoutReplacement {
+            await service.waitForRefresh()
+            let resolved = try #require(try await service.presentationAssessment(at: time, replacing: draining))
+            #expect(resolved.periods[0].assessment.revision?.revision == fixture.revisions[0])
+            #expect(resolved.periods[1].assessment.revision == nil)
+            #expect(resolved.refreshStatus == .notAttempted)
+            #expect(await receivesSignal(from: updates), "Terminal drain publishes the committed evidence.")
+            return
+        }
         if interruption != .foreground { await service.offerRefresh() }
         await foregroundManifest.waitUntilSuspended()
         #expect(await nextUpdate(from: activity) == true, "An obsolete completion leaves foreground work visible.")
+        if interruption == .foreground {
+            #expect(try await service.presentationAssessment(at: time + 1, replacing: movedPresentation) == nil)
+            let late = try await service.presentationAssessment(at: time + 1, replacing: nil)
+            #expect(late?.location == location)
+            #expect(late?.generation == movedPresentation?.generation)
+            #expect(late?.periods[0].assessment.revision == nil, "The queued replacement inherits the resolved baseline.")
+        }
         await foregroundManifest.release()
         await service.waitForRefresh()
         #expect(await nextUpdate(from: activity) == false)
@@ -401,6 +430,42 @@ struct WSSISyncTests {
                 + [SyncHTTP.manifestPath, fixture.paths[1]])
         #expect(await http.peakInFlight == 1)
         #expect(try await service.assessment(at: time)?.periods[1].assessment.revision?.revision == fixture.revisions[1])
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func backgroundCancellationReturnsWhilePresentationBaselineIsPreparing() async throws {
+        let locationRead = SyncGate()
+        let returned = AsyncStream<Void>.makeStream()
+        var firstRead = true
+        let http = SyncHTTP { _, _ in
+            #expect(HTTPExecutionMode.current == .foreground)
+            return .init(status: 503, headers: [:], data: nil)
+        }
+        let service = WSSIForeground(
+            client: ForgeWSSIClient(origin: URL(string: "https://wssi.example.test")!, http: http),
+            container: try container(nil), enabled: true,
+            currentLocation: {
+                if firstRead {
+                    firstRead = false
+                    await locationRead.suspend()
+                }
+                return nil
+            }
+        )
+        let background = Task {
+            await service.refreshInBackground(using: .standard(start: .now))
+            returned.continuation.yield()
+            returned.continuation.finish()
+        }
+        await locationRead.waitUntilSuspended()
+        background.cancel()
+        #expect(await receivesSignal(from: returned.stream), "The BG caller must return before preparation drains.")
+        await service.offerRefresh()
+        #expect(await http.requests.isEmpty)
+        await locationRead.release()
+        await background.value
+        await service.waitForRefresh()
+        #expect(await http.requests.count == 1)
     }
 
     private func receivesSignal(from stream: AsyncStream<Void>) async -> Bool {
@@ -492,7 +557,7 @@ struct WSSISyncTests {
         #expect(await http.requests.isEmpty)
 
         await foreground.setEnabled(true)
-        let cached = try #require(try await reader.assessment(at: time))
+        let cached = try #require(try await foreground.presentationAssessment(at: time, replacing: nil))
         #expect(cached.refreshStatus == .notAttempted)
         #expect(cached.periods.count == 15)
         #expect(cached.periods[0].assessment.impact == .unavailable)
@@ -541,7 +606,7 @@ struct WSSISyncTests {
         await foreground.waitForRefresh()
         #expect(await http.peakInFlight == 1)
         #expect(await nextUpdate(from: activity) == false)
-        let failed = try #require(try await reader.assessment(at: time))
+        let failed = try #require(try await foreground.presentationAssessment(at: time, replacing: cached))
         #expect(failed.refreshStatus == .manifestFailed(.httpStatus(503, retryAfterSeconds: 2)))
         let retained = failed.periods[3].assessment
         #expect(retained.revision == cached.periods[3].assessment.revision)
@@ -554,7 +619,7 @@ struct WSSISyncTests {
         #expect(await nextUpdate(from: activity) == false, "Unchanged revalidation settles activity.")
         let afterCompletion = await foreground.refreshActivityUpdates()
         #expect(await nextUpdate(from: afterCompletion) == false, "Completed activity is not replayed.")
-        let recovered = try #require(try await reader.assessment(at: time))
+        let recovered = try #require(try await foreground.presentationAssessment(at: time, replacing: failed))
         guard case .reconciled(let slots) = recovered.refreshStatus else {
             Issue.record("Expected a completed reconciliation after manifest revalidation")
             return
@@ -562,6 +627,7 @@ struct WSSISyncTests {
         #expect(slots.count == 15)
         #expect(slots.first { $0.product == .snowAmount && $0.day == 1 }?.outcome == .current(fixture.revisions[3]))
         #expect(recovered.periods[3].assessment.revision == retained.revision)
+        #expect(recovered.periods[3].assessment.impact == failed.periods[3].assessment.impact)
     }
 
     enum WinterReassessment: CaseIterable, Sendable {
@@ -660,8 +726,12 @@ struct WSSISyncTests {
         #expect(resolved.railDay(winterOwnsHero: false)?.number == (scenario == .boundaryCrossing ? nil : 1))
     }
 
-    @Test(.timeLimit(.minutes(1)))
-    func foregroundPublishesAcceptedOverallBeforeReconciliationFinishes() async throws {
+    enum PresentationReconciliation: CaseIterable, Sendable {
+        case cached, noCache, partialFailure
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: PresentationReconciliation.allCases) @MainActor
+    func foregroundPublishesAcceptedOverallBeforeReconciliationFinishes(scenario: PresentationReconciliation) async throws {
         let original = SyncFixture()
         var revised = original.replacingFirstSlot()
         revised.revise(1)
@@ -670,28 +740,39 @@ struct WSSISyncTests {
         let updated = try replacement.manifest(advertised: 2)
         let url = try temporaryStore()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        try await seedForegroundStore(at: url, fixture: original, manifest: initial)
+        if scenario != .noCache { try await seedForegroundStore(at: url, fixture: original, manifest: initial) }
 
         let overallGeometry = SyncGate()
         let subsequentGeometry = SyncGate()
-        let http = SyncHTTP { request, _ in
+        let nextManifest = SyncGate()
+        let http = SyncHTTP { request, index in
+            if request.path == SyncHTTP.manifestPath, index > 0 {
+                await nextManifest.suspend()
+                return .init(status: 304, headers: [:], data: nil)
+            }
             if request.path == replacement.paths[0] { await overallGeometry.suspend() }
-            if request.path == replacement.paths[1] { await subsequentGeometry.suspend() }
+            if request.path == replacement.paths[1] {
+                await subsequentGeometry.suspend()
+                if scenario == .partialFailure { return .init(status: 503, headers: [:], data: nil) }
+            }
             return try replacement.response(for: request.path, manifest: updated)
         }
         let time = try Date.ISO8601FormatStyle().parse("2026-11-24T00:00:00Z")
+        let originalLocation = WSSIAcceptedAssessment.Location(
+            point: .init(latitude: 0.49999, longitude: 0.50001), h3Cell: 1, observedAt: time
+        )
+        var location = originalLocation
         let foreground = WSSIForeground(
             client: ForgeWSSIClient(origin: URL(string: "https://wssi.example.test")!, http: http),
             container: try container(url),
             enabled: true,
-            currentLocation: {
-                .init(point: .init(latitude: 0.25, longitude: 0.75), h3Cell: 1, observedAt: time)
-            }
+            currentLocation: { location }
         )
         let updates = await foreground.assessmentUpdates()
         #expect(await receivesSignal(from: updates))
-        let cached = try #require(try await foreground.assessment(at: time))
-        #expect(cached.periods[0].assessment.revision?.revision == original.revisions[0])
+        let cached = try #require(try await foreground.presentationAssessment(at: time, replacing: nil))
+        let oldRevision = scenario == .noCache ? nil : original.revisions[0]
+        #expect(cached.periods[0].assessment.revision?.revision == oldRevision)
 
         await foreground.offerRefresh()
         await overallGeometry.waitUntilSuspended()
@@ -700,12 +781,21 @@ struct WSSISyncTests {
         let during = WinterImpactsPresentation(
             accepted: manifestOnly, currentLocation: cached.location, enabled: true, at: time
         )
-        #expect(during.railDay(winterOwnsHero: false)?.overall.revision?.revision == original.revisions[0])
-        #expect(during.days[0].overall.impact == .match(.minor))
+        #expect(during.railDay(winterOwnsHero: false)?.overall.revision?.revision == oldRevision)
+        #expect(during.days[0].overall.impact == (scenario == .noCache ? .unavailable : .match(.minor)))
         await overallGeometry.release()
         await subsequentGeometry.waitUntilSuspended()
         let signaled = await receivesSignal(from: updates)
         let partial = try? await foreground.assessment(at: time)
+        let activity = await foreground.refreshActivityUpdates()
+        #expect(await nextUpdate(from: activity) == true)
+        let held = try? await foreground.presentationAssessment(at: time, replacing: cached)
+        let late = try? await foreground.presentationAssessment(at: time, replacing: nil)
+        location = .init(point: .init(latitude: 0.50001, longitude: 0.49999), h3Cell: 1, observedAt: time + 1)
+        let moved = try? await foreground.presentationAssessment(at: location.observedAt, replacing: cached)
+        #expect(moved?.location == location, "The new point resolves before another product finishes.")
+        #expect(moved?.periods[0].assessment.impact == .noMatchUnknownCoverage)
+        location = originalLocation
         await subsequentGeometry.release()
         await foreground.waitForRefresh()
 
@@ -714,12 +804,38 @@ struct WSSISyncTests {
         #expect(assessment.periods[0].assessment.revision?.revision == replacement.revisions[0])
         #expect(assessment.periods[0].assessment.impact == .match(.major))
         #expect(assessment.refreshStatus == .notAttempted)
-        let after = WinterImpactsPresentation(
-            accepted: assessment, currentLocation: cached.location, enabled: true, at: time
+        #expect(held == nil)
+        let baseline = try #require(late)
+        #expect(baseline.periods[0].assessment.revision?.revision == oldRevision)
+        let resolved = try #require(try await foreground.presentationAssessment(at: time, replacing: cached))
+        let secondRevision = scenario == .partialFailure ? original.revisions[1] : replacement.revisions[1]
+        #expect(resolved.periods[1].assessment.revision?.revision == secondRevision)
+        guard case .reconciled(let outcomes) = resolved.refreshStatus else {
+            Issue.record("Presentation requires the terminal reconciliation outcome")
+            return
+        }
+        let expected: WSSISync.SlotResult.Outcome = scenario == .partialFailure
+            ? .failed(.httpStatus(503, retryAfterSeconds: nil), retainedRevision: secondRevision) : .accepted(secondRevision)
+        #expect(outcomes[1].outcome == expected)
+        let inputs = TodayWinterImpactsInputs(
+            accepted: .constant(resolved), refreshActive: .constant(false), locationAt: { _ in originalLocation },
+            locationExpiry: { nil }, isEnabled: { true }
         )
+        let after = inputs.projection(at: time)
+        let expiry = try #require(resolved.periods[0].assessment.revision?.validTo)
+        #expect(inputs.projection(at: expiry).days[0].overall.impact == .expired)
         #expect(after.heroDay?.overall.revision?.revision == replacement.revisions[0])
         #expect(after.railDay(winterOwnsHero: true)?.overall.impact == .match(.major))
         #expect(after.days[0].overall.impact == .match(.major))
+        if scenario == .cached {
+            await foreground.offerRefresh()
+            await nextManifest.waitUntilSuspended()
+            let missedSettlement = try? await foreground.presentationAssessment(at: time, replacing: cached)
+            await nextManifest.release()
+            await foreground.waitForRefresh()
+            #expect(missedSettlement?.periods[0].assessment.revision == resolved.periods[0].assessment.revision)
+            #expect(missedSettlement?.refreshStatus == resolved.refreshStatus)
+        }
     }
 
     @Test func foregroundReportsSlotFailureUntilReplacementSucceeds() async throws {
@@ -788,16 +904,18 @@ struct WSSISyncTests {
         let location = WSSIAcceptedAssessment.Location(
             point: .init(latitude: 0.25, longitude: 0.75), h3Cell: 1, observedAt: time
         )
-        var checks = 0
+        var checksUntilSuspension: Int?
         let foreground = WSSIForeground(
             client: ForgeWSSIClient(origin: URL(string: "https://wssi.example.test")!, http: http),
             container: try container(nil),
             enabled: true,
             currentLocation: {
-                checks += 1
-                if checks == 4 {
-                    ready.continuation.yield()
-                    await hold.suspend()
+                if let checks = checksUntilSuspension {
+                    checksUntilSuspension = checks > 1 ? checks - 1 : nil
+                    if checks == 1 {
+                        ready.continuation.yield()
+                        await hold.suspend()
+                    }
                 }
                 return location
             }
@@ -807,9 +925,10 @@ struct WSSISyncTests {
         let failed = try #require(try await foreground.assessment(at: time))
         #expect(failed.refreshStatus == .manifestFailed(.httpStatus(503, retryAfterSeconds: nil)))
 
+        checksUntilSuspension = 2
         let read = Task {
             defer { ready.continuation.finish() }
-            return try await foreground.assessment(at: time)
+            return try await foreground.presentationAssessment(at: time, replacing: failed)
         }
         var readiness = ready.stream.makeAsyncIterator()
         try #require(await readiness.next() != nil, "Assessment returned before rechecking its location")
