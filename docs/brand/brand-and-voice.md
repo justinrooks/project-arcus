@@ -383,6 +383,8 @@ Consistency is more valuable than novelty.
 
 Use “Winter Weather Expected” for an accepted Overall Winter Weather Area on the Today card and “Minor Impacts” through “Extreme Impacts” for the other Overall levels. Use “Winter Impacts Possible” when accepted individual hazards establish relevance without a matching Overall impact. Name the corresponding component classifications explicitly and scope any conflicting Overall no-impact statement to its accepted window.
 
+Use “No Impact” in Winter Outlook and affected component classifications when the [accepted forecast contract](../architecture/feature-data-contracts.md#assessment-coverage-and-refresh-truth) supports that outcome. Explain it as no local impact indicated by the published forecast for its accepted window, not independently confirmed zero impact, guaranteed safety or absence of other hazards. Retain “Impact unknown” for unresolved geographic applicability and “Forecast unavailable” or ended-period wording when evidence cannot be used. Preserve component-only relevance and official alert meaning.
+
 Winter timing describes an accepted forecast window. Use relative local calendar wording when the assessed location's time zone is known and precise UTC timing when it is unavailable. Preserve official product identity in Detail source information. Quiet hero copy can acknowledge relevant winter forecasts without changing alert or hero eligibility. See [Winter Impacts](../design/today.md#winter-impacts).
 
 ## Quiet-State Terminology
