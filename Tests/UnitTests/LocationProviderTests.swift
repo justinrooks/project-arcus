@@ -508,8 +508,8 @@ struct LocationProviderTests {
 
         private var firstCallContinuation: CheckedContinuation<Void, Never>?
 
-        func releaseFirst() {
-            firstContinuation?.resume(returning: "B City")
+        func releaseFirst(with name: String = "B City") {
+            firstContinuation?.resume(returning: name)
             firstContinuation = nil
         }
 
@@ -3860,22 +3860,26 @@ struct LocationProviderTests {
         #expect(await geocoder.callCount() == 0)
     }
 
-    @Test("send clears a cached placemark when accepted coordinates change")
-    func send_clearsCachedPlacemarkWhenCoordinatesChange() async throws {
-        let coordA = CLLocationCoordinate2D(latitude: 39.7392, longitude: -104.9903)
-        let coordB = CLLocationCoordinate2D(latitude: 40.0150, longitude: -105.2705)
-        let timestamp = Date(timeIntervalSince1970: 3_000)
+    @Test("Same-cell placemark remains explicitly historical until geocoding finishes", arguments: ["A City", "B City", ""])
+    @MainActor func sameCellPlacemarkHandoff(replacement: String) async throws {
+        let coordA = CLLocationCoordinate2D(latitude: 39.51, longitude: -104.9999)
+        let coordB = CLLocationCoordinate2D(latitude: 39.51, longitude: -105.0001)
+        let hasher = SwiftyH3Hasher()
+        let cell = try hasher.h3Cell(for: coordA)
+        let nextCell = try hasher.h3Cell(for: coordB)
+        try #require(cell == nextCell)
+        let timestamp = Date.now - 2
         let cached = LocationSnapshot(
             coordinates: coordA,
             timestamp: timestamp,
             accuracy: 25,
             placemarkSummary: "A City",
-            h3Cell: sampleH3Cell
+            h3Cell: cell
         )
         let geocoder = CoordinateGateGeocoder()
         let provider = LocationProvider(
             geocoder: geocoder,
-            hasher: MockHasher(mode: .success(sampleH3Cell)),
+            hasher: hasher,
             snapshotCache: MockSnapshotCache(storedSnapshot: cached)
         )
 
@@ -3888,15 +3892,30 @@ struct LocationProviderTests {
         ))
         await geocoder.waitForFirstCall()
 
-        let accepted = try #require(await provider.snapshot())
+        let pending = await provider.snapshot()
+        await geocoder.releaseFirst(with: replacement)
+        let accepted = try #require(pending)
+        let completed = await waitUntilLocationSnapshot {
+            guard let latest = await provider.snapshot() else { return false }
+            return latest.hasSameObservation(as: accepted) && latest.previousPlacemarkWhileResolving == nil
+        }
+        #expect(completed)
         #expect(accepted.coordinates.latitude == coordB.latitude)
         #expect(accepted.coordinates.longitude == coordB.longitude)
         #expect(accepted.placemarkSummary == nil)
-
-        let resolution = Task { await provider.ensurePlacemark(for: accepted, timeout: 1) }
-        await geocoder.releaseFirst()
-        let resolved = await resolution.value
-        #expect(resolved.placemarkSummary == "B City")
+        func displayedName(_ observation: LocationSnapshot?, cutoff: Date?, at time: Date) -> String? {
+            HomeView.presentationSnapshot(
+                now: time, visibleRevision: nil, startupProjection: nil, currentContext: nil,
+                pipeline: HomeRefreshPipeline(), isUITestStaticMode: false, acceptedLocation: observation,
+                historicalCutoff: cutoff
+            ).locationDisplayName
+        }
+        #expect(displayedName(accepted, cutoff: accepted.reassessmentCellSince, at: .now) == "Last resolved · A City")
+        #expect(displayedName(accepted, cutoff: nil, at: .now) == "Current location")
+        #expect(displayedName(accepted, cutoff: timestamp, at: timestamp + LocationSession.foregroundMaximumAcceptedLocationAge)
+                == "Current location")
+        let resolved = try #require(await provider.snapshot())
+        #expect(displayedName(resolved, cutoff: timestamp, at: .now) == (replacement.isEmpty ? "Current location" : replacement))
         #expect(await geocoder.callCountValue() == 1)
     }
 

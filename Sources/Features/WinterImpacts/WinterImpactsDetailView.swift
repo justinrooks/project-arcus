@@ -87,6 +87,7 @@ private struct WinterImpactsDetailContent: View {
     let timeZone: TimeZone?
 
     private var savedForecastNotice: LocalizedStringKey? {
+        if projection.isHistorical { return "Last resolved forecast for the previous location." }
         let applicableProducts = ([day.overall] + day.components).filter {
             $0.validity == .valid || $0.validity == .notYetValid
         }
@@ -431,6 +432,7 @@ struct TodayWinterImpactsInputs {
     let isEnabled: () -> Bool
     var stationarySinceAt: (Date) -> Date? = { _ in nil }
     var allowsAssessment: (WSSIAcceptedAssessment) -> Bool = { _ in true }
+    var historicalCutoffAt: (Date) -> Date? = { _ in nil }
 
     private var applicableAssessment: WSSIAcceptedAssessment? {
         guard let assessment = accepted.wrappedValue, allowsAssessment(assessment) else { return nil }
@@ -449,7 +451,7 @@ struct TodayWinterImpactsInputs {
     func projection(at time: Date) -> WinterImpactsPresentation {
         .init(
             accepted: applicableAssessment, currentLocation: locationAt(time), enabled: isEnabled(), at: time,
-            stationarySince: stationarySinceAt(time)
+            stationarySince: stationarySinceAt(time), historicalCutoff: historicalCutoffAt(time)
         )
     }
 
@@ -492,7 +494,8 @@ struct TodayWinterImpactsScope: ViewModifier {
                 guard let locationSession else { return nil }
                 return locationSession.stationaryEvidenceStart(for: locationSession.acceptedCurrentPoint(at: time))
             },
-            allowsAssessment: { dependencies.wssi?.allowsPresentation(of: $0) == true }
+            allowsAssessment: { dependencies.wssi?.allowsPresentation(of: $0) == true },
+            historicalCutoffAt: { locationSession?.historicalContextCutoff(at: $0) }
         )
         content
             .environment(\.todayWinterImpacts, inputs)
@@ -511,10 +514,15 @@ struct TodayWinterImpactsScope: ViewModifier {
                     return
                 }
                 for await _ in await service.assessmentUpdates() {
-                    let update = try? await service.assessment(at: .now)
-                    guard !Task.isCancelled else { return }
-                    if let update, update.location == point, currentLocation(at: .now) == point {
+                    do {
+                        let update = try await service.assessment(at: .now)
+                        guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
+                        // A revision invalidation during the read already queued a replacement read.
+                        guard let update, update.location == point else { continue }
                         inputs.presentAccepted(update, reduceMotion: reduceMotion)
+                    } catch {
+                        guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
+                        if accepted?.location != point { accepted = nil }
                     }
                 }
             }
@@ -663,7 +671,8 @@ struct WinterImpactsRailButton: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Label {
-                        Text("Winter Impacts").todaySupportingText()
+                        Text(winter.projection.isHistorical ? "Winter Impacts · Previous location" : "Winter Impacts")
+                            .todaySupportingText()
                     } icon: {
                         Image(systemName: "snowflake")
                             .foregroundStyle(accent)
@@ -777,6 +786,7 @@ extension WSSISeverity.ImpactColorFamily {
 #if DEBUG
 struct WinterImpactsDetailFixture: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var connectivity: RuntimeConnectivityState
     private let offline: Bool
     private let location = WSSIAcceptedAssessment.Location(
@@ -800,6 +810,18 @@ struct WinterImpactsDetailFixture: View {
     @State private var hasFireAssessment = true
     @State private var calibrationWarning = false
     @State private var calibrationTime = Date.now
+    @State private var reassessmentArmed = false
+    @State private var resolvedPlacemark = false
+    @State private var resolvedFire = false
+
+    private var reassessmentScenario: String? {
+        ProcessInfo.processInfo.environment["UI_TESTS_LOCATION_REASSESSMENT"]
+    }
+
+    private var reassessmentLocation: WSSIAcceptedAssessment.Location {
+        .init(point: .init(latitude: moved ? 39.0001 : 39, longitude: -105), h3Cell: location.h3Cell,
+              observedAt: moved ? calibrationTime + 1 : calibrationTime)
+    }
 
     private var calibratesMotion: Bool {
         ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_CALIBRATION"] == "1"
@@ -822,7 +844,16 @@ struct WinterImpactsDetailFixture: View {
             ? .notAttempted : .manifestFailed(.httpStatus(503, retryAfterSeconds: nil))
 
         Group {
-            if calibratesMotion {
+            if reassessmentScenario != nil {
+                railToday
+                    .task { resolveReassessmentWinter() }
+                    .onChange(of: scenePhase) { _, phase in
+                        if phase == .active, reassessmentArmed {
+                            reassessmentArmed = false
+                            moved = true
+                        }
+                    }
+            } else if calibratesMotion {
                 railToday.task { setCalibrationForecast(.minor) }
             } else if railFixture {
                 railToday
@@ -860,15 +891,22 @@ struct WinterImpactsDetailFixture: View {
 
     private var railToday: some View {
         let alerts = fixtureAlerts
-        let calm = calmForecast || calibratesMotion
+        let testingReassessment = reassessmentScenario != nil
+        let calm = calmForecast || calibratesMotion || testingReassessment
+        let firePending = testingReassessment && moved && !resolvedFire
+        let placePending = testingReassessment && moved && !resolvedPlacemark
+        let crossed = reassessmentScenario == "crossing"
         return VStack(spacing: 0) {
             NavigationStack {
                 ScrollView {
                     SummaryView(
-                        locationDisplayName: "Test area",
+                        locationDisplayName: placePending ? "Last resolved · Test area" :
+                            (moved && resolvedPlacemark && crossed ? "New test area" : "Test area"),
                         stormRisk: calm ? .allClear : .enhanced,
                         severeRisk: calm ? .allClear : .tornado(probability: 0.10),
-                        fireRisk: hasFireAssessment ? (calm ? .clear : .elevated) : nil,
+                        fireRisk: firePending || !hasFireAssessment ? nil :
+                            (moved && resolvedFire && crossed ? .critical : (calm ? .clear : .elevated)),
+                        previousFireRisk: firePending ? .clear : nil,
                         alerts: alerts,
                         locationTimeZone: .gmt,
                         todayContentState: .current,
@@ -886,7 +924,9 @@ struct WinterImpactsDetailFixture: View {
             .environment(\.todayWinterImpacts, railInputs)
 
             Group {
-                if calibratesMotion {
+                if testingReassessment {
+                    reassessmentControls
+                } else if calibratesMotion {
                     calibrationControls
                 } else {
                     railControls
@@ -901,6 +941,7 @@ struct WinterImpactsDetailFixture: View {
     }
 
     private var fixtureAlerts: [AlertDTO] {
+        if reassessmentScenario != nil { return moved ? [warning] : [watch] }
         if calibratesMotion {
             return calibrationWarning ? [alert(title: "Severe Thunderstorm Warning", at: calibrationTime)] : []
         }
@@ -912,11 +953,36 @@ struct WinterImpactsDetailFixture: View {
             accepted: $liveAssessment,
             refreshActive: $refreshActive,
             locationAt: { _ in
-                moved ? .init(point: .init(latitude: 38, longitude: -105), h3Cell: 2, observedAt: .now) : location
+                if reassessmentScenario != nil { return reassessmentLocation }
+                return moved ? .init(point: .init(latitude: 38, longitude: -105), h3Cell: 2, observedAt: .now) : location
             },
             locationExpiry: { nil },
-            isEnabled: { true }
+            isEnabled: { true },
+            historicalCutoffAt: { _ in reassessmentScenario == nil ? nil : calibrationTime }
         )
+    }
+
+    private var reassessmentControls: some View {
+        HStack {
+            if moved {
+                Button("Resolve place") { resolvedPlacemark = true }
+                Button("Resolve Fire") { resolvedFire = true }
+                Button("Resolve winter", action: resolveReassessmentWinter)
+            } else {
+                Button("Arm reassessment") { reassessmentArmed = true }
+                    .accessibilityValue(reduceMotion ? "Reduce Motion on" : "Reduce Motion off")
+            }
+        }
+    }
+
+    private func resolveReassessmentWinter() {
+        let impact: WSSIPointAssessment.Impact = moved && reassessmentScenario == "crossing"
+            ? .noMatchUnknownCoverage : .match(.major)
+        let updated = WSSIAcceptedAssessment(
+            location: reassessmentLocation, periods: [period(1, .overallImpact, impact, now: calibrationTime)],
+            refreshStatus: .notAttempted
+        )
+        railInputs.presentAccepted(updated, reduceMotion: reduceMotion)
     }
 
     private var railControls: some View {

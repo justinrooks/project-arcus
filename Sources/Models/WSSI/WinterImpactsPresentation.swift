@@ -195,9 +195,10 @@ struct WinterImpactsPresentation: Sendable {
     let days: [Day]
     let location: WSSIAcceptedAssessment.Location?
     let refreshStatus: WSSIAcceptedAssessment.RefreshStatus?
+    let isHistorical: Bool
 
-    var heroDay: Day? { strongest { $0.heroSeverity } }
-    var morningDay: Day? { strongest { $0.morningSeverity } }
+    var heroDay: Day? { isHistorical ? nil : strongest { $0.heroSeverity } }
+    var morningDay: Day? { isHistorical ? nil : strongest { $0.morningSeverity } }
 
     /// The caller resolves hero precedence against alerts and other forecasts.
     func railDay(winterOwnsHero: Bool) -> Day? {
@@ -238,10 +239,12 @@ struct WinterImpactsPresentation: Sendable {
         currentLocation: WSSIAcceptedAssessment.Location?,
         enabled: Bool,
         at time: Date,
-        stationarySince: Date? = nil
+        stationarySince: Date? = nil,
+        historicalCutoff: Date? = nil
     ) {
         let applicable: WSSIAcceptedAssessment?
         let missing: Impact
+        var historical = false
         if !enabled {
             applicable = nil
             missing = .disabled
@@ -250,6 +253,17 @@ struct WinterImpactsPresentation: Sendable {
         }) ?? true {
             applicable = accepted
             missing = .unavailable
+        } else if let accepted, let currentLocation, let historicalCutoff,
+                  accepted.location.h3Cell == currentLocation.h3Cell,
+                  historicalCutoff <= accepted.location.observedAt,
+                  accepted.location.observedAt < currentLocation.observedAt,
+                  time < Self.observationExpiry(accepted.location),
+                  accepted.periods.contains(where: { period in
+                      period.assessment.revision.map { time < $0.validTo } == true
+                  }) {
+            applicable = accepted
+            missing = .unavailable
+            historical = true
         } else {
             applicable = nil
             missing = .offLocation
@@ -257,6 +271,7 @@ struct WinterImpactsPresentation: Sendable {
 
         location = applicable?.location
         refreshStatus = applicable?.refreshStatus
+        isHistorical = historical
         let assessments = applicable?.periods ?? []
         days = (1...3).map { day in
             func project(_ product: WSSIProduct) -> Product {

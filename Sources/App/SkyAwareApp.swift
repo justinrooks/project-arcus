@@ -33,6 +33,8 @@ struct SkyAwareApp: App {
     @State private var didBootstrapBGRefresh = false
     @State private var launchPresentation: LaunchPresentationState?
     @State private var onboardingLaunchContext = OnboardingLaunchContext()
+    @State private var completedFireReassessment: HomeVisibleRevision.Fire.Reassessment?
+    @State private var fireReassessmentID: UUID?
     private let currentDisclaimerVersion = 1
     // No physical-device run established a residual budget after core background work.
     private nonisolated static let allowsWSSIBackgroundAcquisition = false
@@ -193,11 +195,18 @@ struct SkyAwareApp: App {
             )
         }
         .onChange(of: foregroundFireObservation, initial: true) { _, current in
+            let id = UUID()
+            fireReassessmentID = id
             guard let deps, let current else { return }
             Task {
                 _ = try? await deps.homeIngestionCoordinator.enqueueAndWait(
                     .init(trigger: .foregroundFireObservation, fireObservation: current)
                 )
+                let projection = try? await deps.homeProjectionStore.currentFireProjection(for: current)
+                guard fireReassessmentID == id,
+                      deps.locationSession.acceptedCurrentPoint(at: .now)?.hasSameObservation(as: current) == true
+                else { return }
+                completedFireReassessment = .init(observation: current, projection: projection)
             }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
@@ -435,7 +444,7 @@ private extension SkyAwareApp {
                 )
             }
         } else {
-            HomeView()
+            HomeView(completedFireReassessment: completedFireReassessment)
         }
     }
 

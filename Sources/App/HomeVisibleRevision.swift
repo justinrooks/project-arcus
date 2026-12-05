@@ -7,25 +7,47 @@ struct HomeVisibleRevision: Sendable, Equatable {
     enum Fire: Sendable, Equatable {
         case legacy
         case point(HomeFireProjectionRecord?)
+        case historical(HomeFireProjectionRecord)
+
+        struct Reassessment: Equatable {
+            let observation: LocationSnapshot
+            let projection: HomeFireProjectionRecord?
+        }
 
         @MainActor static func current(
             _ committed: HomeFireProjectionRecord?, point: LocationSnapshot?, source: SPCAcceptedFire?, at time: Date,
-            stationarySince: Date? = nil
+            stationarySince: Date? = nil, historicalCutoff: Date? = nil, completed: Reassessment? = nil
         ) -> Self {
-            guard let committed, let point, let source else { return .point(nil) }
-            if committed.applies(to: point, source: source, at: time) { return .point(committed) }
+            guard let point, let source else { return .point(nil) }
+            let outcome = completed.flatMap { $0.observation.hasSameObservation(as: point) ? $0 : nil }
+            // The exact record can already be durable while the view's query is still observing the old row.
+            if let committed, committed.applies(to: point, source: source, at: time) { return .point(committed) }
+            if let observed = outcome?.projection, observed.applies(to: point, source: source, at: time) {
+                return .point(observed)
+            }
 
-            // A dated assessment can bridge a newer capture within the same uninterrupted point.
-            // The replacement still has to commit against its own exact observation.
-            guard let stationarySince, committed.observation.hasSamePoint(as: point),
-                  stationarySince <= committed.observation.timestamp, committed.observation.timestamp < point.timestamp,
+            guard let committed, committed.observation.timestamp < point.timestamp,
                   time < committed.observation.timestamp + LocationSession.foregroundMaximumAcceptedLocationAge,
                   source.id == committed.revision, source.isEffective(at: time) else { return .point(nil) }
-            return .point(committed)
+            if let stationarySince, stationarySince <= committed.observation.timestamp,
+               committed.observation.hasSamePoint(as: point) {
+                return .point(committed)
+            }
+            let lastUnavailable = completed.flatMap { $0.projection?.risk == nil ? $0.observation.timestamp : nil }
+            if outcome == nil, let historicalCutoff, committed.risk != nil,
+               max(historicalCutoff, lastUnavailable ?? .distantPast) <= committed.observation.timestamp,
+               committed.observation.h3Cell == point.h3Cell {
+                return .historical(committed)
+            }
+            return .point(nil)
         }
 
         @MainActor var observationExpiresAt: Date? {
-            guard case .point(let record) = self else { return nil }
+            let record: HomeFireProjectionRecord? = switch self {
+            case .legacy: nil
+            case .point(let record): record
+            case .historical(let record): record
+            }
             return record?.observation.timestamp.addingTimeInterval(LocationSession.foregroundMaximumAcceptedLocationAge)
         }
     }

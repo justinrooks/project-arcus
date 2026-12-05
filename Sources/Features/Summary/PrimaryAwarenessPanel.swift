@@ -23,6 +23,7 @@ struct PrimaryAwarenessPanel: View {
     let onOpenMapLayer: (MapLayer) -> Void
     let onOpenAlerts: () -> Void
     var winter: TodayWinterImpactsDisplay? = nil
+    var previousFireRisk: FireRiskLevel? = nil
 
     private var primaryState: SummaryAwarenessPrimaryState {
         SummaryAwarenessPrimaryState.resolve(
@@ -35,7 +36,8 @@ struct PrimaryAwarenessPanel: View {
             isSevereRiskResolving: resolutionState.isResolving(.severeRisk),
             isFireRiskResolving: resolutionState.isResolving(.fireRisk),
             isOffline: showsOfflineToken,
-            winter: winter?.projection
+            winter: winter?.projection,
+            hasHistoricalFire: previousFireRisk != nil
         )
     }
 
@@ -211,7 +213,7 @@ struct PrimaryAwarenessPanel: View {
 
     private var fireResolving: Bool {
         SummaryView.showsRiskResolvingPlaceholder(
-            hasRiskValue: fireRisk != nil,
+            hasRiskValue: fireRisk != nil || previousFireRisk != nil,
             todayContentState: todayContentState,
             showsOfflineToken: showsOfflineToken
         )
@@ -364,6 +366,7 @@ struct PrimaryAwarenessPanel: View {
     }
 
     var fireValue: String {
+        if let previousFireRisk { return previousFireRisk == .clear ? "None" : previousFireRisk.status }
         if fireUnavailable { return "Unavailable" }
         if fireRisk == nil, fireResolving { return "Getting risk…" }
         guard let fireRisk else { return "Unavailable" }
@@ -371,6 +374,7 @@ struct PrimaryAwarenessPanel: View {
     }
 
     private var fireSymbolName: String {
+        if previousFireRisk != nil { return "clock.arrow.trianglehead.2.counterclockwise.rotate.90" }
         if fireUnavailable { return "exclamationmark.circle" }
         if fireRisk == nil, fireResolving {
             return "clock.arrow.trianglehead.2.counterclockwise.rotate.90"
@@ -379,6 +383,7 @@ struct PrimaryAwarenessPanel: View {
     }
 
     var fireDetail: String {
+        if previousFireRisk != nil { return String(localized: "Last resolved for the previous location") }
         if fireUnavailable {
             return "Fire risk data is unavailable."
         }

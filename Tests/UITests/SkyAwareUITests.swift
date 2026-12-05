@@ -149,6 +149,64 @@ final class SkyAwareUITests: XCTestCase {
     }
 
     @MainActor
+    func testTodayHandoffAfterForegroundLocationReassessment() {
+        for scenario in ["equivalent", "crossing"] {
+            let app = XCUIApplication()
+            app.launchEnvironment["UI_TESTS_FORCE_ONBOARDING_COMPLETE"] = "1"
+            app.launchEnvironment["UI_TESTS_LOCATION_AUTH_MODE"] = "authorized"
+            app.launchEnvironment["UI_TESTS_SUPPRESS_LOCATION_RESTRICTED_SHEET"] = "1"
+            app.launchEnvironment["UI_TESTS_STATIC_HOME"] = "1"
+            app.launchEnvironment["UI_TESTS_WINTER_IMPACTS_DETAIL"] = "1"
+            app.launchEnvironment["UI_TESTS_LOCATION_REASSESSMENT"] = scenario
+            app.launch()
+
+            let arm = app.buttons["Arm reassessment"]
+            let scroll = app.scrollViews["summary-scroll"]
+            let hero = app.buttons["summary-primary-awareness"]
+            let rail = app.buttons["summary-winter-impacts-rail"]
+            let fire = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "Fire Risk")).firstMatch
+            let lastPlace = app.staticTexts["Last resolved · Test area"]
+            XCTAssertTrue(arm.waitForExistence(timeout: 10))
+            XCTAssertTrue(hero.label.contains("Tornado Watch"))
+            XCTAssertTrue(rail.exists)
+            arm.tap()
+            XCUIDevice.shared.press(.home)
+            app.activate()
+
+            let resolveFire = app.buttons["Resolve Fire"]
+            XCTAssertTrue(resolveFire.waitForExistence(timeout: 10))
+            XCTAssertTrue(hero.label.contains("Severe Thunderstorm Warning"))
+            XCTAssertTrue(lastPlace.exists)
+            XCTAssertTrue((fire.value as? String)?.contains("Last resolved") == true)
+            XCTAssertTrue(rail.label.contains("Previous location"))
+
+            resolveFire.tap()
+            XCTAssertFalse((fire.value as? String)?.contains("Last resolved") == true)
+            XCTAssertTrue(lastPlace.exists)
+            XCTAssertTrue(rail.label.contains("Previous location"))
+            app.buttons["Resolve place"].tap()
+            XCTAssertFalse(lastPlace.exists)
+            let expectedPlace = scenario == "crossing" ? "New test area" : "Test area"
+            XCTAssertTrue(app.staticTexts[expectedPlace].exists)
+            scrollToWinterRail(rail, in: scroll)
+            XCTAssertTrue(rail.isHittable)
+            attachScreenshot(app, named: "reassessment-previous-winter-\(scenario)")
+            rail.tap()
+
+            let previousNotice = app.staticTexts["Last resolved forecast for the previous location."]
+            XCTAssertTrue(previousNotice.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["winter-outlook-day-1"].isSelected)
+            app.buttons["Resolve winter"].tap()
+            XCTAssertTrue(previousNotice.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["winter-outlook-day-1"].isSelected)
+            let overall = app.staticTexts["winter-classification-Overall_Impact"]
+            XCTAssertEqual(overall.label, scenario == "crossing" ? "Forecast Unavailable" : "Major Impacts")
+            attachScreenshot(app, named: "reassessment-resolved-detail-\(scenario)")
+            app.terminate()
+        }
+    }
+
+    @MainActor
     func testWinterImpactsRailOpensComponentOnlyDay() {
         for appearance in ["light", "dark"] {
             let app = XCUIApplication()

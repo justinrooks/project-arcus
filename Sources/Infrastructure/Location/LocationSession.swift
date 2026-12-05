@@ -167,15 +167,20 @@ final class LocationSession: Sendable {
         return max(start, stationaryEvidenceNotBefore ?? .distantPast)
     }
 
+    /// Today may refer to an earlier capture as history only within this uninterrupted display region.
+    func historicalContextCutoff(at time: Date) -> Date? {
+        guard let since = acceptedCurrentPoint(at: time)?.reassessmentCellSince else { return nil }
+        return max(since, stationaryEvidenceNotBefore ?? .distantPast)
+    }
+
     /// A fix can still identify the user's last accepted location after its assessment window closes.
     var acceptedLocationForPresentation: LocationSnapshot? {
         usableLocation(currentSnapshot)
     }
 
     func foregroundFireObservation(in scenePhase: ScenePhase, at time: Date) -> LocationSnapshot? {
-        guard scenePhase == .active, var observation = acceptedCurrentPoint(at: time) else { return nil }
-        observation.placemarkSummary = nil
-        return observation
+        guard scenePhase == .active else { return nil }
+        return acceptedCurrentPoint(at: time)?.withoutPlacemark
     }
 
     private func acceptedPoint(_ snapshot: LocationSnapshot?, at time: Date) -> LocationSnapshot? {

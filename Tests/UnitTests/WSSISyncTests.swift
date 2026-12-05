@@ -1,4 +1,5 @@
 import Foundation
+import CoreLocation
 import SwiftData
 import SwiftUI
 import Testing
@@ -563,19 +564,35 @@ struct WSSISyncTests {
         #expect(recovered.periods[3].assessment.revision == retained.revision)
     }
 
-    @Test(.timeLimit(.minutes(1))) @MainActor
-    func stationaryCaptureKeepsAcceptedWinterMeaningWhileReassessmentWaits() async throws {
+    enum WinterReassessment: CaseIterable, Sendable {
+        case stationary, equivalentMove, boundaryCrossing
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: WinterReassessment.allCases) @MainActor
+    func winterMeaningWhileReassessmentWaits(scenario: WinterReassessment) async throws {
         let fixture = SyncFixture().replacingFirstSlot()
         let manifest = try fixture.manifest(advertised: 1)
         let url = try temporaryStore()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         try await seedForegroundStore(at: url, fixture: fixture, manifest: manifest)
         let time = try Date.ISO8601FormatStyle().parse("2026-11-24T00:00:00Z")
+        let initialPoint = CLLocationCoordinate2D(latitude: 0.4999, longitude: 0.5)
+        let replacementLatitude = switch scenario {
+        case .stationary: initialPoint.latitude
+        case .equivalentMove: 0.4998
+        case .boundaryCrossing: 0.5001
+        }
+        let replacementPoint = CLLocationCoordinate2D(latitude: replacementLatitude, longitude: 0.5)
+        let hasher = SwiftyH3Hasher()
+        let cell = try hasher.h3Cell(for: initialPoint)
+        try #require(hasher.h3Cell(for: replacementPoint) == cell)
         let original = WSSIAcceptedAssessment.Location(
-            point: .init(latitude: 0.25, longitude: 0.75), h3Cell: 1, observedAt: time
+            point: .init(latitude: initialPoint.latitude, longitude: initialPoint.longitude),
+            h3Cell: cell, observedAt: time
         )
         let fresh = WSSIAcceptedAssessment.Location(
-            point: original.point, h3Cell: original.h3Cell, observedAt: time + 10
+            point: .init(latitude: replacementPoint.latitude, longitude: replacementPoint.longitude),
+            h3Cell: cell, observedAt: time + 10
         )
         var location = original
         let gate = SyncGate()
@@ -608,7 +625,8 @@ struct WSSISyncTests {
         let inputs = TodayWinterImpactsInputs(
             accepted: .constant(accepted), refreshActive: .constant(false), locationAt: { _ in fresh },
             locationExpiry: { WinterImpactsPresentation.observationExpiry(fresh) }, isEnabled: { true },
-            stationarySinceAt: { _ in original.observedAt }
+            stationarySinceAt: { _ in original.observedAt },
+            historicalCutoffAt: { _ in original.observedAt }
         )
         let between = inputs.projection(at: fresh.observedAt)
         let primary = SummaryAwarenessPrimaryState.resolve(
@@ -616,16 +634,30 @@ struct WSSISyncTests {
             todayContentState: .current, isStormRiskResolving: false, isSevereRiskResolving: false,
             isFireRiskResolving: false, isOffline: false, winter: between
         )
-        await gate.release()
-        #expect(primary == .winter(day: 1, severity: .major))
-        #expect(between.railDay(winterOwnsHero: true)?.number == 1)
-        #expect(between.days[0].overall.impact == .match(.major))
+        if scenario == .stationary {
+            #expect(primary == .winter(day: 1, severity: .major))
+            #expect(between.railDay(winterOwnsHero: true)?.number == 1)
+            #expect(between.days[0].overall.impact == .match(.major))
+        } else {
+            #expect(between.isHistorical)
+            #expect(between.railDay(winterOwnsHero: false)?.number == 1)
+            #expect(between.days[0].overall.impact == .match(.major))
+            #expect(between.heroDay == nil)
+            #expect(between.morningDay == nil)
+            #expect(primary.source == .loading)
+        }
         let originalExpiry = WinterImpactsPresentation.observationExpiry(original)
         #expect(inputs.locationDeadlines.contains(originalExpiry))
         #expect(inputs.projection(at: originalExpiry).days[0].overall.impact == .offLocation)
+        await gate.release()
         let replacement = try #require(try await read.value)
         #expect(replacement.location == fresh)
-        #expect(replacement.periods.first?.assessment.impact == .match(.major))
+        let expected: WSSIPointAssessment.Impact = scenario == .boundaryCrossing ? .noMatchUnknownCoverage : .match(.major)
+        #expect(replacement.periods.first?.assessment.impact == expected)
+        let resolved = WinterImpactsPresentation(accepted: replacement, currentLocation: fresh,
+                                                enabled: true, at: fresh.observedAt)
+        #expect(!resolved.isHistorical)
+        #expect(resolved.railDay(winterOwnsHero: false)?.number == (scenario == .boundaryCrossing ? nil : 1))
     }
 
     @Test(.timeLimit(.minutes(1)))

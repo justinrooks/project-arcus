@@ -43,6 +43,7 @@
         "SkyAwareUITests\/testStormSetupRemainsUsableAtAccessibilityTextSize()",
         "SkyAwareUITests\/testStormSetupSummaryOpensDetail()",
         "SkyAwareUITests\/testTodayAcceptedMotionPreservesReadingsAndWarningSemantics()",
+        "SkyAwareUITests\/testTodayHandoffAfterForegroundLocationReassessment()",
         "SkyAwareUITests\/testTodayOutlookSummaryOpensDetail()",
         "SkyAwareUITests\/testSummaryAlertTapShowsSheetAndAlertTabTapShowsWatchDetailView()",
         "SkyAwareUITests\/testSummaryDoesNotShowLocationRequiredBlocksWhenLocationIsAuthorized()",
