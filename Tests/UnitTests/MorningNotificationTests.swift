@@ -222,7 +222,8 @@ struct MorningNotificationTests {
             ("pending", [], true, winterLocation),
             ("expired at end", [winterPeriod(1, impact: .match(.major), startsInHours: -24)], true, winterLocation),
             ("unavailable", [winterPeriod(1, impact: .unavailable, startsInHours: 0)], true, winterLocation),
-            ("unknown coverage", [winterPeriod(1, impact: .noMatchUnknownCoverage, startsInHours: 0)], true, winterLocation),
+            ("unknown applicability", [winterPeriod(1, impact: .noMatchUnknownApplicability, startsInHours: 0)], true, winterLocation),
+            ("no impact", [winterPeriod(1, impact: .noImpact, startsInHours: 0)], true, winterLocation),
             ("weather area", [winterPeriod(1, impact: .match(.winterWeatherArea), startsInHours: 0)], true, winterLocation),
             ("component only", [winterPeriod(1, product: .snowLoad, impact: .match(.extreme), startsInHours: 0)],
              true, winterLocation)

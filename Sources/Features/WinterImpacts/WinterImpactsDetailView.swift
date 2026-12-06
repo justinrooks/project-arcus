@@ -160,7 +160,7 @@ private struct WinterImpactHero: View {
     var body: some View {
         let colorFamily = day.overall.severity?.impactColorFamily
         let accent = colorFamily?.awarenessAccent ?? .winterForecastSupporting
-        let icon = day.overall.impact == .confirmedNoImpact && !day.hasConflictingNoImpact
+        let icon = day.overall.impact == .noImpact && !day.hasConflictingNoImpact
             ? "checkmark.circle" : "snowflake"
         VStack(alignment: .leading, spacing: 6) {
             Label {
@@ -331,8 +331,8 @@ private struct WinterImpactComponentRow: View {
                 if let meaning = component.meaning {
                     Text(meaning).font(.footnote).foregroundStyle(Color.winterForecastSupporting)
                 }
-                if component.impact == .noMatchUnknownCoverage {
-                    Text("Coverage is unverified.").font(.footnote).foregroundStyle(Color.winterForecastSupporting)
+                if component.impact == .noMatchUnknownApplicability, let explanation = component.sourceInterpretation {
+                    Text(explanation).font(.footnote).foregroundStyle(Color.winterForecastSupporting)
                 }
                 if day.componentHasHigherImpact(component) {
                     Text("Higher impact than Overall for this period.").font(.footnote).foregroundStyle(Color.winterForecastSupporting)
@@ -399,10 +399,8 @@ private struct WinterForecastInformation: View {
                                 } else {
                                     Text("No accepted source revision.")
                                 }
-                                if product.impact == .noMatchUnknownCoverage {
-                                    Text("Coverage is unverified for this location.")
-                                } else if product.impact == .confirmedNoImpact {
-                                    Text("No local impact confirmed.")
+                                if let explanation = product.sourceInterpretation {
+                                    Text(explanation)
                                 }
                             }
                             .foregroundStyle(Color.winterForecastSupporting)
@@ -727,7 +725,7 @@ struct WinterImpactsRailButton: View {
                             .font(winterOwnsHero ? .subheadline.weight(.semibold) : .subheadline)
                     }
                     if day.hasPeriodAlignedNoImpactConflict {
-                        Text("Overall shows no local impact.")
+                        Text("Overall indicates No Impact.")
                             .font(.caption)
                             .todaySupportingText()
                     }
@@ -880,9 +878,9 @@ struct WinterImpactsDetailFixture: View {
         let now = Date.now
         let retainedWindowShift: TimeInterval = railFixture ? 0 : -7_200
         let dayTwo = [
-            period(2, .overallImpact, .noMatchUnknownCoverage, now: now, windowShift: retainedWindowShift),
+            period(2, .overallImpact, .noMatchUnknownApplicability, now: now, windowShift: retainedWindowShift),
             period(2, .snowAmount, .match(.major), now: now),
-            period(2, .snowLoad, .confirmedNoImpact, now: now, windowShift: retainedWindowShift)
+            period(2, .snowLoad, .noImpact, now: now, windowShift: retainedWindowShift)
         ]
         let status: WSSIAcceptedAssessment.RefreshStatus = offline
             ? .notAttempted : .manifestFailed(.httpStatus(503, retryAfterSeconds: nil))
@@ -923,7 +921,7 @@ struct WinterImpactsDetailFixture: View {
                     .task {
                         let periods = heroDay.map { day in
                             let now = Date.now
-                            let ongoing = day == 2 ? [period(1, .overallImpact, .confirmedNoImpact, now: now)] : []
+                            let ongoing = day == 2 ? [period(1, .overallImpact, .noImpact, now: now)] : []
                             return ongoing + [
                                 period(day, .overallImpact, .match(day == 1 ? .moderate : .major), now: now),
                                 period(day, .snowAmount, .match(day == 1 ? .major : .minor), now: now),
@@ -936,7 +934,7 @@ struct WinterImpactsDetailFixture: View {
                 let accepted = WSSIAcceptedAssessment(location: location, periods: dayTwo + [
                     period(1, .overallImpact, .match(.moderate), now: now),
                     period(1, .snowLoad, .match(.winterWeatherArea), now: now),
-                    period(1, .iceAccumulation, .noMatchUnknownCoverage, now: now, windowShift: 7200),
+                    period(1, .iceAccumulation, .noMatchUnknownApplicability, now: now, windowShift: 7200),
                     period(1, .blowingSnow, .match(.major), now: now),
                     period(3, .overallImpact, .match(.major), expired: true, now: now),
                     period(3, .blowingSnow, .match(.major), expired: true, now: now)
@@ -1041,7 +1039,7 @@ struct WinterImpactsDetailFixture: View {
 
     private func resolveReassessmentWinter() {
         let impact: WSSIPointAssessment.Impact = moved && reassessmentScenario == "crossing"
-            ? .noMatchUnknownCoverage : .match(.major)
+            ? .noMatchUnknownApplicability : .match(.major)
         let updated = WSSIAcceptedAssessment(
             location: reassessmentLocation, periods: [period(1, .overallImpact, impact, now: calibrationTime)],
             refreshStatus: .notAttempted
@@ -1064,7 +1062,7 @@ struct WinterImpactsDetailFixture: View {
                 let now = Date.now
                 var periods = [period(2, .snowAmount, .match(.minor), now: now)]
                 if heroDay == nil {
-                    periods.append(period(2, .overallImpact, .confirmedNoImpact, now: now))
+                    periods.append(period(2, .overallImpact, .noImpact, now: now))
                 }
                 let updated = WSSIAcceptedAssessment(location: location, periods: periods, refreshStatus: .reconciled([]))
                 railInputs.presentAccepted(updated, reduceMotion: reduceMotion)
@@ -1091,7 +1089,7 @@ struct WinterImpactsDetailFixture: View {
 
     private func setCalibrationForecast(_ severity: WSSISeverity?) {
         let time = calibrationTime
-        let overall: WSSIPointAssessment.Impact = severity.map { .match($0) } ?? .confirmedNoImpact
+        let overall: WSSIPointAssessment.Impact = severity.map { .match($0) } ?? .noImpact
         var periods = [period(1, .overallImpact, overall, now: time)]
         if let severity {
             periods.append(period(1, .snowAmount, .match(severity), now: time))
