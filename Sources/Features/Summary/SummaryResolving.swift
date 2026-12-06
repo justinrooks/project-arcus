@@ -58,12 +58,21 @@ struct SummaryResolutionState: Equatable {
 }
 
 struct TodayActivityDot: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hasPassedDelay = false
     @State private var isOnscreen = false
 
     let isActive: Bool
     let accessibilityLabel: LocalizedStringKey
+
+    var onVisibilityChange: ((Bool) -> Void)? = nil
+
+    private var fill: Color {
+        colorScheme == .dark
+            ? Color(red: 0xA0 / 255, green: 0xB1 / 255, blue: 0xBD / 255)
+            : Color(red: 0x40 / 255, green: 0x54 / 255, blue: 0x62 / 255)
+    }
 
     private var showsDot: Bool {
         isActive && hasPassedDelay && isOnscreen
@@ -83,6 +92,7 @@ struct TodayActivityDot: View {
             .allowsHitTesting(false)
             .animation(SkyAwareMotion.activityFade(reduceMotion), value: showsDot)
             .onScrollVisibilityChange(threshold: 0.01) { isOnscreen = $0 }
+            .onChange(of: showsDot) { _, visible in onVisibilityChange?(visible) }
             .task(id: isActive) {
                 hasPassedDelay = false
                 guard isActive else { return }
@@ -99,11 +109,11 @@ struct TodayActivityDot: View {
     @ViewBuilder
     private var dot: some View {
         if reduceMotion {
-            Circle().fill(.secondary)
+            Circle().fill(fill)
         } else {
             PhaseAnimator([false, true]) { expanded in
                 Circle()
-                    .fill(.secondary)
+                    .fill(fill)
                     .scaleEffect(expanded ? 1 : 0.75)
                     .opacity(expanded ? 1 : 0.65)
             } animation: { _ in

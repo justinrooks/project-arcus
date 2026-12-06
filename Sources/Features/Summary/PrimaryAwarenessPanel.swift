@@ -78,13 +78,15 @@ struct PrimaryAwarenessPanel: View {
 
     private var headerRow: some View {
         HStack(spacing: 10) {
-            Label("Today's Awareness", systemImage: "checkmark.shield").symbolVariant(.fill)
-                .todaySectionLabel()
+            HStack(spacing: 8) {
+                Label("Today's Awareness", systemImage: "checkmark.shield").symbolVariant(.fill)
+                    .todaySectionLabel()
 
-            TodayActivityDot(
-                isActive: resolutionState.showsActivity(.stormRisk) && !showsOfflineToken,
-                accessibilityLabel: "Refreshing weather risks"
-            )
+                TodayActivityDot(
+                    isActive: resolutionState.showsActivity(.stormRisk) && !showsOfflineToken,
+                    accessibilityLabel: "Refreshing weather risks"
+                )
+            }
 
             Spacer(minLength: 12)
 

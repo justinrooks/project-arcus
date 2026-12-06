@@ -710,15 +710,21 @@ struct WinterImpactsRailButton: View {
         } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Label {
-                        Text(winter.projection.isHistorical ? "Winter Impacts · Previous location" : "Winter Impacts")
-                            .todaySupportingText()
-                    } icon: {
-                        Image(systemName: "snowflake")
-                            .foregroundStyle(accent)
-                            .accessibilityHidden(true)
+                    HStack(alignment: .lastTextBaseline, spacing: 8) {
+                        Label {
+                            Text(winter.projection.isHistorical ? "Winter Impacts · Previous location" : "Winter Impacts")
+                                .todaySupportingText()
+                        } icon: {
+                            Image(systemName: "snowflake")
+                                .foregroundStyle(accent)
+                                .accessibilityHidden(true)
+                        }
+                        .font(.footnote.weight(.medium))
+                        TodayActivityDot(
+                            isActive: winter.refreshActive,
+                            accessibilityLabel: "Refreshing Winter Impacts"
+                        )
                     }
-                    .font(.footnote.weight(.medium))
                     if let headline { Text(headline).font(.headline) }
                     if !hazards.isEmpty {
                         Text(hazards.joined(separator: " · "))
@@ -786,10 +792,6 @@ struct WinterImpactsRailButton: View {
         .accessibilityElement(children: .combine)
         .accessibilityHint("Opens the winter forecast details.")
         .accessibilityIdentifier("summary-winter-impacts-rail")
-        .overlay(alignment: .topTrailing) {
-            TodayActivityDot(isActive: winter.refreshActive, accessibilityLabel: "Refreshing Winter Impacts")
-                .padding(12)
-        }
         .keyframeAnimator(initialValue: CGFloat.zero, trigger: displayedImpacts) { content, offset in
             content.offset(y: offset)
         } keyframes: { _ in
