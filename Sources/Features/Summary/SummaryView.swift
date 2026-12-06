@@ -472,21 +472,16 @@ struct SummaryView: View {
                             onRefresh: onRefreshStormSetup
                         )
                     } label: {
-                        StormSetupSummaryCard(presentation: presentation.summaryPresentation)
+                        StormSetupSummaryCard(
+                            isRefreshing: isStormSetupRefreshInFlight && !showsOfflineToken && !isLocationUnavailable,
+                            presentation: presentation.summaryPresentation
+                        )
                     }
                     .buttonStyle(.plain)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .padding(.vertical, 8)
                     .contentShape(Rectangle())
                     .accessibilityIdentifier("summary-storm-setup-card")
-                    .overlay(alignment: .topTrailing) {
-                        TodayActivityDot(
-                            isActive: isStormSetupRefreshInFlight && !showsOfflineToken && !isLocationUnavailable,
-                            accessibilityLabel: "Refreshing Storm Setup"
-                        )
-                        .padding(.trailing, 38)
-                        .padding(.top, 30)
-                    }
                     .transition(.opacity)
                 }
             }

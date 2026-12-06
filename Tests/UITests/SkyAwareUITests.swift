@@ -1529,9 +1529,12 @@ final class SkyAwareUITests: XCTestCase {
         XCTAssertTrue(darkSummaryScrollView.waitForExistence(timeout: 10), "Expected Summary scroll view to exist in dark appearance.")
         let darkStormSetupCard = darkApp.buttons["summary-storm-setup-card"]
         scrollUntilHittable(darkStormSetupCard, in: darkSummaryScrollView)
-        let localActivity = darkApp.descendants(matching: .any)
-            .matching(NSPredicate(format: "label == %@", "Refreshing Storm Setup")).firstMatch
-        XCTAssertTrue(localActivity.waitForExistence(timeout: 2), "Expected accessible activity on cached Storm Setup.")
+        let refreshValue = NSPredicate(format: "value CONTAINS %@", "Refreshing Storm Setup")
+        XCTAssertTrue(
+            darkApp.buttons.matching(refreshValue).matching(identifier: "summary-storm-setup-card")
+                .firstMatch.waitForExistence(timeout: 2),
+            "Expected the cached Storm Setup card to expose its refresh activity."
+        )
         saveScreenshot(darkApp, named: "storm-setup-summary-dark")
         darkStormSetupCard.tap()
 

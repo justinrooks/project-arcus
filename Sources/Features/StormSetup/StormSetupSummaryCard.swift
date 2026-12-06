@@ -8,6 +8,9 @@
 import SwiftUI
 
 struct StormSetupSummaryCard: View {
+    @State private var showsRefreshActivity = false
+
+    var isRefreshing = false
     let presentation: StormSetupSummaryPresentation
 
     var body: some View {
@@ -44,7 +47,11 @@ struct StormSetupSummaryCard: View {
         .todayCardBackground(cornerRadius: SkyAwareRadius.card)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(presentation.accessibilityLabel)
-        .accessibilityValue(presentation.accessibilityValue)
+        .accessibilityValue(
+            showsRefreshActivity && isRefreshing
+                ? String(localized: "\(presentation.accessibilityValue). Refreshing Storm Setup")
+                : presentation.accessibilityValue
+        )
         .accessibilityHint(presentation.accessibilityHint)
     }
 
@@ -55,6 +62,10 @@ struct StormSetupSummaryCard: View {
                 .accessibilityHidden(true)
             Text("Storm Setup")
                 .todaySectionLabel()
+                .fixedSize(horizontal: false, vertical: true)
+            TodayActivityDot(isActive: isRefreshing, accessibilityLabel: "Refreshing Storm Setup") {
+                showsRefreshActivity = $0
+            }
             Spacer(minLength: 20)
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
