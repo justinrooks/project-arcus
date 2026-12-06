@@ -1,13 +1,16 @@
 # Release Notes
 
-## Unreleased
+## v1.6.0
 
 ## Overview
-This update improves how SkyAware shows local severe-weather risk when you move and when the Storm Prediction Center issues a new Day 1 outlook.
+SkyAware 1.6.0 adds optional Winter Impacts forecasts and keeps Today steadier as you move or conditions update.
 
 ## Highlights
-- After you move to a new area, Today, widgets, and the weather-awareness summary can use the still-valid Day 1 outlook to show risk for your new location while a replacement is unavailable.
-- When the next Day 1 outlook is published early, SkyAware keeps using the effective outlook. The new one can appear on the next eligible refresh after it takes effect.
+- Enable Winter Impacts to see relevant winter hazards on Today. Open Winter Outlook for the ongoing forecast, upcoming periods, and details on individual impacts like snow and ice.
+- Winter Outlook distinguishes a forecast of No Impact from unknown impact where coverage is uncertain. Qualifying winter impacts can also appear in Morning Summaries when enabled.
+- Today shows quiet refresh dots beside the sections still updating. The dots stay static with Reduce Motion, and your weather information stays visible during routine refreshes.
+- Storm, Severe, and Fire Risk can reassess your new location using still-valid outlooks. Today can show eligible previous-location context while local assessments finish. A Day 1 outlook published early becomes eligible once its forecast window starts.
+- Local warnings and watches retain priority when a separate outlook read fails, and updated alert styling helps distinguish different kinds of official alerts.
 
 ## v1.5.0
 
