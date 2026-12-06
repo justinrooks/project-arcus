@@ -1,10 +1,9 @@
-SkyAware 1.5.1 — What to test
+SkyAware 1.6.0 — What to test
 
-Highlights
-- Storm and Severe Risk can update for your new area using the still-valid Day 1 outlook while a replacement is unavailable.
-- An early Day 1 outlook can be picked up on an eligible refresh after it takes effect.
+- Enable Winter Impacts in Settings or during onboarding. When a forecast is available, open it from Today and check that the ongoing period opens first. Browse later periods and compare the timing and severity of individual impacts. Turn the feature off and check that winter content disappears.
+- If Winter Outlook shows No Impact or Impact unknown, check the explanation in Source details. If you receive a Morning Summary during a qualifying winter forecast, compare its winter conditions with Today.
+- Pull to refresh on Today in light and dark appearance. Check that the activity dots sit beside the relevant labels and the content stays in place. Repeat with larger text and Reduce Motion. Check that visible dots stay static with Reduce Motion and that the cards still open.
+- After moving, check Today for the new location. Watch how previous-location context gives way to the new Fire Risk and Winter Impacts assessments. Where available, compare the new Storm and Severe Risk with a risk widget and the weather-awareness Shortcut.
+- If a new Day 1 outlook is published early, check Today before it takes effect and refresh again after its valid time begins. Confirm the early outlook did not appear as current.
 
-What to test
-- After Today loads Storm and Severe Risk, check it again after moving to a different area. If an outlook update is temporarily unavailable, compare Today, your risk widget, and the weather-awareness Shortcut. Check whether they reflect the new area and flag any unexpected Risk Data Unavailable state while the prior outlook is still valid.
-- If you notice a Day 1 outlook published before its valid time, compare Today and Map before and after that time. Check that the new outlook does not appear as current early, then refresh or reopen the app after it takes effect and check that the new outlook appears.
-- If something looks wrong, include the time and time zone, which surfaces differed, and whether a refresh or reopening recovered the display.
+In feedback, include your device, iOS version, local time and time zone, and which screen or widget differed from what you expected.

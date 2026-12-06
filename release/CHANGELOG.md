@@ -1,15 +1,43 @@
 # Changelog
 
-## Unreleased
+## v1.6.0
 
-<!-- Public baseline: v1.5.0 (ee78d8a528e440277b90e27b3f213dcceb610645). Evidence through: 0fa9a24b5eca6ee36d644f001a076e4e7c69b680. -->
+<!-- Prepared TestFlight candidate. Public baseline: v1.5.0 (ee78d8a528e440277b90e27b3f213dcceb610645). Evidence through: d61f8f0cfe49b1bb96180c09703a2c19a953993d. -->
+
+### Features
+
+- Opt in to Winter Impacts during onboarding or in Settings. Today can highlight locally relevant winter impacts, and Winter Outlook opens to an ongoing forecast when one is available. Browse upcoming periods, see when impacts are expected, and explore individual impacts such as snow, ice, and blowing snow.
+<!-- evidence: 418679d, 5934b66, 1389d84, 50ad4ad, 4cb0a28, 71472d0, c460b17, 0e4f1cd -->
+- Winter Outlook distinguishes No Impact for eligible locations outside the impact areas of a complete forecast from unknown impact when geographic applicability is uncertain. Individual impacts retain their own timing and severity.
+<!-- evidence: 5a8b2d7, 4757b53 -->
+
+### UI / UX
+
+- Today keeps accepted content visible during routine refreshes and shows small, inline activity dots next to the sections still updating. The dots remain static with Reduce Motion, and pull to refresh remains available.
+<!-- evidence: 96155e5, e7210c9, 35c1c80 -->
+- Refined Today transitions as weather, alerts, and winter forecasts change, improved Winter Impacts contrast in light and dark appearance, and expanded visual distinctions among official weather alerts.
+<!-- evidence: ae97efe, e157d50, 157c1fc, dd20662, 5031078, dad2bf3 -->
 
 ### Reliability
 
 - After you move, Today, widgets, and the weather-awareness summary can show Storm and Severe Risk for the new area using the last accepted Day 1 outlook while it remains valid, even if a replacement is temporarily unavailable.
 <!-- evidence: dd462ef -->
 - When the Storm Prediction Center publishes the next Day 1 outlook early, SkyAware keeps using the effective outlook while it remains valid and the replacement has yet to take effect. An eligible refresh can accept the replacement once it takes effect. Older dated forecasts, incomplete sets, and inconsistent updates cannot replace the accepted outlook.
-<!-- evidence: dd462ef, a42cfd3, 0fa9a24 -->
+<!-- evidence: dd462ef, c151345 -->
+- Fire Risk can reassess still-valid outlooks at the new location, including moves within the same display area, without waiting for an unrelated alert refresh. Today can retain eligible previous-location context while Fire Risk and Winter Impacts reassess, and current warnings can take precedence immediately.
+<!-- evidence: 073d9be, a491437, 3753fc2, 4665757, 9b63aa8, 5b7e625 -->
+- Active National Weather Service warnings and watches remain eligible to lead Today when a separate outlook read fails.
+<!-- evidence: a0d4ed1, c65d0cf -->
+
+### Background & Notifications
+
+- Morning Summaries can include qualifying Winter Impacts when enabled, including a winter-only summary when Storm Prediction Center outlook information is unavailable for that summary.
+<!-- evidence: 78eb75b, 4e9782f, d05074b -->
+
+### Maintenance / Cleanup
+
+- Tightened redirect handling for installation registration requests.
+<!-- evidence: 5918b21 -->
 
 ## v1.5.0
 
