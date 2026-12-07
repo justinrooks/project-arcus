@@ -59,3 +59,55 @@ For a deterministic stationary scenario, complete captures at 0, 10, 20, and 30 
 Device diagnostics use `unchanged_signature_cadence` for suppression and `Presence stage=eligible` reasons `geography_change`, `scheduled_freshness`, and `retry_recovery` at preparation. Existing enrichment trace stages retain their privacy-safe identities. An unknown baseline (including after partial preparation or restart) uses `retry_recovery`; it does not assert that a previous POST failed. Confirm actual `post_started` and `signal_accepted` outcomes on device; tests do not establish APNs receipt or deployment state.
 
 Identical-capture retries retain the existing exact-request dedupe window. The new cadence applies to strictly newer captures. A newest durable intent admitted before an active older transfer acknowledges remains eligible for delivery; the new acknowledgment must not retroactively discard that already-admitted follow-up. Cadence suppression also advances the existing admission revision marker, so a late failed admission cannot recreate equivalent acknowledged work.
+
+## Representative pipeline baseline — #1050
+
+This is a pre-policy-change comparison record. Keep deterministic fixture counts and physical observations separate. A passing fixture establishes behavior for its injected inputs and clocks, not the frequency or duration of that behavior on iOS.
+
+### Physical capture and comparison
+
+Use the quick device recipe above on an unchanged, signed build. Record client build and source revision, device model and OS, network class, authorization and precision, Background App Refresh setting, and verified development Signal deployment/protocol. Record the observation window and all attempted sessions even when there is no accepted fix or wake. Use the same strata and stage definitions for the integrated comparison.
+
+| Stratum | Exercise | Physical evidence |
+| --- | --- | --- |
+| Cold foreground | Start capture before ordinary process launch. Distinguish restored state from the first newly accepted fix. | Not sampled |
+| Warm stationary | Resume the existing process and stay stationary through the cadence window. Count accepted and suppressed work separately. | Not sampled |
+| Local movement | Walk normally, tagging same-cell and boundary cases only if independently verified. | Not sampled |
+| Travel | Capture normal travel with the device unattended while driving. Keep rapid supersession distinct from transport failure. | Not sampled |
+| Significant-change and scheduled execution | Observe eligible Always-authorized significant-change callbacks and scheduled app refresh separately. Record no-grant windows without forcing callbacks. | Not sampled |
+| Failure and recovery | Use a controlled offline/reconnect window on the development installation. Record cancellation or expiration only if observed and distinguish retry from a fresh fix. | Not sampled |
+
+For each stratum report attempted windows, observed callbacks/grants, accepted observations, and completed, failed, missing, or censored traces. For a correlated trace, record acceptance-to-codes, acceptance-to-retained intent, acceptance-to-POST, and acceptance-to-accepted ACK, plus codes-to-retention and POST-to-ACK where both endpoints are visible. Keep initial H3 and later enrichment separate. For capture age use callback receipt minus original fix time only when both are available from approved local evidence, retaining only the duration. For wake gaps measure intervals between observed callbacks of the same kind while recording eligibility and observation window. The enrichment trace does not expose capture timestamps or prove that an unobserved wake occurred. Mark any unavailable interval as missing.
+
+Count points response classifications separately (live, local cache, 304 revalidation, fallback). A 304 revalidation contacted the network, a local cache hit did not, and fallback can follow a failed network attempt. Do not derive total network attempts from successful points completions or count a repository invocation as a request. Count actual client POST starts by shape and reason, and report accepted ACKs separately. Report same-capture H3/partial followed by a complete POST as a two-POST sequence, not automatically a duplicate. Count equivalent retransmission and obsolete work separately from intentional enrichment, retry after ambiguous delivery, and material changes. Report the denominator and any unmatched events. A validated ACK proves the client observed acceptance, not independent server readback, reconciliation, targeting, or APNs delivery.
+
+Use the [presence lifecycle validation](location-presence-lifecycle.md#physical-device-matrix) to record reopen/recovery and persistence evidence without exporting outbox contents. Collect resource data only when comparable on the same signed device with a stationary control. Keep raw captures private, and share only stage names, shapes, counts, durations, and redacted environment metadata. Do not export coordinates, cell or zone identifiers, tokens, installation IDs, or a timestamped route.
+
+No physical timing, actual network duplication rate, independent Signal readback, or resource measurements have been obtained for this issue. The physical phase gate remains open pending capture or explicit owner review of the missing evidence. The prior LOC-16 publication deferral above does not apply to #1050.
+
+### Deterministic comparison controls
+
+Run the unchanged fixtures on the revision used for the baseline and again on the integrated candidate. The retention callbacks, captured payloads, and simulated acknowledgments below are fixture boundaries, not live HTTP observations.
+
+| Fixture | Comparison control |
+| --- | --- |
+| `LocationSessionTests/enrichmentStartsAfterAdmissionAndStillRunsForSameCellMovement` | The fixture forces two distinct captures at the same coordinates. It retains the first and offers both observations for enrichment. The second offer is not proof of physical movement or a second GET. |
+| `LocationSessionTests/acceptedSameCellCadenceDoesNotBypassThroughEnrichment` | Four forced same-coordinate captures at 0/10/20/30 seconds produce two uploader invocations for the first capture, H3-only then complete, rather than four equivalent complete sends. |
+| `LocationSessionTests/completePresenceCadence` | A complete stationary sequence produces one fake upload. Changed geography remains eligible, including the return crossing. The freshness control becomes eligible at fixture time +300 s. Partial or lost-ACK cases still allow completion. Restart does not recover an acknowledged-cadence baseline. |
+| `LocationSessionTests/sharedBackgroundCadenceSurvivesCancelledDrainAndReopen` | Cancellation produces no fake delivery before reopen. One eligible pending intent survives and drains afterward, retaining the original capture time for stationary or the latest capture if movement intervenes. |
+| `LocationProviderTests/enrichmentAdmissionRecovery` | Injected consent or store failure does not send the failed upgrade. A bounded retry drains eligible work without replaying superseded geography. |
+| `LocationProviderTests/scheduledPresenceStopsActiveTransfer` | Injected expiration and task cancellation stop the suspended uploader and preserve the queued intent. Neither fixture exercises a real OS grant. |
+
+Run the six controls using the native unit lane:
+
+```sh
+tools/ci/run_test_lane.sh unit -jobs 4 \
+    '-only-testing:SkyAwareTests/LocationSessionTests/enrichmentStartsAfterAdmissionAndStillRunsForSameCellMovement()' \
+    '-only-testing:SkyAwareTests/LocationSessionTests/acceptedSameCellCadenceDoesNotBypassThroughEnrichment()' \
+    '-only-testing:SkyAwareTests/LocationSessionTests/completePresenceCadence(scenario:)' \
+    '-only-testing:SkyAwareTests/LocationSessionTests/sharedBackgroundCadenceSurvivesCancelledDrainAndReopen(moveWhileOffline:)' \
+    '-only-testing:SkyAwareTests/LocationProviderTests/enrichmentAdmissionRecovery(failure:superseded:)' \
+    '-only-testing:SkyAwareTests/LocationProviderTests/scheduledPresenceStopsActiveTransfer(cancel:)'
+```
+
+Baseline source revision `107776bff5bf30404596ccc6a6d16251049d88` passed all 6 selected tests (19 parameter-expanded executions, no failures or skips) in Debug, `SkyAware_Tests`, on an iPhone 17 simulator running iOS 26.5 (23F77), Xcode 27.2 (27B52). The finalized native result verified the exact six cases above. An initial selector invocation yielded zero tests and was excluded. Simulator case runtimes are not pipeline latency measurements.
