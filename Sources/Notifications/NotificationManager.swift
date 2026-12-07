@@ -32,7 +32,8 @@ struct NotificationManager: Sendable {
         interval: TimeInterval = 0.25,
         sound: UNNotificationSound = .default,
         badge: NSNumber = 0,
-        repeats: Bool = false
+        repeats: Bool = false,
+        allowsDelivery: @escaping @Sendable () async -> Bool = { true }
     ) async -> Bool {
         let notificationReq = UNMutableNotificationContent()
         notificationReq.title = title
@@ -44,20 +45,38 @@ struct NotificationManager: Sendable {
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: repeats)
         let request = UNNotificationRequest(identifier: id, content: notificationReq, trigger: trigger)
         
-        return await internalNotify(request: request)
+        return await internalNotify(request: request, allowsDelivery: allowsDelivery)
     }
     
     /// Sends the notification with checks for authorization every time
-    private func internalNotify(request: UNNotificationRequest) async -> Bool {
-        let authType = await checkAuthorized()
+    private func internalNotify(request: UNNotificationRequest,
+                                allowsDelivery: @Sendable () async -> Bool) async -> Bool {
+        let center = UNUserNotificationCenter.current()
+        return await submitIfAuthorized(
+            authorizationStatus: { await checkAuthorized() },
+            requestPermission: { await requestAuthorization() },
+            allowsDelivery: allowsDelivery,
+            submit: { try await center.add(request) }
+        )
+    }
+
+    /// Keep the final eligibility check on the far side of the OS permission awaits.
+    func submitIfAuthorized(
+        authorizationStatus: () async -> UNAuthorizationStatus,
+        requestPermission: () async -> Bool,
+        allowsDelivery: () async -> Bool,
+        submit: () async throws -> Void
+    ) async -> Bool {
+        let authType = await authorizationStatus()
+        guard await allowsDelivery(), BackgroundRefreshExecutionContext.permitsCurrentWork else { return false }
 
         do {
-            let center = UNUserNotificationCenter.current()
             switch authType {
             case .notDetermined:
-                let result = await requestAuthorization()
+                let result = await requestPermission()
+                guard await allowsDelivery(), BackgroundRefreshExecutionContext.permitsCurrentWork else { return false }
                 if result {
-                    try await center.add(request)
+                    try await submit()
                     return true
                 } else {
                     logger.error("Error authorizing notifications")
@@ -66,7 +85,7 @@ struct NotificationManager: Sendable {
             case .denied:
                 return false
             case .authorized, .provisional, .ephemeral:
-                try await center.add(request)
+                try await submit()
                 return true
             @unknown default:
                 logger.warning("Unknown authorization status")

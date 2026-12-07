@@ -2752,6 +2752,35 @@ struct HomeRefreshPipelineTests {
         #expect(await movedWeather.callCount() == 1)
     }
 
+    @Test("fresh scheduled fix alone forces the existing weather lane",
+          arguments: ["matching", "cached", "superseded"])
+    func freshScheduledFixPreservesWeatherProviderOpportunity(scenario: String) async throws {
+        let context = makeContext(timestamp: Date.now.timeIntervalSince1970 - 1)
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let projectionStore = HomeProjectionStore(modelContainer: try TestStore.container(for: [HomeProjection.self]))
+        let initial = makeWeatherExecutor(weather: FakeWeatherClient(weather: sampleWeather()), context: context,
+            projectionStore: projectionStore, feedStateStore: FeedStateStore(directoryURL: directory))
+        _ = try await initial.run(plan: weatherPlan(for: context, forced: true))
+
+        let weather = FakeWeatherClient(weather: sampleWeather())
+        let scheduled = makeWeatherExecutor(weather: weather, context: context, projectionStore: projectionStore,
+                                             feedStateStore: FeedStateStore(directoryURL: directory))
+        var weatherPlan = HomeIngestionPlan(request: .init(trigger: .backgroundRefresh))
+        weatherPlan.lanes = [.weather]
+        let plan = weatherPlan
+        let execution = BackgroundRefreshExecutionContext(budget: .standard(start: .now))
+        if scenario != "cached" {
+            execution.recordScheduledFix(.init(coordinates: context.snapshot.coordinates,
+                timestamp: scenario == "matching" ? context.snapshot.timestamp : context.snapshot.timestamp - 1,
+                accuracy: context.snapshot.accuracy))
+        }
+        _ = try await BackgroundRefreshExecutionContext.$current.withValue(execution) {
+            try await scheduled.run(plan: plan)
+        }
+        #expect(await weather.callCount() == (scenario == "matching" ? 1 : 0))
+    }
+
     @Test("weather fetch failure preserves the projection and remains due after reopen")
     func weatherAdmission_failedFetchRemainsRetryEligible() async throws {
         let context = makeContext()

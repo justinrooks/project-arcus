@@ -310,6 +310,54 @@ struct BackgroundOrchestratorCadenceTests {
         #expect((await setup.spc.queriedPoints()).isEmpty)
     }
 
+    @Test("Only a matching fresh scheduled fix preserves the background watch opportunity",
+          arguments: ["matching", "cached", "superseded", "noWeather"])
+    func scheduledWatchEvaluationFollowsFreshCapture(scenario: String) async throws {
+        let timestamp = Date.now - 1
+        let location = Self.makeContext(coordinates: .init(latitude: 39.7392, longitude: -104.9903),
+                                        timestamp: timestamp, placemarkSummary: "Denver, CO")
+        let coordinator = RecordingHomeIngestionCoordinator(
+            snapshot: scenario == "noWeather" ? .empty : .init(locationSnapshot: location.snapshot))
+        let drainer = RecordingPendingUploadDrainer()
+        let evaluated = Mutex(0)
+        let setup = try await makeSystem(
+            activeMesos: [], activeAlerts: [],
+            settings: .init(morningSummariesEnabled: false, mesoNotificationsEnabled: false),
+            pendingUploadDrainer: drainer, coordinator: coordinator,
+            evaluateScheduledFixWatch: { snapshot, _ in
+                #expect(snapshot.hasSameObservation(as: location.snapshot))
+                evaluated.withLock { $0 += 1 }
+                return true
+            },
+            executionContextFactory: { start in
+                let context = BackgroundRefreshExecutionContext(budget: .standard(start: start))
+                if scenario != "cached" {
+                    context.recordScheduledFix(.init(coordinates: location.snapshot.coordinates,
+                        timestamp: scenario == "matching" ? timestamp : timestamp - 1,
+                        accuracy: location.snapshot.accuracy))
+                }
+                return context
+            }
+        )
+        let outcome = await setup.orchestrator.run()
+        #expect(await coordinator.requestCount() == 1)
+        #expect(await drainer.boundedDrainCount() == (scenario == "cached" ? 1 : 2))
+        #expect(evaluated.withLock { $0 } == (scenario == "matching" ? 1 : 0))
+        #expect(outcome.didNotify == (scenario == "matching"))
+    }
+
+    @Test("A late orchestration start cannot replace the app-entry work deadline")
+    func scheduledRunKeepsOriginalGrantDeadline() async throws {
+        let coordinator = RecordingHomeIngestionCoordinator()
+        let setup = try await makeSystem(activeMesos: [], activeAlerts: [],
+            settings: .init(morningSummariesEnabled: false, mesoNotificationsEnabled: false),
+            coordinator: coordinator)
+        let run = await setup.orchestrator.beginRun()
+        let expiredWork = BackgroundRefreshBudget.standard(start: .now - .seconds(26))
+        _ = await setup.orchestrator.run(run, grantBudget: expiredWork)
+        #expect(await coordinator.requestCount() == 0)
+    }
+
     @Test("Background refresh drains pending uploads before unified ingestion starts")
     func backgroundRefresh_drainsPendingUploadsBeforeUnifiedIngestionStarts() async throws {
         let container = try await MainActor.run { try TestStore.container(for: [BgRunSnapshot.self]) }
@@ -1888,6 +1936,7 @@ private extension BackgroundOrchestratorCadenceTests {
         outlookReadError: URLError? = nil,
         winterAssessmentSource: BackgroundOrchestrator.WinterAssessmentSource? = nil,
         morningNow: @escaping @Sendable () -> Date = { .now },
+        evaluateScheduledFixWatch: @escaping @Sendable (LocationSnapshot, [AlertDTO]) async -> Bool = { _, _ in false },
         executionContextFactory: @escaping @Sendable (
             ContinuousClock.Instant
         ) -> BackgroundRefreshExecutionContext = {
@@ -1970,6 +2019,7 @@ private extension BackgroundOrchestratorCadenceTests {
             cadence: CadencePolicy(),
             notificationSettingsProvider: settingsProvider ?? StaticSettingsProvider(settings: settings),
             pendingUploadDrainer: pendingUploadDrainer,
+            evaluateScheduledFixWatch: evaluateScheduledFixWatch,
             morningFireAssessment: Self.acceptedMorningFire,
             winterAssessmentSource: winterAssessmentSource,
             morningNow: morningNow,

@@ -15,6 +15,13 @@ struct LocationManagerTests {
         private(set) var requestLocationCount = 0
         private(set) var significantStartCount = 0
         private(set) var significantStopCount = 0
+        // Test cases deliver delegate callbacks explicitly. Registering the real
+        // delegate would also deliver Core Location's initial authorization event.
+        private weak var testDelegate: (any CLLocationManagerDelegate)?
+        override var delegate: (any CLLocationManagerDelegate)? {
+            get { testDelegate }
+            set { testDelegate = newValue }
+        }
         override func startMonitoringSignificantLocationChanges() { significantStartCount += 1 }
         override func stopMonitoringSignificantLocationChanges() { significantStopCount += 1 }
 
@@ -66,6 +73,148 @@ struct LocationManagerTests {
             if failing { continuation?.resume(throwing: CLError(.locationUnknown)) }
             else { continuation?.resume() }
         }
+    }
+
+    @Test("scheduled one-shot uses the awaiting grant, not a second UIKit assertion", arguments: [false, true])
+    @MainActor
+    func scheduledOneShotOwnsCallback(cancelled: Bool) async throws {
+        let core = StubAuthorizationManager(status: .authorizedAlways)
+        let accepted = Mutex(0)
+        var assertions = 0
+        let manager = LocationManager(manager: core, onUpdate: { _ in .rejected }, onBackgroundUpdate: { _ in
+            accepted.withLock { $0 += 1 }
+            return .accepted
+        })
+        manager.runBackgroundPresence = { _ in assertions += 1; return .rejected }
+        manager.updateMode(for: .background)
+        let task = Task {
+            await BackgroundRefreshExecutionContext.$current.withValue(.init(budget: .standard(start: .now))) {
+                await manager.refreshCurrentLocation(timeout: 3)
+            }
+        }
+        defer { task.cancel() }
+        try #require(await waitUntil { core.requestLocationCount == 1 })
+        if cancelled {
+            task.cancel()
+            #expect(await task.value == false)
+        }
+        await manager.receiveLocation(
+            CLLocation(coordinate: .init(latitude: 39, longitude: -105), altitude: 0,
+                       horizontalAccuracy: 15, verticalAccuracy: 0, timestamp: .now)
+        )
+        #expect(await task.value == !cancelled)
+        #expect(assertions == 0)
+        #expect(accepted.withLock { $0 } == (cancelled ? 0 : 1))
+    }
+
+    @Test("Scheduled timeout while accepting its callback does not report a fix")
+    @MainActor
+    func scheduledTimeoutContinuesThroughAdmission() async throws {
+        let core = StubAuthorizationManager(status: .authorizedAlways)
+        let timer = AsyncStream<Void>.makeStream()
+        let admitted = AsyncStream<Void>.makeStream()
+        let releaseAdmission = AsyncStream<Void>.makeStream()
+        defer { timer.continuation.finish(); admitted.continuation.finish(); releaseAdmission.continuation.finish() }
+        let manager = LocationManager(manager: core, onUpdate: { _ in .rejected }, onBackgroundUpdate: { _ in
+            admitted.continuation.yield(())
+            for await _ in releaseAdmission.stream { break }
+            return .accepted
+        }, oneShotTimeoutSleep: { _ in for await _ in timer.stream { break } })
+        manager.updateMode(for: .background)
+        let context = BackgroundRefreshExecutionContext(budget: .standard(start: .now))
+        let waiter = Task {
+            await BackgroundRefreshExecutionContext.$current.withValue(context) {
+                await manager.refreshCurrentLocation(timeout: 3)
+            }
+        }
+        defer { waiter.cancel() }
+        try #require(await waitUntil { core.requestLocationCount == 1 })
+        await manager.receiveLocation(
+            CLLocation(coordinate: .init(latitude: 39, longitude: -105), altitude: 0,
+                       horizontalAccuracy: 15, verticalAccuracy: 0, timestamp: .now)
+        )
+        let entered = try await withTimeout(timeout: 3) {
+            var iterator = admitted.stream.makeAsyncIterator()
+            return await iterator.next() != nil
+        }
+        #expect(entered)
+        timer.continuation.yield(())
+        #expect(await waiter.value == false)
+    }
+
+    @Test("A cancelled scheduled waiter does not retire a coalesced foreground waiter",
+          arguments: [false, true])
+    @MainActor
+    func mixedWaiterOwnership(cancelDuringAcceptance: Bool) async throws {
+        let core = StubAuthorizationManager(status: .authorizedAlways)
+        let registrations = AsyncStream<Void>.makeStream()
+        let entered = AsyncStream<Void>.makeStream()
+        let proceed = AsyncStream<Void>.makeStream()
+        defer {
+            registrations.continuation.finish()
+            entered.continuation.finish()
+            proceed.continuation.finish()
+        }
+        let manager = LocationManager(manager: core, onUpdate: { _ in
+            if cancelDuringAcceptance {
+                entered.continuation.yield(())
+                for await _ in proceed.stream { break }
+            }
+            return .accepted
+        }, onBackgroundUpdate: { _ in
+            Issue.record("A live foreground waiter must not depend on the scheduled owner's sink")
+            return .rejected
+        }, foregroundUpdates: { _ in }, oneShotTimeoutSleep: { _ in
+            // Each waiter owns an independent timer which stays parked until canceled.
+            let parked = AsyncStream<Void>.makeStream()
+            registrations.continuation.yield(())
+            for await _ in parked.stream {}
+            try Task.checkCancellation()
+        })
+        manager.updateMode(for: .active)
+        defer { manager.updateMode(for: .inactive) }
+        let scheduled = Task {
+            await BackgroundRefreshExecutionContext.$current.withValue(.init(budget: .standard(start: .now))) {
+                await manager.refreshCurrentLocation(timeout: 3)
+            }
+        }
+        defer { scheduled.cancel() }
+        func waitForRegistration() async throws {
+            let didRegister = try await withTimeout(timeout: 10) {
+                var iterator = registrations.stream.makeAsyncIterator()
+                return await iterator.next() != nil
+            }
+            try #require(didRegister)
+        }
+        try await waitForRegistration()
+        let foreground = Task { await manager.refreshCurrentLocation(timeout: 3) }
+        defer { foreground.cancel() }
+        try await waitForRegistration()
+        func deliverFix() async {
+            await manager.receiveLocation(
+                CLLocation(coordinate: .init(latitude: 39, longitude: -105), altitude: 0,
+                           horizontalAccuracy: 15, verticalAccuracy: 0, timestamp: .now)
+            )
+        }
+        if cancelDuringAcceptance {
+            let delivery = Task { await deliverFix() }
+            defer { delivery.cancel() }
+            let didEnter = try await withTimeout(timeout: 10) {
+                var iterator = entered.stream.makeAsyncIterator()
+                return await iterator.next() != nil
+            }
+            try #require(didEnter)
+            scheduled.cancel()
+            #expect(await scheduled.value == false)
+            proceed.continuation.yield(())
+            await delivery.value
+        } else {
+            scheduled.cancel()
+            #expect(await scheduled.value == false)
+            await deliverFix()
+        }
+        #expect(await foreground.value)
+        #expect(core.requestLocationCount == 1)
     }
 
     @Test @MainActor
@@ -910,12 +1059,19 @@ struct LocationSessionTests {
 
     private actor ActivationPreparationGate {
         var holds: Bool
-        var entered = false
         var continuation: CheckedContinuation<Void, Never>?
-        init(holds: Bool) { self.holds = holds }
+        let onHold: @Sendable () -> Void
+        init(holds: Bool, onHold: @escaping @Sendable () -> Void) {
+            self.holds = holds
+            self.onHold = onHold
+        }
         func read() async -> String {
-            entered = true
-            if holds { await withCheckedContinuation { continuation = $0 } }
+            if holds {
+                await withCheckedContinuation {
+                    continuation = $0
+                    onHold()
+                }
+            }
             return "test"
         }
         func release() { holds = false; continuation?.resume(); continuation = nil }
@@ -929,9 +1085,11 @@ struct LocationSessionTests {
         let suite = "activation-phase-\(UUID())"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let store = UserDefaultsLocationUploadQueueStore(suiteName: suite, key: "pending")
-        let held = RecoveringQueueStore(backing: store, fails: false)
+        let checkpoint = AsyncStream<Bool>.makeStream()
+        defer { checkpoint.continuation.finish() }
+        let held = RecoveringQueueStore(backing: store, fails: false, onHold: { checkpoint.continuation.yield(true) })
         if !holdPreparation { await held.holdSave() }
-        let preparation = ActivationPreparationGate(holds: holdPreparation)
+        let preparation = ActivationPreparationGate(holds: holdPreparation, onHold: { checkpoint.continuation.yield(true) })
         let uploader = CancellablePresenceUploader()
         await uploader.unblock()
         let pusher = LocationSnapshotPusher(locationUploader: uploader,
@@ -955,21 +1113,23 @@ struct LocationSessionTests {
             onForegroundActivation: { eligible in
                 await admission.retryForegroundAdmission(isEligible: eligible)
                 if eligible() { await pusher.drainPendingUploads() }
+                checkpoint.continuation.yield(false)
                 finished.continuation.yield(())
             }, foregroundUpdates: { _ in })
         manager.updateMode(for: .active)
-        let reached = await waitUntilAsync {
-            if holdPreparation { return await preparation.entered }
-            return await held.suspended
-        }
-        if !reached {
-            // Retire the activation and open both gates before the requirement can throw.
-            // Cancellation alone does not resume a checked continuation.
+        let reached: Bool
+        do {
+            reached = try await withTimeout(timeout: 10) {
+                var iterator = checkpoint.stream.makeAsyncIterator()
+                return await iterator.next() == true
+            }
+        } catch {
             manager.updateMode(for: .inactive)
             await held.releaseSave()
             await preparation.release()
+            throw error
         }
-        try #require(reached, "Foreground activation did not reach the selected test gate")
+        try #require(reached, "Foreground activation finished without suspending at the selected boundary")
         manager.updateMode(for: .background)
         if reactivateBeforeRelease { manager.updateMode(for: .active) }
         await held.releaseSave()
@@ -999,16 +1159,24 @@ struct LocationSessionTests {
         var hold = false
         var suspended = false
         var gate: CheckedContinuation<Void, Never>?
+        let onHold: @Sendable () -> Void
         func holdSave() { hold = true }
         func releaseSave() { hold = false; gate?.resume(); gate = nil }
-        init(backing: any LocationUploadQueueStoring, fails: Bool) { self.backing = backing; self.fails = fails }
+        init(backing: any LocationUploadQueueStoring, fails: Bool, onHold: @escaping @Sendable () -> Void = {}) {
+            self.backing = backing
+            self.fails = fails
+            self.onHold = onHold
+        }
         func recover() { fails = false }
         func loadPendingRequests() async -> [PersistedLocationUploadRequest] { await backing.loadPendingRequests() }
         func savePendingRequests(_ requests: [PersistedLocationUploadRequest]) async throws {
             if fails { throw URLError(.cannotWriteToFile) }
             if hold {
                 suspended = true
-                await withCheckedContinuation { gate = $0 }
+                await withCheckedContinuation {
+                    gate = $0
+                    onHold()
+                }
             }
             try await backing.savePendingRequests(requests)
         }

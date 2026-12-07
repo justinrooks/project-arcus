@@ -12,8 +12,14 @@ struct Sender: NotificationSending {
     private let logger = Logger.notificationsSender
     
     func send(title: String, body: String, subtitle: String, id: String) async -> Bool {
+        await send(title: title, body: body, subtitle: subtitle, id: id, allowsDelivery: { true })
+    }
+
+    func send(title: String, body: String, subtitle: String, id: String,
+              allowsDelivery: @escaping @Sendable () async -> Bool) async -> Bool {
         logger.info("Sending notification")
-        let didSchedule = await NotificationManager.shared.notify(title: title, subtitle: subtitle, body: body, id: id)
+        let didSchedule = await NotificationManager.shared.notify(title: title, subtitle: subtitle, body: body, id: id,
+                                                                  allowsDelivery: allowsDelivery)
         if didSchedule {
             logger.notice("Notification scheduled")
         }

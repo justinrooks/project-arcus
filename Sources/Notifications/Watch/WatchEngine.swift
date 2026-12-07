@@ -28,7 +28,8 @@ struct WatchEngine: Sendable {
         self.sender = sender
     }
 
-    func run(ctx: NotificationContext, alerts: [AlertDTO]) async -> Bool {
+    func run(ctx: NotificationContext, alerts: [AlertDTO],
+             allowsDelivery: @escaping @Sendable () async -> Bool = { true }) async -> Bool {
         let watchContext = WatchContext(
             now: ctx.now,
             localTZ: ctx.localTZ,
@@ -43,11 +44,17 @@ struct WatchEngine: Sendable {
         logger.debug("Checking watch gate")
         guard await gate.allow(event, now: watchContext.now) else { return false }
 
+        guard await allowsDelivery(), BackgroundRefreshExecutionContext.permitsCurrentWork else {
+            await gate.finish(event, didSchedule: false)
+            return false
+        }
+
         logger.debug("Building watch notification")
         let message = composer.compose(event)
 
         logger.info("Sending watch notification")
-        let didSchedule = await sender.send(title: message.title, body: message.body, subtitle: message.subtitle, id: event.key)
+        let didSchedule = await sender.send(title: message.title, body: message.body, subtitle: message.subtitle,
+                                            id: event.key, allowsDelivery: allowsDelivery)
         await gate.finish(event, didSchedule: didSchedule)
 
         if didSchedule { logger.notice("Watch notification scheduled") }

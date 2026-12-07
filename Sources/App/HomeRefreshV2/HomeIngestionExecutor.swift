@@ -470,21 +470,28 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
     }
 
     private func runScoped(
-        plan: HomeIngestionPlan,
+        plan inputPlan: HomeIngestionPlan,
         progress: HomeIngestionRunProgress,
         executionMode: HTTPExecutionMode
     ) async throws -> HomeSnapshot {
         let startedAt = Date()
-        environment.logger.info("Executing home ingestion plan={\(plan.logDescription)}")
-        await progress.report(.started(.location(plan.lanes)))
+        environment.logger.info("Executing home ingestion plan={\(inputPlan.logDescription)}")
+        await progress.report(.started(.location(inputPlan.lanes)))
         let context = await resolveContext(
-            for: plan.locationRequest,
-            isScheduledBackgroundRefresh: plan.isScheduledBackgroundRefresh,
-            uploadSource: uploadSource(for: plan),
-            uploadReason: uploadReason(for: plan),
+            for: inputPlan.locationRequest,
+            isScheduledBackgroundRefresh: inputPlan.isScheduledBackgroundRefresh,
+            uploadSource: uploadSource(for: inputPlan),
+            uploadReason: uploadReason(for: inputPlan),
             using: environment.locationSession
         )
-        await progress.report(context == nil ? .skipped(.location(plan.lanes)) : .completed(.location(plan.lanes)))
+        await progress.report(context == nil ? .skipped(.location(inputPlan.lanes)) : .completed(.location(inputPlan.lanes)))
+        var preparedPlan = inputPlan
+        if inputPlan.isScheduledBackgroundRefresh, let observation = context?.snapshot,
+           BackgroundRefreshExecutionContext.current?.matchesScheduledFix(observation) == true {
+            // Preserve the weather refresh formerly offered by the overlapping SLC inputPlan.
+            preparedPlan.forcedLanes.insert(.weather)
+        }
+        let plan = preparedPlan
         let now = Date()
         let hotFeedID = context.map { "home.hot.\(HomeProjection.projectionKey(for: $0))" }
         let weatherFeedID = context.map { "home.weather.\(HomeProjection.projectionKey(for: $0))" }

@@ -37,6 +37,7 @@ actor GridPointProvider {
     private var revision: LocationEnrichmentFence.Revision { fence?.current ?? .init() }
     private let observationAuthority: LocationObservationAuthority?
     private var active: Job?
+    private var transport: Task<Void, Never>?
     private var pending: Job?
     var pendingCapturedAt: Date? { pending?.observation.capturedAt }
     private var completed: (observation: Observation, metadata: NWSGridPoint, complete: Bool)?
@@ -86,7 +87,7 @@ actor GridPointProvider {
     }
 
     private func submit(_ observation: Observation, id: UUID, continuation: CheckedContinuation<NWSGridPoint?, Never>) {
-        if active?.observation.sharesRequest(with: observation) == true {
+        if active?.waiters.isEmpty == false, active?.observation.sharesRequest(with: observation) == true {
             coalescedRequestCount += 1
             if let prior = active?.observation, isAtLeastAsRecent(observation, as: prior) {
                 active?.observation = observation
@@ -115,13 +116,13 @@ actor GridPointProvider {
     private func start(_ job: Job) {
         active = job
         let (observation, mode) = (job.observation, job.mode)
-        Task {
+        transport = Task {
             await HTTPExecutionMode.$current.withValue(mode) { await self.load(observation) }
         }
     }
 
     private func load(_ request: Observation) async {
-        guard permitsTransport(for: request) else { finish(nil); return }
+        guard !Task.isCancelled, permitsTransport(for: request) else { finish(nil); return }
         let trace = LocationEnrichmentDiagnostics.token(coordinate: request.coordinate, capturedAt: request.capturedAt)
         LocationEnrichmentDiagnostics.record("points_started", token: trace)
         let response: NWSGridPoint?
@@ -131,6 +132,7 @@ actor GridPointProvider {
                     fence?.permitsTransport(revision: request.revision, capturedAt: request.capturedAt) ?? true
                 })
             }
+            try Task.checkCancellation()
             let grid = GridPointSnapshot(from: metadata, with: request.coordinate)
             LocationEnrichmentDiagnostics.record("codes_ready", token: trace,
                 shape: LocationEnrichmentDiagnostics.shape(county: grid.countyCode,
@@ -164,6 +166,7 @@ actor GridPointProvider {
     private func finish(_ response: NWSGridPoint?) {
         active?.waiters.values.forEach { $0.resume(returning: response) }
         active = nil
+        transport = nil
         if let next = pending {
             pending = nil
             if !permitsTransport(for: next.observation) {
@@ -179,7 +182,10 @@ actor GridPointProvider {
     }
 
     private func cancelWaiter(_ id: UUID) {
-        active?.waiters.removeValue(forKey: id)?.resume(returning: nil)
+        if let waiter = active?.waiters.removeValue(forKey: id) {
+            if active?.waiters.isEmpty == true { transport?.cancel() }
+            waiter.resume(returning: nil)
+        }
         pending?.waiters.removeValue(forKey: id)?.resume(returning: nil)
         if pending?.waiters.isEmpty == true { pending = nil }
     }

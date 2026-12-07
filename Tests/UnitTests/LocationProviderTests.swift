@@ -805,13 +805,17 @@ struct LocationProviderTests {
         private var holdNextSave = false
         private var blockedSave: CheckedContinuation<Void, Never>?
         func pauseNextSave() { holdNextSave = true }
-        func isSaveBlocked() -> Bool { blockedSave != nil }
         func releaseSave() {
             holdNextSave = false
             blockedSave?.resume()
             blockedSave = nil
         }
-        func pauseNextConsent() { pauseNext = true }
+        private var shouldThrowAfterConsentPause = true
+        func pauseNextConsent(throwOnRelease: Bool = true) {
+            pauseNext = true
+            shouldThrowAfterConsentPause = throwOnRelease
+        }
+        func isSaveBlocked() -> Bool { blockedSave != nil }
         func isBlocked() -> Bool { blocked != nil }
         func releaseFailure() { blocked?.resume(); blocked = nil }
         func setFailure(_ failure: String?) { self.failure = failure }
@@ -827,8 +831,9 @@ struct LocationProviderTests {
         func reconcileConsent(installationId: String) async throws {
             if pauseNext {
                 pauseNext = false
+                let shouldThrow = shouldThrowAfterConsentPause
                 await withCheckedContinuation { blocked = $0 }
-                throw CocoaError(.fileReadNoPermission)
+                if shouldThrow { throw CocoaError(.fileReadNoPermission) }
             }
             if failure == "consent" { throw CocoaError(.fileReadNoPermission) }
         }
@@ -902,6 +907,44 @@ struct LocationProviderTests {
         #expect(payloads.last?.capturedAt == Date(timeIntervalSince1970: superseded ? 400 : 300))
         #expect(payloads.last?.county == enriched.grid.countyCode)
         #expect(await boundary.loadPendingRequests().isEmpty)
+    }
+
+    @Test("loss of a grant after preparation preserves deferred enrichment")
+    func cancelledRetryKeepsDeferredEnrichment() async throws {
+        let boundary = RecoverableAdmissionBoundary()
+        let uploader = MockSnapshotUploader()
+        let eligible = Mutex(true)
+        let pusher = LocationSnapshotPusher(
+            locationUploader: uploader, preferenceUploader: boundary, installationIdProvider: { "install" },
+            locationUploadEnabledProvider: { true }, authorizationStatusProvider: { .authorizedAlways },
+            accuracyAuthorizationProvider: { .fullAccuracy }, retryDelaysSeconds: [0], queueStore: boundary
+        )
+        let enriched = makeContext(timestamp: Date(timeIntervalSince1970: 300))
+        await boundary.setFailure("consent")
+        await pusher.enqueue(enriched, source: .foregroundLocationChange, reason: .locationResolved)
+        await boundary.setFailure(nil)
+        await boundary.pauseNextConsent(throwOnRelease: false)
+        let interrupted = Task {
+            await LocationSnapshotPusher.$executionIsEligible.withValue({ eligible.withLock { $0 } }) {
+                await pusher.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(5)))
+            }
+        }
+        defer { interrupted.cancel(); Task { await boundary.releaseFailure() } }
+        let blocked = try await withTimeout(timeout: 3) {
+            while await !boundary.isBlocked() { try await Task.sleep(for: .milliseconds(5)) }
+            return true
+        }
+        #expect(blocked)
+        eligible.withLock { $0 = false }
+        await boundary.releaseFailure()
+        #expect(await interrupted.value == .remaining)
+        #expect(await uploader.uploadedPayloads().isEmpty)
+        let outcome = await pusher.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(5)))
+        #expect(outcome == .drained)
+        let payloads = await uploader.uploadedPayloads()
+        #expect(payloads.count == 1)
+        let payload = try #require(payloads.first)
+        #expect(payload.county == enriched.grid.countyCode)
     }
 
     private actor RecoveryIdentityGate {

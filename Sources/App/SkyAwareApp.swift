@@ -153,7 +153,9 @@ struct SkyAwareApp: App {
             guard let deps = await startup.retry() else {
                 let reason = await startup.failureDiagnostic ?? "startup-not-ready"
                 await BackgroundRefreshExecution.reject(attemptID: attemptID, reason: reason, recoverPresence: {
-                    await LocationPresenceRuntime.drainScheduledPresence(using: LocationPresenceRuntime.shared.pusher)
+                    await LocationPresenceRuntime.shared.drainPendingUploads(
+                        using: .init(uploadQuota: 1, deadline: min(budget.workDeadline, .now + .seconds(5)))
+                    )
                 }) {
                     await BackgroundScheduler(refreshId: Dependencies.liveAppRefreshID)
                         .ensureScheduled(using: RefreshPolicy())
@@ -164,7 +166,9 @@ struct SkyAwareApp: App {
                 attemptID: attemptID,
                 allowsBackgroundPersistence: deps.allowsBackgroundPersistence,
                 recoverPresence: {
-                    await LocationPresenceRuntime.drainScheduledPresence(using: LocationPresenceRuntime.shared.pusher)
+                    await LocationPresenceRuntime.shared.drainPendingUploads(
+                        using: .init(uploadQuota: 1, deadline: min(budget.workDeadline, .now + .seconds(5)))
+                    )
                 },
                 scheduleFallback: {
                     await deps.scheduler.ensureScheduled(using: deps.refreshPolicy)
@@ -181,7 +185,7 @@ struct SkyAwareApp: App {
                             await deps.scheduler.ensureScheduled(using: deps.refreshPolicy)
                         },
                         runOrchestration: { run in
-                            await deps.orchestrator.run(run)
+                            await deps.orchestrator.run(run, grantBudget: budget)
                         },
                         scheduleAuthoritative: { nextRun in
                             await deps.scheduler.scheduleEvaluatedNextAppRefresh(nextRun: nextRun)

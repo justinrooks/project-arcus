@@ -35,6 +35,7 @@ final class LocationSession: Sendable {
     private let locationContextResolver: any LocationContextResolving
     private let locationUploadCoordinator: any LocationUploadCoordinating
     private let presence: LocationPresenceEnrichment
+    private let hasProcessPresence: Bool
     private let presenceNow: @MainActor @Sendable () -> Date
     private let durableContextCache: any DurableLocationContextCaching
     private let retentionCoordinator: HomeProjectionRetentionCoordinator
@@ -95,6 +96,7 @@ final class LocationSession: Sendable {
         self.locationManager = locationManager
         self.locationContextResolver = locationContextResolver
         self.locationUploadCoordinator = locationUploadCoordinator
+        self.hasProcessPresence = presence != nil
         self.presence = presence ?? LocationPresenceEnrichment(
             client: locationClient, uploader: locationUploadCoordinator, cache: durableContextCache
         )
@@ -282,7 +284,7 @@ final class LocationSession: Sendable {
             guard isCurrentLocationResolution(generation) else { return nil }
             if await processPendingSnapshot(generation: generation), startupState != .ready { return nil }
             guard await reconcileResolvedContext(context, generation: generation) else { return nil }
-            if let uploadSource {
+            if let uploadSource, shouldOfferPresence(source: uploadSource) {
                 await presence.retain(context, source: uploadSource, reason: uploadReason ?? .locationResolved)
                 guard isCurrentLocationResolution(generation) else { return nil }
             }
@@ -373,7 +375,7 @@ final class LocationSession: Sendable {
             guard await applyResolvedContext(context, generation: generation, needsPresenceEnrichment: false) else { return nil }
             guard isCurrentLocationResolution(generation) else { return nil }
             guard await reconcileResolvedContext(context, generation: generation) else { return nil }
-            if let uploadSource {
+            if let uploadSource, shouldOfferPresence(source: uploadSource) {
                 let isCachedObservation = cachedContext?.snapshot.hasSameObservation(as: context.snapshot) == true
                 await presence.recoverCachedIntent(context, isPersistedObservation: isCachedObservation,
                     source: uploadSource, reason: uploadReason ?? .locationResolved)
@@ -698,6 +700,16 @@ final class LocationSession: Sendable {
         observationNotBefore = nil
         presence.recordWeatherContext(context, needsPresenceEnrichment: needsPresenceEnrichment)
         return true
+    }
+
+    private func shouldOfferPresence(source: LocationUploadSource) -> Bool {
+        guard hasProcessPresence else { return true }
+        switch source {
+        case .foregroundActivate, .foregroundPrime, .foregroundLocationChange, .backgroundRefresh, .backgroundLocationChange:
+            return false
+        default:
+            return true
+        }
     }
 
     private func acceptsPrecisionEvidence(_ snapshot: LocationSnapshot) -> Bool {

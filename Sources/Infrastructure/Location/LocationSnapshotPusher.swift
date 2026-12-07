@@ -131,6 +131,9 @@ enum LocationPushError: Error {
 }
 
 actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueuing {
+    @TaskLocal static var callerOwnsDrain = false
+    @TaskLocal static var executionIsEligible: @Sendable () async -> Bool = { true }
+
     typealias APNsTokenProvider = @Sendable () -> String
     typealias InstallationIDProvider = @Sendable () async -> String
     typealias SubscriptionStatusProvider = @Sendable () -> Bool
@@ -158,6 +161,12 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     private let dedupeWindowSeconds: TimeInterval
     private let queueStore: any LocationUploadQueueStoring
     private let logger = Logger.locationPushPusher
+
+    nonisolated private let applicability = Mutex<(@Sendable (PersistedLocationContext) async -> Bool)?>(nil)
+
+    nonisolated func setPresenceApplicability(_ check: @escaping @Sendable (PersistedLocationContext) async -> Bool) {
+        applicability.withLock { $0 = check }
+    }
 
     nonisolated private let locationTransfers = Mutex<[UUID: Task<Void, Error>]>([:])
 
@@ -271,7 +280,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         let retained = await enqueueLocation(PersistedLocationContext(context), source: source, reason: reason,
             forceUpload: false, processImmediately: waitForDelivery, retainEnrichmentOnFailure: true,
             acceptsSupersededIntent: false, isCurrent: isCurrent)
-        if retained, !waitForDelivery { scheduleQueuedProcessingIfNeeded() }
+        if retained, !waitForDelivery, !Self.callerOwnsDrain { scheduleQueuedProcessingIfNeeded() }
         return retained
     }
 
@@ -283,11 +292,6 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     ) async -> Bool {
         guard let context = PersistedLocationContext(observation: observation, now: nowProvider()) else { return false }
         return await enqueueLocation(context, source: source, reason: reason, forceUpload: false)
-    }
-
-    /// Retains background evidence without spending the delivery grant on transport first.
-    func retainBackgroundPresence(_ observation: LocationSnapshot) async -> Bool {
-        await retainPresence(observation, source: .backgroundLocationChange)
     }
 
     /// Admission completes at the durable boundary; callers choose their transport grant.
@@ -315,7 +319,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         defer {
             logger.debug("Presence stage=outbox_result reason=\(admissionResult, privacy: .public) source=\(source.rawValue, privacy: .public)")
         }
-        guard isCurrent(), accuracyAuthorizationProvider() == .fullAccuracy,
+        guard await Self.executionIsEligible(), isCurrent(), accuracyAuthorizationProvider() == .fullAccuracy,
               context.horizontalAccuracyMeters.isFinite, context.horizontalAccuracyMeters > 0,
               context.horizontalAccuracyMeters <= LocationThrottleConfig().minAccuracy else { return false }
         logger.info(
@@ -371,6 +375,11 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         } catch {
             admissionResult = "consent_unavailable"
             logger.error("Consent persistence unavailable; device sync deferred")
+            admissionFailed = true
+            return false
+        }
+        guard await Self.executionIsEligible() else {
+            // A retry that lost its grant still owns recoverable enrichment.
             admissionFailed = true
             return false
         }
@@ -435,6 +444,11 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             return true
         }
         await waitForPendingSave()
+        guard await Self.executionIsEligible() else {
+            // A retry that lost its grant still owns recoverable enrichment.
+            admissionFailed = true
+            return false
+        }
         guard ownsDeferredRecovery(), isCurrent() else { return false }
         let coalescingKey = coalescingKey(for: persisted)
         if let newest = newestContextByCoalescingKey[coalescingKey], !canReplace(newest, with: context) {
@@ -640,6 +654,11 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         }
     }
 
+    func hasRecoverableUploads() async -> Bool {
+        await ensurePersistedPendingLoaded()
+        return !pendingByCoalescingKey.isEmpty || !deferredEnrichment.isEmpty || preferenceUploader.hasPendingPreferenceIntent
+    }
+
     func drainPendingUploads() async {
         await recoverDeferredEnrichment()
         await recoverPendingPreferenceIntent()
@@ -716,7 +735,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         isProcessing = true
         defer {
             isProcessing = false
-            scheduleQueuedProcessingIfNeeded()
+            if !Self.callerOwnsDrain { scheduleQueuedProcessingIfNeeded() }
         }
 
         var admittedCount = 0
@@ -724,6 +743,10 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             guard pendingSaveCount == 0 else { break }
             guard pendingByCoalescingKey[coalescingKey(for: pending)] == pending else { continue }
             guard admittedCount < budget.uploadQuota, shouldContinueDraining(before: budget.deadline) else {
+                break
+            }
+            if admittedCount == 0,
+               BackgroundRefreshExecutionContext.current?.claimPresenceQuota() == false {
                 break
             }
             admittedCount += 1
@@ -754,7 +777,10 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
                 source: pending.source.rawValue
             )
 
-            guard queuedOrActiveCoalescingKeys.insert(coalescingKey).inserted else { continue }
+            // This drain owns processing, so take over any in-memory offer for
+            // the same durable key instead of deferring it beyond the grant.
+            queue.removeAll { $0.coalescingKey == coalescingKey }
+            queuedOrActiveCoalescingKeys.insert(coalescingKey)
             defer {
                 queuedOrActiveCoalescingKeys.remove(coalescingKey)
                 preparedKeys.removeValue(forKey: coalescingKey)
@@ -956,6 +982,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
                 logger.debug("Presence stage=attempted attempt=\(index + 1, privacy: .public) source=\(workItem.source, privacy: .public) operation=\(operation, privacy: .public)")
                 switch workItem.request.operation {
                 case .locationSnapshot:
+                    try await checkTransfer(deadline: deadline)
                     try await checkLocationEvidence(for: workItem.request)
                     let transferID = UUID()
                     let transfer = Task {
@@ -1072,7 +1099,8 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         return override.value
     }
 
-    private func checkTransfer(deadline: ContinuousClock.Instant?) throws {
+    private func checkTransfer(deadline: ContinuousClock.Instant?) async throws {
+        guard await Self.executionIsEligible() else { throw CancellationError() }
         try Task.checkCancellation()
         if let deadline, !shouldContinueDraining(before: deadline) { throw CancellationError() }
     }
@@ -1081,6 +1109,9 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         let cutoff = try await preferenceUploader.locationEvidenceCutoff(installationId: request.installationId)
         guard case .locationSnapshot(let context) = request.operation,
               cutoff.map({ context.capturedAt >= $0 }) ?? true else { throw TransferSuppressed.obsolete }
+        if let check = applicability.withLock({ $0 }), !(await check(context)) {
+            throw TransferSuppressed.obsolete
+        }
     }
 
     private func currentLocationPayload(
@@ -1089,9 +1120,9 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         legacy: Bool = false
     ) async throws -> LocationSnapshotPushPayload {
         let osVersion = await osVersionProvider()
-        try checkTransfer(deadline: deadline)
+        try await checkTransfer(deadline: deadline)
         try await checkLocationEvidence(for: request)
-        try checkTransfer(deadline: deadline)
+        try await checkTransfer(deadline: deadline)
         guard pendingSaveCount == 0 else { throw TransferSuppressed.persistencePending }
         guard committedPending[coalescingKey(for: request)] == request,
               pendingByCoalescingKey[coalescingKey(for: request)] == request else {
@@ -1136,7 +1167,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         deadline: ContinuousClock.Instant?
     ) async throws -> DevicePreferenceSyncPayload {
         let osVersion = await osVersionProvider()
-        try checkTransfer(deadline: deadline)
+        try await checkTransfer(deadline: deadline)
         let token = apnsTokenProvider().trimmingCharacters(in: .whitespacesAndNewlines)
         let subscribed = currentSubscription()
         let authorization = authorizationStatusProvider()
