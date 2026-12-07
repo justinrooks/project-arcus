@@ -958,10 +958,18 @@ struct LocationSessionTests {
                 finished.continuation.yield(())
             }, foregroundUpdates: { _ in })
         manager.updateMode(for: .active)
-        try #require(await waitUntilAsync {
+        let reached = await waitUntilAsync {
             if holdPreparation { return await preparation.entered }
             return await held.suspended
-        })
+        }
+        if !reached {
+            // Retire the activation and open both gates before the requirement can throw.
+            // Cancellation alone does not resume a checked continuation.
+            manager.updateMode(for: .inactive)
+            await held.releaseSave()
+            await preparation.release()
+        }
+        try #require(reached, "Foreground activation did not reach the selected test gate")
         manager.updateMode(for: .background)
         if reactivateBeforeRelease { manager.updateMode(for: .active) }
         await held.releaseSave()
