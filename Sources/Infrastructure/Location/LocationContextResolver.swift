@@ -211,8 +211,9 @@ actor LocationContextResolver: LocationContextResolving {
             throw LocationContextError.missingH3Cell
         }
 
-        guard let grid = await gridPointProvider.resolveGridPoint(for: enrichedSnapshot.coordinates, capturedAt: snapshot.timestamp),
-              let countyCode = grid.countyCode,
+        let evidence = await gridPointProvider.resolveGridPoint(for: enrichedSnapshot.coordinates, capturedAt: snapshot.timestamp)
+        try Task.checkCancellation()
+        guard let grid = evidence, let countyCode = grid.countyCode,
               let fireZone = grid.fireZone,
               !countyCode.isEmpty,
               !fireZone.isEmpty else {
@@ -220,7 +221,6 @@ actor LocationContextResolver: LocationContextResolving {
             throw LocationContextError.missingRegionContext
         }
 
-        try Task.checkCancellation()
         let context = LocationContext(snapshot: enrichedSnapshot, h3Cell: h3Cell, grid: grid)
         logger.info(
             "Location context resolved hasPlacemark=\((enrichedSnapshot.placemarkSummary != nil), privacy: .public) hasCounty=\((grid.countyCode?.isEmpty == false), privacy: .public) hasFireZone=\((grid.fireZone?.isEmpty == false), privacy: .public)"

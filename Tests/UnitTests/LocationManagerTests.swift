@@ -7,7 +7,7 @@ import ArcusCore
 
 @Suite("LocationManager")
 struct LocationManagerTests {
-    fileprivate final class StubAuthorizationManager: CLLocationManager {
+    final class StubAuthorizationManager: CLLocationManager {
         var stubStatus: CLAuthorizationStatus
         var stubAccuracy: CLAccuracyAuthorization
         private(set) var requestWhenInUseCount = 0
@@ -614,7 +614,7 @@ struct LocationSessionTests {
         #expect(session.currentContext?.snapshot.placemarkSummary == "Early City")
         #expect(session.currentSnapshot?.placemarkSummary == "Early City")
         #expect(session.currentContext?.snapshot.timestamp == context.snapshot.timestamp)
-        #expect(await uploads.recordedEnqueueCount() == 1)
+        #expect(await uploads.recordedEnqueueCount() == 0)
     }
 
     @Test @MainActor
@@ -856,7 +856,7 @@ struct LocationSessionTests {
         let presence = RecordingPresence()
         var observations: [LocationSnapshot] = []
         let admission = LocationPresenceAdmission(provider: provider, foreground: presence, background: presence,
-            now: { now }, onObservation: { snapshot, _ in observations.append(snapshot) })
+            now: { now }, onObservation: { snapshot, _, _ in observations.append(snapshot) })
         let point = CLLocationCoordinate2D(latitude: 39, longitude: -104)
         let first = await admission.accept(.init(coordinates: point, timestamp: now.addingTimeInterval(-1),
             accuracy: 25, forceAcceptance: true), source: .foregroundLocationChange)
@@ -1115,9 +1115,21 @@ struct LocationSessionTests {
             osVersionProvider: { "test-os" }, nowProvider: { now },
             retryDelaysSeconds: [0], queueStore: recoveringStore)
         let provider = LocationProvider(geocoder: UnavailablePresenceGeocoder(), nowProvider: { now })
+        let fixture = LocationContextResolverTests().makePointPayload(includeCounty: true, includeFireZone: true)
+        let movedPoints = String(decoding: fixture, as: UTF8.self)
+            .replacingOccurrences(of: "OKC109", with: "COC031")
+            .replacingOccurrences(of: "/forecast/OKZ025", with: "/forecast/COZ039")
+            .replacingOccurrences(of: "/fire/OKZ025", with: "/fire/COZ246")
+        let nws = LocationContextResolverTests.PointGateClient(payload: staleResolution ? fixture : Data(movedPoints.utf8))
+        defer { Task { await nws.release(); await http.release() } }
+        let grid = GridPointProvider(client: nws, repo: NwsMetadataRepo(), observationAuthority: provider.observationAuthority)
+        let enrichment = LocationPresenceEnrichment(client: makeLocationClient(provider: provider), uploader: pusher,
+            cache: NoOpDurableLocationContextCache(), grid: grid)
         let admission = LocationPresenceAdmission(provider: provider, foreground: ForegroundPresenceEnqueuer(pusher: pusher),
-            background: BackgroundPresenceEnqueuer(pusher: pusher), now: { clock.now })
-        let subscribed = AsyncStream<Void>.makeStream()
+            background: BackgroundPresenceEnqueuer(pusher: pusher), now: { clock.now },
+            onObservation: { snapshot, source, eligible in
+                enrichment.offer(snapshot, source: source, eligibleForDelivery: eligible)
+            })
         let activations = AsyncStream<Void>.makeStream()
         defer { activations.continuation.finish() }
         func nextActivation() async throws {
@@ -1126,7 +1138,6 @@ struct LocationSessionTests {
                 return await iterator.next() != nil
             })
         }
-        let resolver = ControlledResolver()
         let manager = LocationManager(
             manager: LocationManagerTests.StubAuthorizationManager(status: .authorizedWhenInUse),
             onUpdate: { await admission.accept($0, source: .foregroundLocationChange).acceptance },
@@ -1135,22 +1146,13 @@ struct LocationSessionTests {
                 if eligible() { await pusher.drainPendingUploads() }
                 activations.continuation.yield(())
             }, foregroundUpdates: { _ in })
-        let session = LocationSession(locationClient: LocationClient(snapshot: { await provider.snapshot() }, updates: {
-            subscribed.continuation.yield(())
-            return await provider.updates()
-        }), locationManager: manager, locationContextResolver: resolver,
-            locationUploadCoordinator: pusher)
-        session.handleScenePhaseChange(.active)
-        session.startupState = .failed("location-timeout")
-        var subscription = subscribed.stream.makeAsyncIterator()
-        _ = await subscription.next()
-        subscribed.continuation.finish()
+        manager.updateMode(for: .active)
         try await nextActivation()
         let initialHTTPCount = await http.recorded().count
         if staleResolution {
             _ = await admission.accept(.init(coordinates: first.snapshot.coordinates,
                 timestamp: first.snapshot.timestamp, accuracy: first.snapshot.accuracy), source: .foregroundLocationChange)
-            try #require(await waitUntilAsync { await resolver.pendingIDs(for: .resolve).count == 1 })
+            try #require(await waitUntilAsync { await nws.starts == 1 })
             try #require(await waitUntilAsync { await http.recorded().filter { $0.path.contains("location-snapshots") }.count == 1 })
             // Ensure the first transport completed before pausing the movement's minimal transfer.
             try #require(await waitUntilAsync { await queueStore.loadPendingRequests().isEmpty })
@@ -1180,14 +1182,13 @@ struct LocationSessionTests {
             return requests.filter { $0.path.contains("location-snapshots") }.count == (staleResolution ? 2 : 1)
         })
         #expect(await movement.value.retention == (storageFails ? .failed : .retained)) // Admission returns while HTTP and Home are blocked.
-        try #require(await waitUntilAsync { await resolver.pendingIDs(for: .resolve).count == 1 })
-        let firstID = try #require(await resolver.pendingIDs(for: .resolve).first)
-        await resolver.complete(id: firstID, with: .success(staleResolution ? first : moved))
+        try #require(await waitUntilAsync { await nws.starts == 1 })
         if staleResolution {
-            try #require(await waitUntilAsync { await resolver.pendingIDs(for: .resolve).count == 1 })
-            let movedID = try #require(await resolver.pendingIDs(for: .resolve).first)
-            await resolver.complete(id: movedID, with: .success(moved))
+            await nws.setPayload(Data(movedPoints.utf8))
+            await nws.releaseActive()
+            try #require(await waitUntilAsync { await nws.starts == 2 })
         }
+        await nws.release()
         try #require(await waitUntilAsync {
             let requests = await queueStore.loadPendingRequests()
             return requests.contains { request in
@@ -1215,7 +1216,7 @@ struct LocationSessionTests {
         #expect(enriched.h3Cell == moved.h3Cell && enriched.capturedAt == moved.snapshot.timestamp)
         #expect(enriched.county == moved.grid.countyCode && enriched.fireZone == moved.grid.fireZone)
         #expect(enriched.zone == moved.grid.forecastZone)
-        #expect(enriched.countyLabel == "Denver" && enriched.fireZoneLabel == "Fire area")
+        #expect(enriched.countyLabel == nil && enriched.fireZoneLabel == nil)
     }
 
     private func durableContext(
@@ -1938,8 +1939,8 @@ struct LocationSessionTests {
         let recoveryID = try #require(await resolver.pendingIDs(for: .resolve).first)
         await resolver.complete(id: recoveryID, with: .success(later))
         try #require(await waitUntilAsync { session.startupState == .ready })
-        try #require(await waitUntilAsync { await uploader.recordedEnqueueCount() > 0 })
-        #expect(await uploader.recordedEnqueueCount() == 1)
+        #expect(session.currentContext == later)
+        #expect(await uploader.recordedEnqueueCount() == 0)
         await session.publishCurrentContext(nil)
         #expect(session.contextInterruptionRevision == 1)
         await session.publishCurrentContext(nil)
@@ -1947,8 +1948,8 @@ struct LocationSessionTests {
     }
 
     @MainActor
-    @Test("same-cell fix during streamed publication still uploads")
-    func sameCellStreamDuringPublicationUploads() async throws {
+    @Test("same-cell fix during streamed publication replaces weather context")
+    func sameCellStreamDuringPublicationRecoversWeather() async throws {
         let first = durableContext(timestamp: .now.addingTimeInterval(-1))
         let later = durableContext(timestamp: .now)
         let updates = AsyncStream<LocationSnapshot>.makeStream()
@@ -1987,10 +1988,8 @@ struct LocationSessionTests {
         try #require(await waitUntilAsync { await resolver.pendingIDs(for: .resolve).count == 1 })
         let recoveryID = try #require(await resolver.pendingIDs(for: .resolve).first)
         await resolver.complete(id: recoveryID, with: .success(later))
-        #expect(await waitUntilAsync {
-            let count = await uploader.recordedEnqueueCount()
-            return session.startupState == .ready && count == 1
-        })
+        #expect(await waitUntilAsync { session.startupState == .ready && session.currentContext == later })
+        #expect(await uploader.recordedEnqueueCount() == 0)
     }
 
     @MainActor
@@ -2618,7 +2617,7 @@ struct LocationSessionTests {
     }
 
     @MainActor
-    @Test("same-cell enrichment recovers on activation without movement", arguments: [false, true])
+    @Test("same-cell weather context recovers on activation without movement", arguments: [false, true])
     func sameCellEnrichmentRetriesOnActivation(fails: Bool) async throws {
         let old = durableContext(timestamp: .now.addingTimeInterval(-60))
         let current = durableContext(timestamp: .now, county: "COC005", forecastZone: "COZ039")
@@ -2646,7 +2645,7 @@ struct LocationSessionTests {
         let failedID = try #require(await resolver.pendingIDs(for: .resolve).first)
         if !fails {
             await resolver.complete(id: failedID, with: .success(current))
-            #expect(await waitUntilAsync { await uploads.recordedEnqueueCount() == 1 })
+            #expect(await waitUntilAsync { session.currentContext == current })
             #expect(session.currentContext == current)
             return
         }
@@ -2715,7 +2714,8 @@ struct LocationSessionTests {
             nowProvider: { clock.withLock { $0 } })
         var completions: [Task<Bool, Never>] = []
         let admission = LocationPresenceAdmission(provider: provider, foreground: pusher, background: pusher,
-            now: { clock.withLock { $0 } }, onObservation: { snapshot, source in
+            now: { clock.withLock { $0 } }, onObservation: { snapshot, source, eligible in
+                guard eligible else { return }
                 let context = durableContext(timestamp: snapshot.timestamp, h3Cell: cell, forecastZone: "COZ040")
                 completions.append(Task { await pusher.enqueueEnrichment(context, source: source, reason: .locationResolved) })
             })

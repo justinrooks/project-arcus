@@ -34,6 +34,7 @@ final class LocationSession: Sendable {
     private let locationManager: LocationManager
     private let locationContextResolver: any LocationContextResolving
     private let locationUploadCoordinator: any LocationUploadCoordinating
+    private let presence: LocationPresenceEnrichment
     private let presenceNow: @MainActor @Sendable () -> Date
     private let durableContextCache: any DurableLocationContextCaching
     private let retentionCoordinator: HomeProjectionRetentionCoordinator
@@ -59,8 +60,6 @@ final class LocationSession: Sendable {
     // Resolving context clears its cutoff, but it cannot restore pre-invalidation point evidence.
     private var stationaryEvidenceNotBefore: Date?
     @ObservationIgnored
-    private var isPresenceEnrichmentSuppressed = false
-    @ObservationIgnored
     private var resolvingSnapshot: LocationSnapshot?
     @ObservationIgnored
     private var pendingResolutionSnapshot: LocationSnapshot?
@@ -85,6 +84,7 @@ final class LocationSession: Sendable {
         locationManager: LocationManager,
         locationContextResolver: any LocationContextResolving,
         locationUploadCoordinator: any LocationUploadCoordinating,
+        presence: LocationPresenceEnrichment? = nil,
         presenceNow: @escaping @MainActor @Sendable () -> Date = { .now },
         durableContextCache: any DurableLocationContextCaching = NoOpDurableLocationContextCache(),
         retentionCoordinator: HomeProjectionRetentionCoordinator = HomeProjectionRetentionCoordinator(),
@@ -95,6 +95,9 @@ final class LocationSession: Sendable {
         self.locationManager = locationManager
         self.locationContextResolver = locationContextResolver
         self.locationUploadCoordinator = locationUploadCoordinator
+        self.presence = presence ?? LocationPresenceEnrichment(
+            client: locationClient, uploader: locationUploadCoordinator, cache: durableContextCache
+        )
         self.presenceNow = presenceNow
         let evidenceCutoff = locationUploadCoordinator.minimumLocationObservationTimestamp
         self.observationNotBefore = evidenceCutoff
@@ -280,8 +283,7 @@ final class LocationSession: Sendable {
             if await processPendingSnapshot(generation: generation), startupState != .ready { return nil }
             guard await reconcileResolvedContext(context, generation: generation) else { return nil }
             if let uploadSource {
-                _ = await retainResolvedEnrichment(context, generation: generation,
-                    source: uploadSource, reason: uploadReason ?? .locationResolved)
+                await presence.retain(context, source: uploadSource, reason: uploadReason ?? .locationResolved)
                 guard isCurrentLocationResolution(generation) else { return nil }
             }
             startupState = .ready
@@ -372,28 +374,9 @@ final class LocationSession: Sendable {
             guard isCurrentLocationResolution(generation) else { return nil }
             guard await reconcileResolvedContext(context, generation: generation) else { return nil }
             if let uploadSource {
-                // Reusing the same persisted observation is not a new presence intent.
-                // Retry its outbox rather than creating an upload.
-                let cached = cachedContext?.snapshot
-                let isCachedObservation = cached.map {
-                    context.snapshot.timestamp == $0.timestamp &&
-                    context.snapshot.coordinates.latitude == $0.coordinates.latitude &&
-                    context.snapshot.coordinates.longitude == $0.coordinates.longitude &&
-                    context.snapshot.accuracy == $0.accuracy && context.snapshot.h3Cell == $0.h3Cell
-                } ?? false
-                if durableContextCache.requiresPresenceEnrichment {
-                    _ = await retainResolvedEnrichment(context, generation: generation,
-                        source: uploadSource, reason: uploadReason ?? .locationResolved)
-                } else if isCachedObservation {
-                    await locationUploadCoordinator.drainPendingUploads()
-                } else {
-                    await locationUploadCoordinator.enqueue(
-                        context,
-                        source: uploadSource,
-                        reason: uploadReason ?? .locationResolved,
-                        forceUpload: false
-                    )
-                }
+                let isCachedObservation = cachedContext?.snapshot.hasSameObservation(as: context.snapshot) == true
+                await presence.recoverCachedIntent(context, isPersistedObservation: isCachedObservation,
+                    source: uploadSource, reason: uploadReason ?? .locationResolved)
                 guard isCurrentLocationResolution(generation) else { return nil }
             }
             startupState = .ready
@@ -452,9 +435,7 @@ final class LocationSession: Sendable {
     /// Synchronous with the Settings write; transport callbacks cannot erase an intermediate reversal.
     func captureLocationSharingPreferenceChange(enabled: Bool) {
         let cutoff = presenceNow()
-        locationUploadCoordinator.invalidateLocationEvidence(at: cutoff)
-        durableContextCache.completePresenceEnrichment()
-        isPresenceEnrichmentSuppressed = !enabled
+        presence.captureSharingChange(enabled: enabled, at: cutoff)
         if enabled {
             observationNotBefore = cutoff
             _ = beginLocationResolutionAttempt()
@@ -477,7 +458,7 @@ final class LocationSession: Sendable {
     func enqueueCurrentLocationUpload(source: LocationUploadSource, reason: LocationUploadReason) async {
         guard let context = await resolveCurrentContextIfNeeded(),
               await reconcileResolvedContext(context, generation: locationResolutionGeneration) else { return }
-        _ = await retainResolvedEnrichment(context, generation: locationResolutionGeneration, source: source, reason: reason)
+        await presence.retain(context, source: source, reason: reason)
     }
 
     func drainPendingLocationUploads() async {
@@ -562,7 +543,7 @@ final class LocationSession: Sendable {
         // A permission transition invalidates pending work, not the accepted Home projection.
         let cutoff = presenceNow()
         observationNotBefore = cutoff
-        locationUploadCoordinator.invalidateLocationEvidence(at: cutoff)
+        if locationManager.onOperationalAuthorizationChange == nil { presence.invalidate(at: cutoff) }
         let generation = beginLocationResolutionAttempt()
         if status.isLocationAuthorized == false || accuracy == .reducedAccuracy {
             let hadContext = currentContext != nil
@@ -655,9 +636,6 @@ final class LocationSession: Sendable {
                 if await self.processPendingSnapshot(generation: generation), self.startupState != .ready { return }
                 guard await self.reconcileResolvedContext(context, generation: generation) else { return }
                 self.startupState = .ready
-                // Independent presence must still be followed by current geographic enrichment.
-                _ = await self.retainResolvedEnrichment(context, generation: generation,
-                    source: .foregroundLocationChange, reason: .locationChanged)
             } catch is CancellationError {
                 return
             } catch {
@@ -698,17 +676,6 @@ final class LocationSession: Sendable {
         locationResolutionGeneration == generation
     }
 
-    private func retainResolvedEnrichment(
-        _ context: LocationContext, generation: UInt64, source: LocationUploadSource, reason: LocationUploadReason
-    ) async -> Bool {
-        guard !isPresenceEnrichmentSuppressed, locationUploadCoordinator.isLocationSharingEnabled else { return false }
-        let retained = await locationUploadCoordinator.enqueueEnrichment(context, source: source, reason: reason)
-        guard isCurrentLocationResolution(generation), matchesLatestGeography(context) else { return false }
-        guard retained else { return false }
-        durableContextCache.completePresenceEnrichment()
-        return true
-    }
-
     private func applyResolvedContext(
         _ resolvedContext: LocationContext, generation: UInt64, needsPresenceEnrichment: Bool = true
     ) async -> Bool {
@@ -729,12 +696,7 @@ final class LocationSession: Sendable {
             currentSnapshot = context.snapshot
         }
         observationNotBefore = nil
-        if needsPresenceEnrichment, !isPresenceEnrichmentSuppressed,
-           locationUploadCoordinator.isLocationSharingEnabled {
-            durableContextCache.saveForPresenceEnrichment(context)
-        } else {
-            durableContextCache.save(context)
-        }
+        presence.recordWeatherContext(context, needsPresenceEnrichment: needsPresenceEnrichment)
         return true
     }
 

@@ -83,7 +83,7 @@ Count points response classifications separately (live, local cache, 304 revalid
 
 Use the [presence lifecycle validation](location-presence-lifecycle.md#physical-device-matrix) to record reopen/recovery and persistence evidence without exporting outbox contents. Collect resource data only when comparable on the same signed device with a stationary control. Keep raw captures private, and share only stage names, shapes, counts, durations, and redacted environment metadata. Do not export coordinates, cell or zone identifiers, tokens, installation IDs, or a timestamped route.
 
-No physical timing, actual network duplication rate, independent Signal readback, or resource measurements have been obtained for this issue. The physical phase gate remains open pending capture or explicit owner review of the missing evidence. The prior LOC-16 publication deferral above does not apply to #1050.
+No physical timing, actual network duplication rate, independent Signal readback, or resource measurements have been obtained for this issue. The physical phase gate remains open pending capture or explicit owner review of the missing evidence. The prior LOC-16 publication deferral above does not apply to #1050. The owner explicitly accepted these gaps for #1051 implementation with the deterministic baseline. That decision does not establish performance or satisfy the integrated comparison in [#1056](https://github.com/justinrooks/project-arcus/issues/1056).
 
 ### Deterministic comparison controls
 

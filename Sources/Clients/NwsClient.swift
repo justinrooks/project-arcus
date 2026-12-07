@@ -67,8 +67,8 @@ struct NwsHttpClient: NwsClient {
     }
     
     func fetchPointMetadata(for location: Coordinate2D) async throws -> Data {
-        let (lat, lon) = truncatedCoordinates(for: location)
-        let url = try makeNwsUrl(path: "/points/\(lat),\(lon)")
+        let key = NwsPointsRequestKey(location)
+        let url = try makeNwsUrl(path: "/points/\(key.pathComponent)")
         logger.info(
             "NWS request started endpoint=\(endpointName(url), privacy: .public) mode=\(HTTPExecutionMode.current.logName, privacy: .public) request=point-metadata"
         )

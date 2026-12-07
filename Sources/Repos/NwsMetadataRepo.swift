@@ -8,17 +8,8 @@
 import Foundation
 import OSLog
 
-struct NwsGridRegionContext: Sendable, Equatable {
-    let countyCode: String?
-    let forecastZone: String?
-    let fireZone: String?
-    let countyLabel: String?
-    let fireZoneLabel: String?
-}
-
 actor NwsMetadataRepo {
     private let logger = Logger.reposNwsMetadata
-    private var currentRegionContext: NwsGridRegionContext?
     private let labelTimeout: Duration
     private struct LabelLookup {
         let type: NwsZoneType
@@ -32,7 +23,9 @@ actor NwsMetadataRepo {
         self.labelTimeout = labelTimeout
     }
 
-    func getPointMetadata(using client: any NwsClient, for location: Coordinate2D) async throws -> NWSGridPoint {
+    func getPointMetadata(using client: any NwsClient, for location: Coordinate2D,
+                          canStart: @Sendable () -> Bool) async throws -> NWSGridPoint {
+        guard canStart() else { throw CancellationError() }
         logger.debug("Decoding NWS point metadata response")
         let data = try await client.fetchPointMetadata(for: location)
 
@@ -60,26 +53,6 @@ actor NwsMetadataRepo {
         return (countyLabel, fireZoneLabel)
     }
     
-    func updateCurrentRegionContext(
-        countyCode: String?,
-        forecastZone: String?,
-        fireZone: String?,
-        countyLabel: String?,
-        fireZoneLabel: String?
-    ) {
-        currentRegionContext = NwsGridRegionContext(
-            countyCode: countyCode,
-            forecastZone: forecastZone,
-            fireZone: fireZone,
-            countyLabel: countyLabel,
-            fireZoneLabel: fireZoneLabel
-        )
-    }
-    
-    func currentRegionContextSnapshot() -> NwsGridRegionContext? {
-        currentRegionContext
-    }
-
     private func zoneMetadata(
         using client: any NwsClient,
         type: NwsZoneType,

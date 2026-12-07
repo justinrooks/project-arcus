@@ -40,6 +40,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     private let onBackgroundUpdate: LocationSink
     private let drainBackgroundPresence: @Sendable () async -> Void
     private var onBackgroundLocationChange: (@Sendable () async -> Void)?
+    var onOperationalAuthorizationChange: (@MainActor @Sendable (CLAuthorizationStatus, CLAccuracyAuthorization?) -> Void)?
     private var onAuthorizationChange: (@MainActor @Sendable (CLAuthorizationStatus, CLAccuracyAuthorization?) -> Void)?
     typealias ForegroundUpdates = @MainActor @Sendable (
         @escaping @MainActor @Sendable (CLLocation) async -> Void
@@ -100,6 +101,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     func checkLocationAuthorization(isActive: Bool) {
         self.authStatus = currentAuthorizationStatus()
         self.accuracyAuthorization = currentAccuracyAuthorization()
+        onOperationalAuthorizationChange?(authStatus, accuracyAuthorization)
         onAuthorizationChange?(authStatus, accuracyAuthorization)
         guard isActive else { return } // never prompt in background
         
@@ -131,6 +133,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         let accuracy = currentAccuracyAuthorization()
         authStatus = status
         accuracyAuthorization = accuracy
+        onOperationalAuthorizationChange?(status, accuracy)
         onAuthorizationChange?(status, accuracy)
 
         guard authorizationOverride == nil else {
@@ -265,6 +268,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
             logger.info(
                 "Location authorization changed status=\(effectiveStatus.logName, privacy: .public) accuracy=\(effectiveAccuracy.logName, privacy: .public)"
             )
+            onOperationalAuthorizationChange?(effectiveStatus, effectiveAccuracy)
             onAuthorizationChange?(effectiveStatus, effectiveAccuracy)
             updateMode(for: lastPhase)
         }
