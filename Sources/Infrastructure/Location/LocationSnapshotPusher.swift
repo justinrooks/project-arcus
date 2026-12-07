@@ -175,6 +175,8 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     private var hasLoadedPersistedPending = false
     private var newestContextByCoalescingKey: [PendingCoalescingKey: PersistedLocationContext] = [:]
     private struct DeferredEnrichment {
+        let revision: UInt64
+        var isRecovering = false
         let context: PersistedLocationContext
         let source: LocationUploadSource
         let reason: LocationUploadReason
@@ -306,7 +308,8 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         retainEnrichmentOnFailure: Bool = false,
         admissionOnly: Bool = false,
         acceptsSupersededIntent: Bool = true,
-        isCurrent: @escaping @Sendable () -> Bool = { true }
+        isCurrent: @escaping @Sendable () -> Bool = { true },
+        deferredRecoveryRevision: UInt64? = nil
     ) async -> Bool {
         var admissionResult = "accuracy_ineligible"
         defer {
@@ -329,23 +332,37 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
 
         await ensurePersistedPendingLoaded()
         let installationId = await installationIdProvider()
+        func ownsDeferredRecovery() -> Bool {
+            guard let deferredRecoveryRevision else { return true }
+            return deferredEnrichment[installationId]?.revision == deferredRecoveryRevision
+        }
+
+        guard ownsDeferredRecovery() else { return false }
         admissionRevision &+= 1
         let revision = admissionRevision
-        if let deferred = deferredEnrichment[installationId], canReplace(deferred.context, with: context) {
+        if deferredRecoveryRevision == nil,
+           let deferred = deferredEnrichment[installationId], canReplace(deferred.context, with: context) {
             deferredEnrichment.removeValue(forKey: installationId)
         }
         var admissionFailed = false
         defer {
-            if retainEnrichmentOnFailure, admissionFailed, isCurrent(),
+            // A retry keeps its ownership marker through suspension. Only its own entry
+            // can be retired or re-deferred, even when a replacement has the same capture.
+            let ownsRecovery = ownsDeferredRecovery()
+            if deferredRecoveryRevision != nil, ownsRecovery {
+                deferredEnrichment.removeValue(forKey: installationId)
+            }
+            if ownsRecovery, retainEnrichmentOnFailure, admissionFailed, isCurrent(),
                successfulAdmissions[installationId].map({ $0.revision < revision || !canReplace(context, with: $0.context) }) ?? true,
                newestContextByCoalescingKey[.location(installationId: installationId)].map({ canReplace($0, with: context) }) ?? true,
                deferredEnrichment[installationId].map({ canReplace($0.context, with: context) }) ?? true {
-                deferredEnrichment[installationId] = .init(context: context, source: source, reason: reason,
-                                                       forceUpload: forceUpload, isCurrent: isCurrent)
+                deferredEnrichment[installationId] = .init(revision: revision, context: context, source: source,
+                    reason: reason, forceUpload: forceUpload, isCurrent: isCurrent)
             }
         }
         do {
             try await preferenceUploader.reconcileConsent(installationId: installationId)
+            guard ownsDeferredRecovery() else { return false }
             if let cutoff = try await preferenceUploader.locationEvidenceCutoff(installationId: installationId),
                context.capturedAt < cutoff {
                 admissionResult = "evidence_cutoff"
@@ -357,7 +374,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             admissionFailed = true
             return false
         }
-        guard isCurrent() else { return false }
+        guard ownsDeferredRecovery(), isCurrent() else { return false }
         let apnsToken = apnsTokenProvider().trimmingCharacters(in: .whitespacesAndNewlines)
         let isSubscribed = currentSubscription()
         let authorizationStatus = authorizationStatusProvider()
@@ -418,7 +435,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             return true
         }
         await waitForPendingSave()
-        guard isCurrent() else { return false }
+        guard ownsDeferredRecovery(), isCurrent() else { return false }
         let coalescingKey = coalescingKey(for: persisted)
         if let newest = newestContextByCoalescingKey[coalescingKey], !canReplace(newest, with: context) {
             let saved = await persistPendingState()
@@ -605,14 +622,21 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         let deferred = deferredEnrichment
         let currentInstallationId = await installationIdProvider()
         for (installationId, intent) in deferred {
+            guard let live = deferredEnrichment[installationId], live.revision == intent.revision,
+                  !live.isRecovering else { continue }
             guard installationId == currentInstallationId, intent.isCurrent(), locationUploadEnabledProvider(),
                   accuracyAuthorizationProvider() == .fullAccuracy else {
                 deferredEnrichment.removeValue(forKey: installationId)
                 continue
             }
+            deferredEnrichment[installationId]?.isRecovering = true
             _ = await enqueueLocation(intent.context, source: intent.source, reason: intent.reason,
                                       forceUpload: intent.forceUpload, processImmediately: false,
-                                      retainEnrichmentOnFailure: true, admissionOnly: true, isCurrent: intent.isCurrent)
+                                      retainEnrichmentOnFailure: true, admissionOnly: true, isCurrent: intent.isCurrent,
+                                      deferredRecoveryRevision: intent.revision)
+            if deferredEnrichment[installationId]?.revision == intent.revision {
+                deferredEnrichment[installationId]?.isRecovering = false
+            }
         }
     }
 
