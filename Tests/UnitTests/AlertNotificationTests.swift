@@ -1,6 +1,8 @@
+import ArcusCore
 import CoreLocation
 import Foundation
 import Testing
+import UserNotifications
 @testable import SkyAware
 
 @Suite("Alert notifications")
@@ -161,6 +163,128 @@ struct AlertNotificationTests {
         #expect(await task.value == false)
         #expect(await gate.completion == false)
         #expect(await sender.sent().isEmpty)
+    }
+
+    @Test("scheduled watch revalidates the canonical fix after claiming",
+          arguments: ["current", "superseded", "permission", "settingsRead", "permissionPrompt"])
+    @MainActor
+    func scheduledWatchRevalidatesAfterClaim(transition: String) async throws {
+        struct Geocoder: LocationGeocoding {
+            func reverseGeocode(_ coord: CLLocationCoordinate2D) async throws -> String { "Test point" }
+        }
+        struct NoUpload: LocationSnapshotUploading {
+            func upload(_ payload: LocationSnapshotPushPayload) async throws {
+                Issue.record("Watch evaluation must not start a presence upload")
+            }
+        }
+        actor Gate: NotificationGating {
+            let entered = AsyncStream<Void>.makeStream()
+            let release = AsyncStream<Void>.makeStream()
+            var scheduled: Bool?
+            func allow(_ event: NotificationEvent, now: Date) async -> Bool {
+                entered.continuation.yield(())
+                for await _ in release.stream { break }
+                return true
+            }
+            func finish(_ event: NotificationEvent, didSchedule: Bool) async { scheduled = didSchedule }
+        }
+        struct BoundarySender: NotificationSending {
+            let recording: RecordingSender
+            let pausesAtPrompt: Bool
+            let entered = AsyncStream<Void>.makeStream()
+            let release = AsyncStream<Void>.makeStream()
+
+            func send(title: String, body: String, subtitle: String, id: String) async -> Bool {
+                Issue.record("Scheduled watch did not forward its eligibility check")
+                return false
+            }
+
+            func send(title: String, body: String, subtitle: String, id: String,
+                      allowsDelivery: @escaping @Sendable () async -> Bool) async -> Bool {
+                await NotificationManager.shared.submitIfAuthorized(
+                    authorizationStatus: {
+                        if pausesAtPrompt { return .notDetermined }
+                        await holdOSAuthorization()
+                        return .authorized
+                    },
+                    requestPermission: { await holdOSAuthorization(); return true },
+                    allowsDelivery: allowsDelivery,
+                    submit: { _ = await recording.send(title: title, body: body, subtitle: subtitle, id: id) }
+                )
+            }
+
+            private func holdOSAuthorization() async {
+                entered.continuation.yield(())
+                for await _ in release.stream { break }
+            }
+        }
+        let provider = LocationProvider(geocoder: Geocoder())
+        let core = LocationManagerTests.StubAuthorizationManager(status: .authorizedAlways)
+        let runtime = LocationPresenceRuntime(provider: provider,
+            nwsClient: LocationContextResolverTests.PointGateClient(payload: Data()),
+            pusher: LocationSnapshotPusher(locationUploader: NoUpload(), preferenceUploader: NoOpDevicePreferenceSyncUploader()),
+            manager: core)
+        let now = Date.now
+        let update = LocationUpdate(coordinates: .init(latitude: 35.4676, longitude: -97.5164),
+                                    timestamp: now - 2, accuracy: 15)
+        #expect(await provider.send(update: update) == .accepted)
+        let homeSnapshot = try #require(await provider.snapshot())
+        let execution = BackgroundRefreshExecutionContext(budget: .standard(start: .now))
+        execution.recordScheduledFix(update)
+        try #require(execution.matchesScheduledFix(homeSnapshot))
+
+        let gate = Gate()
+        let sender = RecordingSender()
+        let boundary = BoundarySender(recording: sender, pausesAtPrompt: transition == "permissionPrompt")
+        let pausesInSender = transition == "settingsRead" || transition == "permissionPrompt"
+        let engine = WatchEngine(rule: WatchRule(), gate: gate, composer: WatchComposer(),
+                                 sender: pausesInSender ? boundary : sender)
+        let alert = makeAlert(id: "scheduled-fix-a", issued: now - 60, ends: now + 120)
+        let evaluation = Task {
+            await BackgroundRefreshExecutionContext.$current.withValue(execution) {
+                await runtime.evaluateScheduledWatch(using: engine, snapshot: homeSnapshot, alerts: [alert])
+            }
+        }
+        defer {
+            evaluation.cancel()
+            gate.entered.continuation.finish()
+            gate.release.continuation.finish()
+            boundary.entered.continuation.finish()
+            boundary.release.continuation.finish()
+        }
+        let claimed = try await withTimeout(timeout: 3) {
+            var iterator = gate.entered.stream.makeAsyncIterator()
+            return await iterator.next() != nil
+        }
+        try #require(claimed)
+
+        if pausesInSender {
+            gate.release.continuation.yield(())
+            let enteredSender = try await withTimeout(timeout: 3) {
+                var iterator = boundary.entered.stream.makeAsyncIterator()
+                return await iterator.next() != nil
+            }
+            try #require(enteredSender)
+        }
+
+        if transition == "superseded" || pausesInSender {
+            #expect(await provider.send(update: .init(
+                coordinates: .init(latitude: update.coordinates.latitude + 0.00001, longitude: update.coordinates.longitude),
+                timestamp: now - 1, accuracy: 15, forceAcceptance: true)) == .accepted)
+            let latest = try #require(await provider.snapshot())
+            #expect(latest.h3Cell == homeSnapshot.h3Cell)
+            #expect(!latest.hasSameObservation(as: homeSnapshot))
+            #expect(execution.matchesScheduledFix(homeSnapshot))
+        } else if transition == "permission" {
+            core.stubStatus = .authorizedWhenInUse
+        }
+
+        if pausesInSender { boundary.release.continuation.yield(()) }
+        else { gate.release.continuation.yield(()) }
+        let eligible = transition == "current"
+        #expect(await evaluation.value == eligible)
+        #expect(await gate.scheduled == eligible)
+        #expect(await sender.sent().map(\.id) == (eligible ? ["watch:scheduled-fix-a"] : []))
     }
 
     @Test("watch engine retries scheduling failure and suppresses the successful occurrence")

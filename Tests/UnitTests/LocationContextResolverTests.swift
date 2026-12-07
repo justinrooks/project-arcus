@@ -581,7 +581,13 @@ struct LocationContextResolverTests {
                 return false
             })
         }
-        await client.release()
+        if opportunity == "locked" {
+            // Clear the expired request without letting the next lookup run ahead
+            // of the protected-data transition while upload preparation is held.
+            await client.releaseActive()
+        } else {
+            await client.release()
+        }
         await uploads.restoreConnectivity()
         if opportunity == "locked" {
             vaultAvailable.withLock { $0 = false }
@@ -593,16 +599,18 @@ struct LocationContextResolverTests {
 
             blockPreparation.withLock { $0 = true }
             let interruptedSend = Task {
-                await runtime.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(5)))
+                await runtime.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(20)))
             }
             defer { interruptedSend.cancel() }
             let began = try await withTimeout(timeout: 3) {
                 var iterator = preparationStarted.stream.makeAsyncIterator()
                 return await iterator.next() != nil
             }
-            #expect(began)
+            try #require(began)
+            try #require(await waitUntil(timeout: .seconds(10)) { await client.starts == 2 })
             vaultAvailable.withLock { $0 = false }
             continuePreparation.continuation.yield(())
+            await client.release()
             #expect(await interruptedSend.value == .remaining)
             #expect(await uploads.payloads.isEmpty)
             #expect(!(await queue.loadPendingRequests()).isEmpty)
@@ -655,12 +663,15 @@ struct LocationContextResolverTests {
         case "foreground": runtime.manager.updateMode(for: .active)
         case "significantChange": signalSignificantChange(at: now) // No new accepted fix.
         default:
-            let budget = PendingLocationUploadDrainBudget(uploadQuota: 1, deadline: .now + .seconds(3))
+            // Each call stands for a distinct scheduled grant with its own deadline.
+            func recoverOnce() async -> PendingLocationUploadDrainOutcome {
+                await runtime.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(10)))
+            }
             let before = await uploads.payloads.count
-            let outcome = await runtime.drainPendingUploads(using: budget)
+            let outcome = await recoverOnce()
             #expect(await uploads.payloads.count <= before + 1)
             if outcome == .remaining {
-                _ = await runtime.drainPendingUploads(using: budget)
+                _ = await recoverOnce()
             }
         }
         try #require(await waitUntil(timeout: .seconds(3)) {
@@ -734,12 +745,7 @@ struct LocationContextResolverTests {
             _ = await predrain.value
             #expect(await uploads.payloads.count == (quotaUsedByPredrain ? 1 : 0))
             let fix = Task { await runtime.manager.refreshCurrentLocation(timeout: 3) }
-            let followup = Task {
-                if await grant.waitForScheduledFix() {
-                    _ = await runtime.drainPendingUploads(using: budget)
-                }
-            }
-            defer { fix.cancel(); followup.cancel(); grant.finishRecordingScheduledFixes() }
+            defer { fix.cancel(); grant.finishRecordingScheduledFixes() }
             let requestDeadline = ContinuousClock.now + .seconds(3)
             while core.requestLocationCount == 0, ContinuousClock.now < requestDeadline {
                 try await Task.sleep(for: .milliseconds(10))
@@ -752,8 +758,12 @@ struct LocationContextResolverTests {
             try #require(await fix.value)
             let snapshot = try #require(await provider.snapshot())
             try #require(grant.matchesScheduledFix(snapshot))
-            await followup.value
+            let admitted = try #require(await store.loadPendingRequests().first)
+            #expect(admitted.source == .backgroundRefresh)
+            try #require(await grant.waitForScheduledFix())
+            _ = await runtime.drainPendingUploads(using: budget)
             #expect(await uploads.payloads.map(\.capturedAt) == [quotaUsedByPredrain ? now - 1 : now])
+            #expect(await uploads.payloads.allSatisfy { $0.source == LocationUploadSource.backgroundRefresh.rawValue })
             #expect(await runtime.enrichment.acceptedContext()?.grid.countyCode == "OKC109")
             if quotaUsedByPredrain {
                 let retained = try #require(await store.loadPendingRequests().first)
@@ -797,11 +807,13 @@ struct LocationContextResolverTests {
         #expect(await uploads.payloads.isEmpty)
         store.failureEnabled.withLock { $0 = false }
         clock.withLock { $0 = now + 31 }
-        await uploads.restoreConnectivity()
         await runtime.manager.receiveLocation(location)
+        let admitted = try #require(await queue.loadPendingRequests().first)
+        #expect(admitted.source == .foregroundLocationChange)
+        await uploads.restoreConnectivity()
         await points.release()
         try #require(await waitUntil(timeout: .seconds(3)) {
-            await uploads.payloads.contains { $0.capturedAt == now }
+            await uploads.payloads.contains { $0.capturedAt == now && $0.source == LocationUploadSource.foregroundLocationChange.rawValue }
         })
         #expect(await provider.snapshot()?.timestamp == now)
     }

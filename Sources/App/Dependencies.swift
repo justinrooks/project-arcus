@@ -565,7 +565,7 @@ final class Dependencies: Sendable {
             notificationSettingsProvider: notificationSettingsProvider,
             pendingUploadDrainer: locationRuntime,
             evaluateScheduledFixWatch: { snapshot, alerts in
-                await BackgroundLocationChangeHandler.evaluateWatch(using: watchEngine, snapshot: snapshot, alerts: alerts)
+                await locationRuntime.evaluateScheduledWatch(using: watchEngine, snapshot: snapshot, alerts: alerts)
             },
             morningFireAssessment: { observation in
                 guard let current = await locationSession.fireObservation(

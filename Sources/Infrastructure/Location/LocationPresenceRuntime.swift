@@ -80,7 +80,9 @@ final class LocationPresenceRuntime: PendingLocationUploadDraining {
             onUpdate: { await admission.accept($0, source: .foregroundLocationChange).acceptance },
             onBackgroundUpdate: {
                 guard await protectedDataAvailable(), !Task.isCancelled else { return .rejected }
-                return await admission.accept($0, source: .backgroundLocationChange).acceptance
+                let source: LocationUploadSource = BackgroundRefreshExecutionContext.current == nil
+                    ? .backgroundLocationChange : .backgroundRefresh
+                return await admission.accept($0, source: source).acceptance
             },
             foregroundUpdates: foregroundUpdates
         )
@@ -138,6 +140,18 @@ final class LocationPresenceRuntime: PendingLocationUploadDraining {
     ) -> Bool {
         // An ordinary relock does not withdraw after-first-unlock storage access.
         deviceUnlocked() || existingIdentityReadable()
+    }
+
+    func evaluateScheduledWatch(using engine: WatchEngine, snapshot: LocationSnapshot, alerts: [AlertDTO]) async -> Bool {
+        await BackgroundLocationChangeHandler.evaluateWatch(using: engine, snapshot: snapshot, alerts: alerts,
+                                                           allowsDelivery: {
+            await self.permitsScheduledWatch(at: snapshot)
+        })
+    }
+
+    private func permitsScheduledWatch(at snapshot: LocationSnapshot) -> Bool {
+        manager.permitsPresenceRecovery(backgroundFix: true) && enrichment.canUseObservation(snapshot)
+            && provider.observationAuthority.withLatest { $0?.hasSameObservation(as: snapshot) == true }
     }
 
     func restoreBackgroundMonitoring() {
@@ -311,7 +325,7 @@ final class LocationPresenceAdmission {
         guard await LocationSnapshotPusher.executionIsEligible(), !Task.isCancelled else {
             return .init(acceptance: .rejected, retention: .notAttempted)
         }
-        if source == .backgroundLocationChange {
+        if source == .backgroundLocationChange || source == .backgroundRefresh {
             let age = now().timeIntervalSince(update.timestamp)
             guard age >= 0, age <= 300 else {
                 logger.debug("Presence stage=rejected reason=background_freshness")
@@ -412,7 +426,7 @@ struct BackgroundPresenceEnqueuer: LocationPresenceEnqueuing {
     let pusher: LocationSnapshotPusher
     func enqueuePresence(_ observation: LocationSnapshot, source: LocationUploadSource,
                          reason: LocationUploadReason) async -> Bool {
-        await pusher.retainBackgroundPresence(observation)
+        await pusher.retainPresence(observation, source: source)
     }
 }
 

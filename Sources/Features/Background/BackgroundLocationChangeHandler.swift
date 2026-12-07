@@ -36,10 +36,12 @@ actor BackgroundLocationChangeHandler {
     }
 
     nonisolated static func evaluateWatch(using engine: WatchEngine, snapshot: LocationSnapshot,
-                                          alerts: [AlertDTO]) async -> Bool {
+                                          alerts: [AlertDTO],
+                                          allowsDelivery: @escaping @Sendable () async -> Bool = { true }) async -> Bool {
         guard !Task.isCancelled else { return false }
         return await engine.run(ctx: .init(now: .now, localTZ: .current, location: snapshot.coordinates,
-                                           placeMark: snapshot.placemarkSummary ?? "Unknown"), alerts: alerts)
+                                           placeMark: snapshot.placemarkSummary ?? "Unknown"),
+                                alerts: alerts, allowsDelivery: allowsDelivery)
     }
 
     func handleLocationChange() async {
