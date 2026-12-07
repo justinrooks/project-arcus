@@ -1,5 +1,6 @@
 import Foundation
 import CoreLocation
+import UIKit
 import Testing
 import Synchronization
 import ArcusCore
@@ -289,6 +290,8 @@ struct LocationContextResolverTests {
         var requested: [Coordinate2D] = []
         var requestModes: [HTTPExecutionMode] = []
         var waiters: [CheckedContinuation<Void, Never>] = []
+        private nonisolated let cancellationCount = Mutex(0)
+        var cancellations: Int { cancellationCount.withLock { $0 } }
         var blocked = true
         init(payload: Data) { self.payload = payload }
         func fetchPointMetadata(for location: Coordinate2D) async throws -> Data {
@@ -298,8 +301,11 @@ struct LocationContextResolverTests {
             let response = payload
             let shouldFail = fails
             if blocked {
-                await withCheckedContinuation { waiters.append($0); start.continuation.yield(()) }
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { waiters.append($0); start.continuation.yield(()) }
+                } onCancel: { [self] in cancellationCount.withLock { $0 += 1 } }
             } else { start.continuation.yield(()) }
+            try Task.checkCancellation()
             if shouldFail { throw TestError.geocodeFailed }
             return response
         }
@@ -418,8 +424,20 @@ struct LocationContextResolverTests {
         var payloads: [LocationSnapshotPushPayload] = []
         var offlineAttempts: [LocationSnapshotPushPayload] = []
         var online = false
+        private var blockNextDelivery = false
+        private(set) var deliveryStarted = false
+        private(set) var deliveryCancelled = false
         func restoreConnectivity() { online = true }
+        func suspendNextDelivery() { blockNextDelivery = true }
         func upload(_ payload: LocationSnapshotPushPayload) async throws {
+            if blockNextDelivery {
+                blockNextDelivery = false
+                deliveryStarted = true
+                let gate = AsyncStream<Void>.makeStream()
+                for await _ in gate.stream {}
+                deliveryCancelled = Task.isCancelled
+                try Task.checkCancellation()
+            }
             guard online else {
                 offlineAttempts.append(payload)
                 throw URLError(.notConnectedToInternet)
@@ -431,13 +449,241 @@ struct LocationContextResolverTests {
         func upload(_ payload: DevicePreferenceSyncPayload) async throws {}
     }
 
-    private struct FailingPresenceStore: LocationUploadQueueStoring {
+    @Test("expired significant-change points recover through each eligible lifecycle path",
+          arguments: [
+              "foreground", "significantChange", "scheduled", "locked", "downgraded", "superseded", "delivery",
+              "scheduledExpiry", "retiredStream", "sameCellCodes"
+          ])
+    @MainActor
+    func lifecycleRecoversInterruptedPoints(opportunity: String) async throws {
+        let suite = "process-recovery-\(UUID())"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let now = Date.now - 2
+        let queue = UserDefaultsLocationUploadQueueStore(suiteName: suite, key: "outbox")
+        let uploads = PresenceUploads()
+        let vaultAvailable = Mutex(true)
+        let existingIdentityReadable = Mutex(false)
+        let authorization = Mutex(CLAuthorizationStatus.authorizedAlways)
+        let blockPreparation = Mutex(false)
+        let preparationStarted = AsyncStream<Void>.makeStream()
+        let continuePreparation = AsyncStream<Void>.makeStream()
+        let pusher = LocationSnapshotPusher(locationUploader: uploads, preferenceUploader: PreferenceUploads(),
+            apnsTokenProvider: { "token" }, installationIdProvider: { "install-1052" },
+            subscriptionStatusProvider: { true }, locationUploadEnabledProvider: { true },
+            authorizationStatusProvider: { authorization.withLock { $0 } },
+            accuracyAuthorizationProvider: { .fullAccuracy }, osVersionProvider: {
+                let blockThisAttempt = blockPreparation.withLock { blocked in
+                    defer { blocked = false }
+                    return blocked
+                }
+                if blockThisAttempt {
+                    preparationStarted.continuation.yield(())
+                    for await _ in continuePreparation.stream { break }
+                }
+                return "test"
+            }, retryDelaysSeconds: [0], queueStore: queue)
+        let core = LocationManagerTests.StubAuthorizationManager(status: .authorizedAlways)
+        let provider = LocationProvider(geocoder: MovementGeocoder(), snapshotCache: LocationSnapshotCache(suiteName: suite))
+        let client = PointGateClient(payload: makePointPayload(includeCounty: true, includeFireZone: true))
+        let updates = AsyncStream<CLLocation>.makeStream()
+        let scheduledExpiration = AsyncStream<Void>.makeStream()
+        let controlFirstDeadline = Mutex(opportunity == "scheduledExpiry")
+        let runtime = LocationPresenceRuntime(provider: provider, nwsClient: client, pusher: pusher,
+            contextCache: DurableLocationContextCache(suiteName: suite), manager: core,
+            foregroundUpdates: { receive in for await location in updates.stream { await receive(location) } },
+            waitForScheduledDeadline: { deadline in
+                let controlled = controlFirstDeadline.withLock { enabled in
+                    defer { enabled = false }
+                    return enabled
+                }
+                if controlled { for await _ in scheduledExpiration.stream { break } }
+                else { try await ContinuousClock().sleep(until: deadline) }
+            },
+            protectedDataAvailable: {
+                LocationPresenceRuntime.canAccessLocationStorage(deviceUnlocked: { vaultAvailable.withLock { $0 } },
+                    existingIdentityReadable: { existingIdentityReadable.withLock { $0 } })
+            })
+        var expiration: (@MainActor @Sendable () -> Void)?
+        let completed = AsyncStream<Void>.makeStream()
+        runtime.manager.runBackgroundPresence = { operation in
+            let result = await BackgroundPresenceDelivery.run(begin: { expire in
+                expiration = expire
+                return UIBackgroundTaskIdentifier(rawValue: 42)
+            }, end: { _ in }, operation: operation)
+            completed.continuation.yield(())
+            return result
+        }
+        defer {
+            expiration?()
+            runtime.manager.updateMode(for: .inactive)
+            completed.continuation.finish()
+            updates.continuation.finish()
+            scheduledExpiration.continuation.finish()
+            preparationStarted.continuation.finish()
+            continuePreparation.continuation.finish()
+            Task { await client.release() }
+        }
+        runtime.restoreBackgroundMonitoring()
+        func location(at timestamp: Date) -> CLLocation {
+            CLLocation(coordinate: .init(latitude: 35.22261, longitude: -97.43951),
+                       altitude: 0, horizontalAccuracy: 15, verticalAccuracy: 0, timestamp: timestamp)
+        }
+        func signalSignificantChange(at timestamp: Date) {
+            runtime.manager.locationManager(core, didUpdateLocations: [location(at: timestamp)])
+        }
+        if opportunity == "delivery" { await uploads.suspendNextDelivery() }
+        let scheduledAttempt: Task<PendingLocationUploadDrainOutcome, Never>?
+        switch opportunity {
+        case "retiredStream":
+            scheduledAttempt = nil
+            runtime.manager.updateMode(for: .active)
+            updates.continuation.yield(location(at: now))
+        case "scheduledExpiry":
+            await provider.send(update: .init(coordinates: location(at: now).coordinate, timestamp: now, accuracy: 15))
+            let snapshot = try #require(await provider.snapshot())
+            #expect(await pusher.retainPresence(snapshot, source: .foregroundLocationChange))
+            await uploads.restoreConnectivity()
+            scheduledAttempt = Task {
+                await runtime.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(10)))
+            }
+        default:
+            scheduledAttempt = nil
+            signalSignificantChange(at: now)
+        }
+        defer { scheduledAttempt?.cancel() }
+        try #require(await waitUntil(timeout: .seconds(3)) { await client.starts == 1 })
+        if opportunity == "delivery" {
+            try #require(await waitUntil(timeout: .seconds(3)) { await uploads.deliveryStarted })
+        }
+        if let scheduledAttempt {
+            // Durable H3 delivery may use the single scheduled quota before points comes back.
+            try #require(await waitUntil(timeout: .seconds(3)) { await uploads.payloads.count == 1 })
+            #expect(await uploads.payloads.first?.county == nil)
+            scheduledExpiration.continuation.yield(())
+            #expect(await scheduledAttempt.value == .remaining)
+        } else if opportunity == "retiredStream" {
+            runtime.manager.updateMode(for: .inactive)
+        } else {
+            let expire = try #require(expiration)
+            expire()
+            let ended = try await withTimeout(timeout: 3) {
+                var iterator = completed.stream.makeAsyncIterator()
+                return await iterator.next() != nil
+            }
+            #expect(ended)
+        }
+        try #require(await waitUntil(timeout: .seconds(3)) { await client.cancellations == 1 })
+        if opportunity == "delivery" { #expect(await uploads.deliveryCancelled) }
+        #expect(await runtime.enrichment.acceptedContext() == nil)
+        if opportunity != "scheduledExpiry" {
+            #expect(await queue.loadPendingRequests().contains {
+                if case .locationSnapshot(let context) = $0.operation { return context.capturedAt == now && context.county == nil }
+                return false
+            })
+        }
+        await client.release()
+        await uploads.restoreConnectivity()
+        if opportunity == "locked" {
+            vaultAvailable.withLock { $0 = false }
+            #expect(await runtime.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(3))) == .remaining)
+            #expect(await client.starts == 1)
+            #expect(await uploads.payloads.isEmpty)
+            #expect(!((await queue.loadPendingRequests()).isEmpty))
+            vaultAvailable.withLock { $0 = true }
+
+            blockPreparation.withLock { $0 = true }
+            let interruptedSend = Task {
+                await runtime.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(5)))
+            }
+            defer { interruptedSend.cancel() }
+            let began = try await withTimeout(timeout: 3) {
+                var iterator = preparationStarted.stream.makeAsyncIterator()
+                return await iterator.next() != nil
+            }
+            #expect(began)
+            vaultAvailable.withLock { $0 = false }
+            continuePreparation.continuation.yield(())
+            #expect(await interruptedSend.value == .remaining)
+            #expect(await uploads.payloads.isEmpty)
+            #expect(!(await queue.loadPendingRequests()).isEmpty)
+            // This still-locked device now has evidence of after-first-unlock access.
+            existingIdentityReadable.withLock { $0 = true }
+        }
+        if opportunity == "downgraded" {
+            authorization.withLock { $0 = .authorizedWhenInUse }
+            core.stubStatus = .authorizedWhenInUse
+            runtime.manager.checkLocationAuthorization(isActive: false)
+            signalSignificantChange(at: now + 1)
+            _ = await runtime.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(3)))
+            #expect(await client.starts == 1)
+            #expect(await uploads.payloads.isEmpty)
+            #expect(await provider.snapshot()?.timestamp == now)
+            return
+        }
+        let sameCell = opportunity == "sameCellCodes"
+        let hasMoved = opportunity == "superseded" || sameCell
+        let expectedCapture = hasMoved ? now + 1 : now
+        let expectedCounty = sameCell ? "COC031" : "OKC109"
+        if hasMoved {
+            let previous = try #require(await provider.snapshot())
+            if sameCell {
+                let original = try await runtime.contextResolver.resolveContext(from: previous)
+                await LocationSnapshotPusher.$callerOwnsDrain.withValue(true) {
+                    _ = await pusher.enqueueEnrichment(original, source: .backgroundLocationChange,
+                        reason: .locationResolved, waitForDelivery: false, isCurrent: { true })
+                }
+                let changed = String(decoding: makePointPayload(includeCounty: true, includeFireZone: true), as: UTF8.self)
+                    .replacingOccurrences(of: "OKC109", with: expectedCounty)
+                await client.setPayload(Data(changed.utf8))
+            }
+            let coordinate = sameCell ? CLLocationCoordinate2D(latitude: 35.22275, longitude: -97.43951)
+                : CLLocationCoordinate2D(latitude: 40, longitude: -105)
+            await provider.send(update: .init(coordinates: coordinate, timestamp: expectedCapture,
+                                               accuracy: 15, forceAcceptance: true))
+            if sameCell {
+                let latest = try #require(await provider.snapshot())
+                #expect(latest.h3Cell == previous.h3Cell)
+                let known = try await runtime.contextResolver.resolveContext(from: latest)
+                #expect(known.grid.countyCode == expectedCounty)
+            }
+            // Leave only the old durable request in the outbox. The applicability
+            // check, rather than queue replacement, must prevent its transport.
+            await pusher.drainPendingUploads()
+            #expect(await uploads.payloads.isEmpty)
+        }
+        switch opportunity {
+        case "foreground": runtime.manager.updateMode(for: .active)
+        case "significantChange": signalSignificantChange(at: now) // No new accepted fix.
+        default:
+            let budget = PendingLocationUploadDrainBudget(uploadQuota: 1, deadline: .now + .seconds(3))
+            let before = await uploads.payloads.count
+            let outcome = await runtime.drainPendingUploads(using: budget)
+            #expect(await uploads.payloads.count <= before + 1)
+            if outcome == .remaining {
+                _ = await runtime.drainPendingUploads(using: budget)
+            }
+        }
+        try #require(await waitUntil(timeout: .seconds(3)) {
+            await uploads.payloads.contains { $0.capturedAt == expectedCapture && $0.county == expectedCounty }
+        })
+        #expect(await client.starts == (sameCell ? 3 : 2))
+        #expect(await provider.snapshot()?.timestamp == expectedCapture)
+        #expect(await uploads.payloads.allSatisfy { $0.capturedAt == expectedCapture })
+    }
+
+    private final class FailingPresenceStore: LocationUploadQueueStoring {
         let backing: UserDefaultsLocationUploadQueueStore
         let failsH3: Bool
+        let failureEnabled = Mutex(true)
+
+        init(backing: UserDefaultsLocationUploadQueueStore, failsH3: Bool) {
+            self.backing = backing
+            self.failsH3 = failsH3
+        }
 
         func loadPendingRequests() async -> [PersistedLocationUploadRequest] { await backing.loadPendingRequests() }
         func savePendingRequests(_ requests: [PersistedLocationUploadRequest]) async throws {
-            if requests.contains(where: {
+            if failureEnabled.withLock({ $0 }), requests.contains(where: {
                 if case .locationSnapshot(let context) = $0.operation { return failsH3 || context.county != nil }
                 return false
             }) {
@@ -445,6 +691,119 @@ struct LocationContextResolverTests {
             }
             try await backing.savePendingRequests(requests)
         }
+    }
+
+    @Test("fresh scheduled one-shot reconciles under the original grant and shares its upload quota",
+          arguments: [false, true])
+    @MainActor
+    func freshScheduledFixSharesPresenceQuota(quotaUsedByPredrain: Bool) async throws {
+        let now = Date.now - 2
+        let suite = "scheduled-fix-\(UUID())"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let store = UserDefaultsLocationUploadQueueStore(suiteName: suite, key: "pending")
+        let provider = LocationProvider(geocoder: MovementGeocoder())
+        let points = PointGateClient(payload: makePointPayload(includeCounty: true, includeFireZone: true))
+        let uploads = PresenceUploads()
+        if !quotaUsedByPredrain { await points.release() }
+        defer { Task { await points.release() } }
+        await uploads.restoreConnectivity()
+        let core = LocationManagerTests.StubAuthorizationManager(status: .authorizedAlways)
+        let pusher = LocationSnapshotPusher(locationUploader: uploads, preferenceUploader: PreferenceUploads(),
+            apnsTokenProvider: { "token" }, installationIdProvider: { "installation" },
+            locationUploadEnabledProvider: { true }, authorizationStatusProvider: { .authorizedAlways },
+            accuracyAuthorizationProvider: { .fullAccuracy }, retryDelaysSeconds: [0], queueStore: store)
+        let runtime = LocationPresenceRuntime(provider: provider, nwsClient: points, pusher: pusher, manager: core)
+        runtime.restoreBackgroundMonitoring()
+        var uikitGrants = 0
+        runtime.manager.runBackgroundPresence = { _ in uikitGrants += 1; return .rejected }
+        if quotaUsedByPredrain {
+            await provider.send(update: .init(coordinates: .init(latitude: 40, longitude: -105),
+                                               timestamp: now - 1, accuracy: 15))
+        }
+        let grant = BackgroundRefreshExecutionContext(budget: .standard(start: .now))
+        let budget = PendingLocationUploadDrainBudget(uploadQuota: 1, deadline: .now + .seconds(5))
+        try await BackgroundRefreshExecutionContext.$current.withValue(grant) {
+            let predrain = Task { await runtime.drainPendingUploads(using: budget) }
+            defer { predrain.cancel() }
+            if quotaUsedByPredrain {
+                // Keep the older points upgrade from racing this admission. The existing
+                // H3 intent must consume the quota while enrichment is held.
+                try #require(await waitUntil(timeout: .seconds(3)) { await uploads.payloads.count == 1 })
+                await points.release()
+            }
+            _ = await predrain.value
+            #expect(await uploads.payloads.count == (quotaUsedByPredrain ? 1 : 0))
+            let fix = Task { await runtime.manager.refreshCurrentLocation(timeout: 3) }
+            let followup = Task {
+                if await grant.waitForScheduledFix() {
+                    _ = await runtime.drainPendingUploads(using: budget)
+                }
+            }
+            defer { fix.cancel(); followup.cancel(); grant.finishRecordingScheduledFixes() }
+            let requestDeadline = ContinuousClock.now + .seconds(3)
+            while core.requestLocationCount == 0, ContinuousClock.now < requestDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(core.requestLocationCount == 1)
+            await runtime.manager.receiveLocation(
+                CLLocation(coordinate: .init(latitude: 35.22261, longitude: -97.43951),
+                           altitude: 0, horizontalAccuracy: 15, verticalAccuracy: 0, timestamp: now)
+            )
+            try #require(await fix.value)
+            let snapshot = try #require(await provider.snapshot())
+            try #require(grant.matchesScheduledFix(snapshot))
+            await followup.value
+            #expect(await uploads.payloads.map(\.capturedAt) == [quotaUsedByPredrain ? now - 1 : now])
+            #expect(await runtime.enrichment.acceptedContext()?.grid.countyCode == "OKC109")
+            if quotaUsedByPredrain {
+                let retained = try #require(await store.loadPendingRequests().first)
+                if case .locationSnapshot(let context) = retained.operation {
+                    #expect(context.capturedAt == now && context.county == "OKC109")
+                } else { Issue.record("Expected the upgraded fresh capture to remain pending") }
+            }
+        }
+        #expect(uikitGrants == 0)
+    }
+
+    @Test("a retained redundant foreground fix restarts delivery without another activation")
+    @MainActor
+    func redundantForegroundFixRecoversAdmission() async throws {
+        let now = Date.now - 2
+        let clock = Mutex(now)
+        let suite = "foreground-retention-\(UUID())"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let queue = UserDefaultsLocationUploadQueueStore(suiteName: suite, key: "pending")
+        let store = FailingPresenceStore(backing: queue, failsH3: true)
+        let provider = LocationProvider(geocoder: MovementGeocoder())
+        let points = PointGateClient(payload: makePointPayload(includeCounty: true, includeFireZone: true))
+        let uploads = PresenceUploads()
+        let pusher = LocationSnapshotPusher(locationUploader: uploads, preferenceUploader: PreferenceUploads(),
+            apnsTokenProvider: { "token" }, installationIdProvider: { "installation" },
+            locationUploadEnabledProvider: { true }, authorizationStatusProvider: { .authorizedAlways },
+            accuracyAuthorizationProvider: { .fullAccuracy }, retryDelaysSeconds: [0], queueStore: store)
+        let runtime = LocationPresenceRuntime(provider: provider, nwsClient: points, pusher: pusher,
+            manager: LocationManagerTests.StubAuthorizationManager(status: .authorizedAlways),
+            foregroundUpdates: { _ in }, admissionNow: { clock.withLock { $0 } })
+        defer {
+            runtime.manager.updateMode(for: .inactive)
+            Task { await points.release() }
+        }
+        runtime.manager.updateMode(for: .active)
+        let location = CLLocation(coordinate: .init(latitude: 35.22261, longitude: -97.43951),
+                                  altitude: 0, horizontalAccuracy: 15, verticalAccuracy: 0, timestamp: now)
+        await runtime.manager.receiveLocation(location)
+        try #require(await waitUntil(timeout: .seconds(3)) { await points.starts == 1 })
+        #expect(await queue.loadPendingRequests().isEmpty)
+        #expect(await uploads.payloads.isEmpty)
+        store.failureEnabled.withLock { $0 = false }
+        clock.withLock { $0 = now + 31 }
+        await uploads.restoreConnectivity()
+        await runtime.manager.receiveLocation(location)
+        await points.release()
+        try #require(await waitUntil(timeout: .seconds(3)) {
+            await uploads.payloads.contains { $0.capturedAt == now }
+        })
+        #expect(await provider.snapshot()?.timestamp == now)
     }
 
     @Test("process accepts and enriches independently of weather startup", arguments: [
@@ -480,7 +839,9 @@ struct LocationContextResolverTests {
         if scenario == "failure" { await client.setPayload(Data(), fails: true) }
         let core = LocationManagerTests.StubAuthorizationManager(status: .authorizedAlways)
         let runtime = LocationPresenceRuntime(provider: provider, nwsClient: client, pusher: pusher,
-                                              contextCache: cache, manager: core)
+                                              contextCache: cache, manager: core, foregroundUpdates: { _ in })
+        runtime.manager.updateMode(for: .active)
+        defer { runtime.manager.updateMode(for: .inactive) }
 
         func ingest(latitude: Double, longitude: Double, timestamp: Date) async -> Bool {
             let previous = core.requestLocationCount

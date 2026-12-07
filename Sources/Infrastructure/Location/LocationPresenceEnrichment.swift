@@ -62,6 +62,9 @@ final class LocationPresenceEnrichment {
     private var revision: LocationEnrichmentFence.Revision { fence.current }
     private var pending: Offer?
     private var worker: Task<Void, Never>?
+    private var workerID: UUID?
+    private var foregroundDrain: Task<Void, Never>?
+    private var pendingForegroundDrain: (@Sendable () async -> Void)?
     private var retained: LocationContext?
     private var retaining: (id: UUID, context: LocationContext)?
 
@@ -96,47 +99,97 @@ final class LocationPresenceEnrichment {
         uploader.invalidateLocationEvidence(at: date)
     }
 
-    func offer(_ snapshot: LocationSnapshot, source: LocationUploadSource, eligibleForDelivery: Bool = true) {
+    func offer(_ snapshot: LocationSnapshot, source: LocationUploadSource, eligibleForDelivery: Bool = true,
+               drain: (@Sendable () async -> Void)? = nil) {
         guard let grid, isCurrent(snapshot), allowsLocalEvidence(snapshot),
               pending.map({ snapshot.timestamp >= $0.snapshot.timestamp }) ?? true else { return }
         pending = Offer(snapshot: snapshot, source: source,
                         mayDeliver: eligibleForDelivery && allowsPresence(snapshot), revision: revision)
+        requestForegroundDrain(drain)
         guard worker == nil else { return }
-        worker = Task { await self.process(using: grid) }
-    }
-
-    private func process(using grid: GridPointProvider) async {
-        defer { worker = nil }
-        while let offer = pending {
-            pending = nil
-            let snapshot = offer.snapshot
-            guard isCurrent(snapshot), allowsLocalEvidence(snapshot), offer.revision == revision else { continue }
-            let metadata = await grid.resolveGridPoint(for: snapshot.coordinates, capturedAt: snapshot.timestamp,
-                                                       expectedRevision: offer.revision)
-            // Look up the canonical fix again. A newer, NWS-equivalent offer can use the
-            // completed response, without inheriting the prior fix's coordinates or H3.
-            let next = pending
-            let candidate = next ?? offer
-            let selected = candidate.snapshot
-            guard candidate.revision == revision, offer.revision == candidate.revision,
-                  isCurrent(selected), allowsLocalEvidence(selected) else { continue }
-            let resolved: GridPointSnapshot?
-            if selected.hasSameObservation(as: snapshot) {
-                resolved = metadata
-            } else {
-                resolved = await grid.acceptedGrid(for: selected)
+        let id = UUID()
+        workerID = id
+        worker = Task {
+            defer {
+                if self.workerID == id { self.worker = nil; self.workerID = nil }
             }
-            guard let resolved, let h3 = selected.h3Cell, isCurrent(selected), candidate.revision == revision else { continue }
-            if pending?.id == candidate.id { pending = nil }
-            let context = LocationContext(snapshot: selected, h3Cell: h3, grid: resolved)
-            // Preserve the existing reopen obligation even when the first H3 write failed.
-            if allowsPresence(selected), resolved.countyCode?.isEmpty == false, resolved.fireZone?.isEmpty == false {
-                recordWeatherContext(context, needsPresenceEnrichment: true)
-            }
-            if candidate.mayDeliver {
-                await retain(context, source: candidate.source, reason: .locationChanged, waitForDelivery: false)
+            while !Task.isCancelled, let offer = self.pending {
+                self.pending = nil
+                let upgraded = await self.resolve(
+                    offer, using: grid, ownsDelivery: drain != nil, coalescesForegroundOffers: true
+                )
+                if upgraded, !Task.isCancelled { self.requestForegroundDrain(drain) }
             }
         }
+    }
+
+    private func requestForegroundDrain(_ drain: (@Sendable () async -> Void)?) {
+        guard let drain else { return }
+        pendingForegroundDrain = drain
+        guard foregroundDrain == nil else { return }
+        foregroundDrain = Task {
+            while !Task.isCancelled, let next = self.pendingForegroundDrain {
+                self.pendingForegroundDrain = nil
+                await next()
+            }
+            self.foregroundDrain = nil
+            // A foreground return can request work while the canceled transport unwinds.
+            self.requestForegroundDrain(self.pendingForegroundDrain)
+        }
+    }
+
+    func retireForegroundWork() {
+        pendingForegroundDrain = nil
+        foregroundDrain?.cancel()
+        pending = nil
+        workerID = nil
+        worker?.cancel()
+        worker = nil
+    }
+
+    /// Runs within the caller's grant. A canceled lookup can be reconstructed from accepted evidence.
+    func reconcile(_ snapshot: LocationSnapshot?, source: LocationUploadSource,
+                   eligibleForDelivery: Bool, maximumAge: TimeInterval,
+                   isEligible: @escaping @MainActor @Sendable () -> Bool) async -> Bool {
+        guard isEligible() else { return false }
+        if cache.requiresPresenceEnrichment, let context = cache.load(),
+           snapshot.map({ $0.hasSameObservation(as: context.snapshot) }) ?? true,
+           (0...maximumAge).contains(Date.now.timeIntervalSince(context.snapshot.timestamp)) {
+            return await retain(context, source: source, reason: .locationResolved,
+                                waitForDelivery: false, ownsDelivery: true)
+        }
+        guard let snapshot, let grid, (0...maximumAge).contains(Date.now.timeIntervalSince(snapshot.timestamp)) else {
+            return false
+        }
+        return await resolve(Offer(snapshot: snapshot, source: source, mayDeliver: eligibleForDelivery, revision: revision),
+                      using: grid, ownsDelivery: true, isEligible: isEligible)
+    }
+
+    private func resolve(_ offer: Offer, using grid: GridPointProvider, ownsDelivery: Bool,
+                         coalescesForegroundOffers: Bool = false,
+                         isEligible: @MainActor @Sendable () -> Bool = { true }) async -> Bool {
+        let snapshot = offer.snapshot
+        guard !Task.isCancelled, isEligible(), isCurrent(snapshot), allowsLocalEvidence(snapshot), offer.revision == revision else { return false }
+        let metadata = await grid.resolveGridPoint(for: snapshot.coordinates, capturedAt: snapshot.timestamp,
+                                                   expectedRevision: offer.revision)
+        // A newer equivalent foreground offer can use the response, but not the prior capture.
+        let candidate = (coalescesForegroundOffers ? pending : nil) ?? offer
+        let selected = candidate.snapshot
+        guard !Task.isCancelled, isEligible(), candidate.revision == revision, offer.revision == candidate.revision,
+              isCurrent(selected), allowsLocalEvidence(selected) else { return false }
+        let resolved = selected.hasSameObservation(as: snapshot) ? metadata : await grid.acceptedGrid(for: selected)
+        guard !Task.isCancelled, isEligible(), let resolved, let h3 = selected.h3Cell, isCurrent(selected),
+              candidate.revision == revision else { return false }
+        if pending?.id == candidate.id { pending = nil }
+        let context = LocationContext(snapshot: selected, h3Cell: h3, grid: resolved)
+        if allowsPresence(selected), resolved.countyCode?.isEmpty == false, resolved.fireZone?.isEmpty == false {
+            recordWeatherContext(context, needsPresenceEnrichment: true)
+        }
+        if candidate.mayDeliver {
+            return await retain(context, source: candidate.source, reason: .locationChanged, waitForDelivery: false,
+                         ownsDelivery: ownsDelivery)
+        }
+        return false
     }
 
     /// Non-starting read surface. The lookup and both checks are observation-scoped.
@@ -167,30 +220,34 @@ final class LocationPresenceEnrichment {
         }
     }
 
+    @discardableResult
     func retain(_ context: LocationContext, source: LocationUploadSource, reason: LocationUploadReason,
-                waitForDelivery: Bool = true) async {
+                waitForDelivery: Bool = true, ownsDelivery: Bool = false) async -> Bool {
         let snapshot = context.snapshot
         let expectedRevision = revision
-        guard !Task.isCancelled, allowsPresence(snapshot), isCurrent(snapshot) else { return }
+        guard !Task.isCancelled, allowsPresence(snapshot), isCurrent(snapshot) else { return false }
         // Explicit recovery can join the outbox's existing persistence/retry ordering.
         if !waitForDelivery, matchesEnrichment(context, retained) || matchesEnrichment(context, retaining?.context) {
-            return
+            return false
         }
         let id = UUID()
         retaining = (id, context)
         defer { if retaining?.id == id { retaining = nil } }
         let authority = client.observationAuthority
-        let didRetain = await uploader.enqueueEnrichment(context, source: source, reason: reason,
-            waitForDelivery: waitForDelivery, isCurrent: { [fence] in
-                fence.current == expectedRevision
-                    && (authority?.withLatest { $0?.hasSameObservation(as: snapshot) ?? true } ?? true)
-            })
+        let didRetain = await LocationSnapshotPusher.$callerOwnsDrain.withValue(ownsDelivery) {
+            await uploader.enqueueEnrichment(context, source: source, reason: reason,
+                waitForDelivery: waitForDelivery, isCurrent: { [fence] in
+                    fence.current == expectedRevision
+                        && (authority?.withLatest { $0?.hasSameObservation(as: snapshot) ?? true } ?? true)
+                })
+        }
         guard didRetain, retaining?.id == id, expectedRevision == revision,
-              allowsPresence(snapshot), isCurrent(snapshot) else { return }
+              allowsPresence(snapshot), isCurrent(snapshot) else { return false }
         retained = context
         if cache.load()?.snapshot.hasSameObservation(as: snapshot) == true {
             cache.completePresenceEnrichment()
         }
+        return true
     }
 
     private func matchesEnrichment(_ context: LocationContext, _ other: LocationContext?) -> Bool {
@@ -199,6 +256,10 @@ final class LocationPresenceEnrichment {
 
     private func isCurrent(_ snapshot: LocationSnapshot) -> Bool {
         client.observationAuthority?.withLatest { $0?.hasSameObservation(as: snapshot) ?? true } ?? true
+    }
+
+    func canUseObservation(_ snapshot: LocationSnapshot) -> Bool {
+        isCurrent(snapshot) && allowsLocalEvidence(snapshot)
     }
 
     private func allowsLocalEvidence(_ snapshot: LocationSnapshot) -> Bool {

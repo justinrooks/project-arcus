@@ -563,7 +563,10 @@ final class Dependencies: Sendable {
             health: healthStore,
             cadence: cadencePolicy,
             notificationSettingsProvider: notificationSettingsProvider,
-            pendingUploadDrainer: locationUploadCoordinator,
+            pendingUploadDrainer: locationRuntime,
+            evaluateScheduledFixWatch: { snapshot, alerts in
+                await BackgroundLocationChangeHandler.evaluateWatch(using: watchEngine, snapshot: snapshot, alerts: alerts)
+            },
             morningFireAssessment: { observation in
                 guard let current = await locationSession.fireObservation(
                     fallback: observation, allowsScheduledReuse: true, requiresAlwaysAuthorization: false

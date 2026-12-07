@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import Synchronization
 
 /// The soft application policy for one background refresh's work and finalization window.
 ///
@@ -90,7 +91,52 @@ struct BackgroundRefreshExecutionContext: Sendable {
         self.deadlineState = deadlineState
     }
 
+    // This is evidence from the current grant, not a second location authority.
+    private final class ScheduledLocationWork: Sendable {
+        let fixAccepted = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let update = Mutex<LocationUpdate?>(nil)
+        let presenceQuotaClaimed = Mutex(false)
+    }
+    private let scheduledLocation = ScheduledLocationWork()
+
+    func recordScheduledFix(_ update: LocationUpdate) {
+        scheduledLocation.update.withLock { fix in
+            if fix.map({ $0.timestamp <= update.timestamp }) ?? true { fix = update }
+        }
+        scheduledLocation.fixAccepted.continuation.yield(())
+    }
+
+    func waitForScheduledFix() async -> Bool {
+        var updates = scheduledLocation.fixAccepted.stream.makeAsyncIterator()
+        return await updates.next() != nil
+    }
+
+    func finishRecordingScheduledFixes() {
+        scheduledLocation.fixAccepted.continuation.finish()
+    }
+
+    func matchesScheduledFix(_ snapshot: LocationSnapshot) -> Bool {
+        scheduledLocation.update.withLock { fix in
+            guard let fix else { return false }
+            return snapshot.timestamp == fix.timestamp && snapshot.accuracy == fix.accuracy
+                && snapshot.coordinates.latitude == fix.coordinates.latitude
+                && snapshot.coordinates.longitude == fix.coordinates.longitude
+        }
+    }
+
+    func claimPresenceQuota() -> Bool {
+        scheduledLocation.presenceQuotaClaimed.withLock { claimed in
+            guard !claimed else { return false }
+            claimed = true
+            return true
+        }
+    }
+
     @TaskLocal static var current: BackgroundRefreshExecutionContext?
+
+    static var permitsCurrentWork: Bool {
+        !Task.isCancelled && (current.map { ContinuousClock.now < $0.budget.workDeadline } ?? true)
+    }
 
     static func merged(
         _ lhs: BackgroundRefreshExecutionContext?,

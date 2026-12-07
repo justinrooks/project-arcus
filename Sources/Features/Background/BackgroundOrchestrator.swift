@@ -5,6 +5,7 @@
 //  Created by Justin Rooks on 10/16/25.
 //
 
+import ArcusCore
 import Foundation
 import OSLog
 import Synchronization
@@ -68,6 +69,7 @@ actor BackgroundOrchestrator {
     private let cadence: CadencePolicy
     private let notificationSettingsProvider: NotificationSettingsProviding
     private let pendingUploadDrainer: any PendingLocationUploadDraining
+    private let evaluateScheduledFixWatch: @Sendable (LocationSnapshot, [AlertDTO]) async -> Bool
     private let morningFireAssessment: MorningFireAssessment
     private let winterAssessmentSource: WinterAssessmentSource?
     private let morningNow: @Sendable () -> Date
@@ -88,6 +90,7 @@ actor BackgroundOrchestrator {
         cadence: CadencePolicy,
         notificationSettingsProvider: NotificationSettingsProviding,
         pendingUploadDrainer: any PendingLocationUploadDraining,
+        evaluateScheduledFixWatch: @escaping @Sendable (LocationSnapshot, [AlertDTO]) async -> Bool = { _, _ in false },
         morningFireAssessment: @escaping MorningFireAssessment = { _ in nil },
         winterAssessmentSource: WinterAssessmentSource? = nil,
         morningNow: @escaping @Sendable () -> Date = { .now },
@@ -107,6 +110,7 @@ actor BackgroundOrchestrator {
         self.riskChangeEngine = riskChangeEngine
         self.notificationSettingsProvider = notificationSettingsProvider
         self.pendingUploadDrainer = pendingUploadDrainer
+        self.evaluateScheduledFixWatch = evaluateScheduledFixWatch
         self.morningFireAssessment = morningFireAssessment
         self.winterAssessmentSource = winterAssessmentSource
         self.morningNow = morningNow
@@ -143,12 +147,13 @@ actor BackgroundOrchestrator {
         return await self.run(run)
     }
 
-    func run(_ run: BackgroundRefreshRun) async -> Outcome {
+    func run(_ run: BackgroundRefreshRun, grantBudget: BackgroundRefreshBudget? = nil) async -> Outcome {
         logger.notice("Background run started")
         // Mark the entire background job
         let runInterval = signposter.beginInterval("Background Run")
         let startInstant = clock.now
-        let executionContext = executionContextFactory(startInstant)
+        let executionContext = grantBudget.map { BackgroundRefreshExecutionContext(budget: $0) }
+            ?? executionContextFactory(startInstant)
         let runId = run.runId
         let recoveryCadence = Cadence.short.minutes
 
@@ -165,12 +170,13 @@ actor BackgroundOrchestrator {
                 try Task.checkCancellation()
                 let pendingUploadDrainBudget = PendingLocationUploadDrainBudget(
                     uploadQuota: pendingUploadQuota,
-                    deadline: clock.now + pendingUploadDrainDuration
+                    deadline: min(executionContext.budget.workDeadline,
+                                  clock.now + pendingUploadDrainDuration)
                 )
                 let uploadDrainStart = clock.now
-                let pendingUploadDrainOutcome = await pendingUploadDrainer.drainPendingUploads(
-                    using: pendingUploadDrainBudget
-                )
+                let pendingUploadDrainOutcome = await BackgroundRefreshExecutionContext.$current.withValue(executionContext) {
+                    await pendingUploadDrainer.drainPendingUploads(using: pendingUploadDrainBudget)
+                }
                 uploadDrainDuration = clock.now - uploadDrainStart
                 uploadDrainOutcome = Task.isCancelled
                     ? .cancelled
@@ -310,6 +316,10 @@ actor BackgroundOrchestrator {
         let morningEngine = morningEngine
         let mesoEngine = mesoEngine
         let riskChangeEngine = riskChangeEngine
+        let evaluateScheduledFixWatch = evaluateScheduledFixWatch
+        let pendingUploadDrainer = pendingUploadDrainer
+        let pendingUploadQuota = pendingUploadQuota
+        let pendingUploadDrainDuration = pendingUploadDrainDuration
         let morningFireAssessment = morningFireAssessment
         let winterAssessmentSource = winterAssessmentSource
         let morningNow = morningNow
@@ -317,6 +327,9 @@ actor BackgroundOrchestrator {
         return try await withThrowingTaskGroup(of: BackgroundWorkEvaluation?.self) { group in
             group.addTask {
                 try await BackgroundRefreshExecutionContext.$current.withValue(executionContext) {
+                    async let followupPresence: Void = Self.reconcileScheduledFix(
+                        executionContext: executionContext, drainer: pendingUploadDrainer,
+                        quota: pendingUploadQuota, duration: pendingUploadDrainDuration)
                     let settings = await notificationSettingsProvider.current()
                     try Task.checkCancellation()
                     let localTZ = TimeZone.current
@@ -433,6 +446,7 @@ actor BackgroundOrchestrator {
                         logger.error("Error refreshing background data: \(error.localizedDescription, privacy: .public)")
                         // The winter assessment is independently accepted for the current point.
                         let didNotify = try await attemptWinterOnly(at: nil)
+                        await followupPresence
                         try Task.checkCancellation()
                         return .init(
                             result: .failed,
@@ -450,6 +464,7 @@ actor BackgroundOrchestrator {
                         logger.info("No current location snapshot available; rechecking in 20m")
                         // The current accepted point can be usable before NWS enrichment is available.
                         let didNotify = try await attemptWinterOnly(at: nil)
+                        await followupPresence
                         try Task.checkCancellation()
                         return .init(
                             result: .skipped,
@@ -476,6 +491,10 @@ actor BackgroundOrchestrator {
                     let activeAlerts = snapshot.alerts
                     let inMeso = activeMesos.isEmpty == false
                     let inAlert = activeAlerts.isEmpty == false
+                    let freshFix = executionContext.matchesScheduledFix(locationSnapshot)
+                    async let watchResult = Self.evaluateWatchIfFresh(
+                        freshFix, evaluate: evaluateScheduledFixWatch, snapshot: locationSnapshot,
+                        alerts: activeAlerts, deadline: workDeadline)
                     var didMorningNotify = false
                     var didMesoNotify = false
                     var didRiskChangeNotify = false
@@ -599,7 +618,10 @@ actor BackgroundOrchestrator {
                     let cadenceResult = cadenceStormRisk.map {
                         cadence.decide(for: .init(categorical: $0, inMeso: inMeso, inAlert: inAlert))
                     } ?? .init(cadence: .short, reason: "Incomplete location-scoped SPC snapshot")
-                    let didNotify = didMorningNotify || didMesoNotify || didRiskChangeNotify
+                    await followupPresence
+                    let didWatchNotify = await watchResult
+                    try Task.checkCancellation()
+                    let didNotify = didWatchNotify || didMorningNotify || didMesoNotify || didRiskChangeNotify
                     return .init(
                         result: .success,
                         didNotify: didNotify,
@@ -653,11 +675,31 @@ actor BackgroundOrchestrator {
         }
     }
 
+    nonisolated private static func reconcileScheduledFix(
+        executionContext: BackgroundRefreshExecutionContext, drainer: any PendingLocationUploadDraining,
+        quota: Int, duration: Duration
+    ) async {
+        guard await executionContext.waitForScheduledFix(), !Task.isCancelled else { return }
+        let now = ContinuousClock.now
+        let deadline = min(executionContext.budget.workDeadline, now + duration)
+        guard now < deadline else { return }
+        _ = await drainer.drainPendingUploads(using: .init(uploadQuota: quota, deadline: deadline))
+    }
+
+    nonisolated private static func evaluateWatchIfFresh(
+        _ fresh: Bool, evaluate: @Sendable (LocationSnapshot, [AlertDTO]) async -> Bool,
+        snapshot: LocationSnapshot, alerts: [AlertDTO], deadline: ContinuousClock.Instant
+    ) async -> Bool {
+        guard fresh, !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+        return await evaluate(snapshot, alerts)
+    }
+
     nonisolated private static func unifiedIngestion(
         using executionContext: BackgroundRefreshExecutionContext,
         coordinator: any HomeIngestionCoordinating
     ) async throws -> HomeSnapshot {
-        try await BackgroundRefreshExecutionContext.$current.withValue(executionContext) {
+        defer { executionContext.finishRecordingScheduledFixes() }
+        return try await BackgroundRefreshExecutionContext.$current.withValue(executionContext) {
             try await coordinator.enqueueAndWait(
                 .backgroundRefresh,
                 locationContext: nil,

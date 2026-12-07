@@ -15,6 +15,13 @@ struct LocationManagerTests {
         private(set) var requestLocationCount = 0
         private(set) var significantStartCount = 0
         private(set) var significantStopCount = 0
+        // Test cases deliver delegate callbacks explicitly. Registering the real
+        // delegate would also deliver Core Location's initial authorization event.
+        private weak var testDelegate: (any CLLocationManagerDelegate)?
+        override var delegate: (any CLLocationManagerDelegate)? {
+            get { testDelegate }
+            set { testDelegate = newValue }
+        }
         override func startMonitoringSignificantLocationChanges() { significantStartCount += 1 }
         override func stopMonitoringSignificantLocationChanges() { significantStopCount += 1 }
 
@@ -66,6 +73,134 @@ struct LocationManagerTests {
             if failing { continuation?.resume(throwing: CLError(.locationUnknown)) }
             else { continuation?.resume() }
         }
+    }
+
+    @Test("scheduled one-shot uses the awaiting grant, not a second UIKit assertion", arguments: [false, true])
+    @MainActor
+    func scheduledOneShotOwnsCallback(cancelled: Bool) async throws {
+        let core = StubAuthorizationManager(status: .authorizedAlways)
+        let accepted = Mutex(0)
+        var assertions = 0
+        let manager = LocationManager(manager: core, onUpdate: { _ in .rejected }, onBackgroundUpdate: { _ in
+            accepted.withLock { $0 += 1 }
+            return .accepted
+        })
+        manager.runBackgroundPresence = { _ in assertions += 1; return .rejected }
+        manager.updateMode(for: .background)
+        let task = Task {
+            await BackgroundRefreshExecutionContext.$current.withValue(.init(budget: .standard(start: .now))) {
+                await manager.refreshCurrentLocation(timeout: 3)
+            }
+        }
+        defer { task.cancel() }
+        try #require(await waitUntil { core.requestLocationCount == 1 })
+        if cancelled {
+            task.cancel()
+            #expect(await task.value == false)
+        }
+        await manager.receiveLocation(
+            CLLocation(coordinate: .init(latitude: 39, longitude: -105), altitude: 0,
+                       horizontalAccuracy: 15, verticalAccuracy: 0, timestamp: .now)
+        )
+        #expect(await task.value == !cancelled)
+        #expect(assertions == 0)
+        #expect(accepted.withLock { $0 } == (cancelled ? 0 : 1))
+    }
+
+    @Test("Scheduled timeout while accepting its callback does not report a fix")
+    @MainActor
+    func scheduledTimeoutContinuesThroughAdmission() async throws {
+        let core = StubAuthorizationManager(status: .authorizedAlways)
+        let timer = AsyncStream<Void>.makeStream()
+        let admitted = AsyncStream<Void>.makeStream()
+        let releaseAdmission = AsyncStream<Void>.makeStream()
+        defer { timer.continuation.finish(); admitted.continuation.finish(); releaseAdmission.continuation.finish() }
+        let manager = LocationManager(manager: core, onUpdate: { _ in .rejected }, onBackgroundUpdate: { _ in
+            admitted.continuation.yield(())
+            for await _ in releaseAdmission.stream { break }
+            return .accepted
+        }, oneShotTimeoutSleep: { _ in for await _ in timer.stream { break } })
+        manager.updateMode(for: .background)
+        let context = BackgroundRefreshExecutionContext(budget: .standard(start: .now))
+        let waiter = Task {
+            await BackgroundRefreshExecutionContext.$current.withValue(context) {
+                await manager.refreshCurrentLocation(timeout: 3)
+            }
+        }
+        defer { waiter.cancel() }
+        try #require(await waitUntil { core.requestLocationCount == 1 })
+        await manager.receiveLocation(
+            CLLocation(coordinate: .init(latitude: 39, longitude: -105), altitude: 0,
+                       horizontalAccuracy: 15, verticalAccuracy: 0, timestamp: .now)
+        )
+        let entered = try await withTimeout(timeout: 3) {
+            var iterator = admitted.stream.makeAsyncIterator()
+            return await iterator.next() != nil
+        }
+        #expect(entered)
+        timer.continuation.yield(())
+        #expect(await waiter.value == false)
+    }
+
+    @Test("A cancelled scheduled waiter does not retire a coalesced foreground waiter",
+          arguments: [false, true])
+    @MainActor
+    func mixedWaiterOwnership(cancelDuringAcceptance: Bool) async throws {
+        let core = StubAuthorizationManager(status: .authorizedAlways)
+        let registrations = Mutex(0)
+        let entered = AsyncStream<Void>.makeStream()
+        let proceed = AsyncStream<Void>.makeStream()
+        defer { entered.continuation.finish(); proceed.continuation.finish() }
+        let manager = LocationManager(manager: core, onUpdate: { _ in
+            if cancelDuringAcceptance {
+                entered.continuation.yield(())
+                for await _ in proceed.stream { break }
+            }
+            return .accepted
+        }, onBackgroundUpdate: { _ in
+            Issue.record("A live foreground waiter must not depend on the scheduled owner's sink")
+            return .rejected
+        }, foregroundUpdates: { _ in }, oneShotTimeoutSleep: { timeout in
+            registrations.withLock { $0 += 1 }
+            try await Task.sleep(for: timeout)
+        })
+        manager.updateMode(for: .active)
+        defer { manager.updateMode(for: .inactive) }
+        let scheduled = Task {
+            await BackgroundRefreshExecutionContext.$current.withValue(.init(budget: .standard(start: .now))) {
+                await manager.refreshCurrentLocation(timeout: 3)
+            }
+        }
+        defer { scheduled.cancel() }
+        try #require(await waitUntil { registrations.withLock { $0 } == 1 })
+        let foreground = Task { await manager.refreshCurrentLocation(timeout: 3) }
+        defer { foreground.cancel() }
+        try #require(await waitUntil { registrations.withLock { $0 } == 2 })
+        func deliverFix() async {
+            await manager.receiveLocation(
+                CLLocation(coordinate: .init(latitude: 39, longitude: -105), altitude: 0,
+                           horizontalAccuracy: 15, verticalAccuracy: 0, timestamp: .now)
+            )
+        }
+        if cancelDuringAcceptance {
+            let delivery = Task { await deliverFix() }
+            defer { delivery.cancel() }
+            let didEnter = try await withTimeout(timeout: 3) {
+                var iterator = entered.stream.makeAsyncIterator()
+                return await iterator.next() != nil
+            }
+            try #require(didEnter)
+            scheduled.cancel()
+            #expect(await scheduled.value == false)
+            proceed.continuation.yield(())
+            await delivery.value
+        } else {
+            scheduled.cancel()
+            #expect(await scheduled.value == false)
+            await deliverFix()
+        }
+        #expect(await foreground.value)
+        #expect(core.requestLocationCount == 1)
     }
 
     @Test @MainActor

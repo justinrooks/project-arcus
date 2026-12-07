@@ -131,6 +131,38 @@ struct AlertNotificationTests {
         #expect(sent[0].id == "watch:abc123")
     }
 
+    @Test("Cancellation while claiming a watch releases the claim without sending")
+    func cancelledWatchClaimIsNotSent() async throws {
+        actor SuspendedWatchGate: NotificationGating {
+            let entered = AsyncStream<Void>.makeStream()
+            let released = AsyncStream<Void>.makeStream()
+            var completion: Bool?
+            func allow(_ event: NotificationEvent, now: Date) async -> Bool {
+                entered.continuation.yield(())
+                for await _ in released.stream { break }
+                return true
+            }
+            func finish(_ event: NotificationEvent, didSchedule: Bool) async { completion = didSchedule }
+        }
+        let gate = SuspendedWatchGate()
+        let sender = RecordingSender()
+        let engine = WatchEngine(rule: WatchRule(), gate: gate, composer: WatchComposer(), sender: sender)
+        let alert = makeAlert(id: "cancelled", issued: .now - 60, ends: .now + 60)
+        let ctx = NotificationContext(now: .now, localTZ: centralTime,
+            location: .init(latitude: 35.4676, longitude: -97.5164), placeMark: "Oklahoma City, OK")
+        let task = Task { await engine.run(ctx: ctx, alerts: [alert]) }
+        defer { task.cancel(); gate.entered.continuation.finish(); gate.released.continuation.finish() }
+        let started = try await withTimeout(timeout: 3) {
+            var iterator = gate.entered.stream.makeAsyncIterator()
+            return await iterator.next() != nil
+        }
+        #expect(started)
+        task.cancel()
+        #expect(await task.value == false)
+        #expect(await gate.completion == false)
+        #expect(await sender.sent().isEmpty)
+    }
+
     @Test("watch engine retries scheduling failure and suppresses the successful occurrence")
     func watchEngineRetriesSchedulingFailure() async {
         let sender = SequencedWatchSender(results: [false, true])

@@ -5,6 +5,7 @@
 //  Created by OpenAI Codex.
 //
 
+import ArcusCore
 import Foundation
 import OSLog
 
@@ -32,6 +33,13 @@ actor BackgroundLocationChangeHandler {
         self.notificationSettingsProvider = notificationSettingsProvider
         self.allowsBackgroundIngestion = allowsBackgroundIngestion
         self.acceptedFireObservation = acceptedFireObservation
+    }
+
+    nonisolated static func evaluateWatch(using engine: WatchEngine, snapshot: LocationSnapshot,
+                                          alerts: [AlertDTO]) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        return await engine.run(ctx: .init(now: .now, localTZ: .current, location: snapshot.coordinates,
+                                           placeMark: snapshot.placemarkSummary ?? "Unknown"), alerts: alerts)
     }
 
     func handleLocationChange() async {
@@ -71,15 +79,7 @@ actor BackgroundLocationChangeHandler {
                     return
                 }
 
-                _ = await watchEngine.run(
-                    ctx: .init(
-                        now: .now,
-                        localTZ: .current,
-                        location: locationSnapshot.coordinates,
-                        placeMark: locationSnapshot.placemarkSummary ?? "Unknown"
-                    ),
-                    alerts: snapshot.alerts
-                )
+                _ = await Self.evaluateWatch(using: watchEngine, snapshot: locationSnapshot, alerts: snapshot.alerts)
 
                 try Task.checkCancellation()
                 let settings = await notificationSettingsProvider.current()

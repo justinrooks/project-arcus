@@ -36,7 +36,14 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     private let onForegroundActivation: @MainActor @Sendable (
         @escaping @MainActor @Sendable () -> Bool
     ) async -> Void
-    private let onUpdate: LocationSink
+    var onForegroundRecovery: (@MainActor @Sendable (@escaping @MainActor @Sendable () -> Bool) async -> Void)?
+    var onForegroundRetirement: (@MainActor @Sendable () -> Void)?
+    private(set) var foregroundWorkRevision: UInt64 = 0
+    var runBackgroundPresence: @MainActor (
+        @escaping @Sendable () async -> LocationAcceptance
+    ) async -> LocationAcceptance = { await BackgroundPresenceDelivery.run(operation: $0) }
+    var onBackgroundRecovery: (@MainActor @Sendable () async -> Void)?
+    private var onUpdate: LocationSink
     private let onBackgroundUpdate: LocationSink
     private let drainBackgroundPresence: @Sendable () async -> Void
     private var onBackgroundLocationChange: (@Sendable () async -> Void)?
@@ -45,13 +52,24 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     typealias ForegroundUpdates = @MainActor @Sendable (
         @escaping @MainActor @Sendable (CLLocation) async -> Void
     ) async throws -> Void
+    static let liveForegroundUpdates: ForegroundUpdates = { receive in
+        for try await update in CLLocationUpdate.liveUpdates(.otherNavigation) {
+            try Task.checkCancellation()
+            if let location = update.location { await receive(location) }
+        }
+    }
     private let foregroundUpdates: ForegroundUpdates
     private var streamID: UUID?
     private var streamTask: Task<Void, Never>?
     private struct RefreshLocationWaiter {
         let continuation: CheckedContinuation<Bool, Never>
         let timeoutTask: Task<Void, Never>
+        let scheduledExecution: BackgroundRefreshExecutionContext?
+        var scheduledDelivery: Task<Void, Never>?
     }
+    // The delegate does not distinguish a one-shot response from a significant change.
+    // A late response to retired scheduled demand must not create a new UIKit grant.
+    private var scheduledRequestInFlight = false
     // Waiters leave this set when delivery starts, but remain pending through acceptance.
     private var awaitingRefreshLocationIDs: Set<UUID> = []
     private var pendingRefreshLocationContinuations: [UUID: RefreshLocationWaiter] = [:]
@@ -67,12 +85,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         ) async -> Void = { _ in },
         onBackgroundUpdate: LocationSink? = nil,
         drainBackgroundPresence: @escaping @Sendable () async -> Void = {},
-        foregroundUpdates: @escaping ForegroundUpdates = { receive in
-            for try await update in CLLocationUpdate.liveUpdates(.otherNavigation) {
-                try Task.checkCancellation()
-                if let location = update.location { await receive(location) }
-            }
-        },
+        foregroundUpdates: @escaping ForegroundUpdates = LocationManager.liveForegroundUpdates,
         oneShotTimeoutSleep: @escaping @MainActor @Sendable (Duration) async throws -> Void = {
             try await Task.sleep(for: $0)
         }
@@ -165,6 +178,10 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         onAuthorizationChange = handler
     }
 
+    func setForegroundLocationSink(_ sink: @escaping LocationSink) {
+        onUpdate = sink
+    }
+
     func setBackgroundLocationChangeHandler(
         _ handler: (@Sendable () async -> Void)?
     ) {
@@ -172,22 +189,21 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     }
 
     func refreshCurrentLocation(timeout: Double = 12) async -> Bool {
-        let status = currentAuthorizationStatus()
-        guard (status == .authorizedAlways || status == .authorizedWhenInUse),
-              currentAccuracyAuthorization() != .reducedAccuracy else {
-            logger.notice("Skipping one-shot location refresh due to auth status=\(status.logName, privacy: .public)")
+        let execution = BackgroundRefreshExecutionContext.current
+        let isScheduled = execution != nil
+        guard permitsPresenceRecovery(backgroundFix: isScheduled),
+              execution.map({ ContinuousClock.now < $0.budget.workDeadline }) ?? true else {
+            logger.notice("Skipping one-shot location refresh due to authorization or accuracy")
             return false
         }
-
-        let success = await awaitFreshLocationRequest(timeout: timeout)
+        let success = await awaitFreshLocationRequest(timeout: timeout, scheduledExecution: execution)
         return success && !Task.isCancelled
     }
-    
+
     // MARK: - Mode management
     func updateMode(for phase: ScenePhase) {
-        if phase != .active {
-            activationID = nil
-            activationTask?.cancel()
+        if phase != .active || !permitsPresenceRecovery(backgroundFix: false) {
+            retireForegroundWork()
         }
         lastPhase = phase
         let status = currentAuthorizationStatus()
@@ -196,17 +212,19 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
             stopAll()
             return
         }
-        if phase == .active, activationTask == nil || activationID == nil {
+        if phase == .active, permitsPresenceRecovery(backgroundFix: false),
+           activationTask == nil || activationID == nil {
             let id = UUID()
             activationID = id
             let previous = activationTask
             activationTask = Task { [weak self] in
                 await previous?.value
                 guard let self, self.activationID == id, self.lastPhase == .active else { return }
-                await self.onForegroundActivation { [weak self] in
+                let recover = self.onForegroundRecovery ?? self.onForegroundActivation
+                await recover { [weak self] in
                     guard let self else { return false }
                     return self.activationID == id && self.lastPhase == .active &&
-                        self.currentAuthorizationStatus().isLocationAuthorized
+                        self.permitsPresenceRecovery(backgroundFix: false)
                 }
                 if self.activationID == id { self.activationTask = nil }
             }
@@ -251,7 +269,15 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         currentMode = desired
     }
     
+    private func retireForegroundWork() {
+        activationID = nil
+        activationTask?.cancel()
+        foregroundWorkRevision &+= 1
+        onForegroundRetirement?()
+    }
+
     func stopAll() {
+        retireForegroundWork()
         stopForegroundStreaming()
         manager.stopMonitoringSignificantLocationChanges()
         currentMode = .stopped
@@ -280,57 +306,96 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     ///   - manager: self
     ///   - locations: array of locations from the system
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let loc = locations.last else { return }
-        Task { @MainActor [weak self, onUpdate] in
-            // Authorization can stop monitoring before a queued background callback runs.
-            // The scene still owns the delivery's authorization requirements.
-            let shouldHandleBackgroundLocationChange = self?.lastPhase == .background || self?.currentMode == .background
-            // Snapshot ownership before acceptance suspends: later callers need a later delivery.
-            let waiterIDs = self.map { Array($0.awaitingRefreshLocationIDs) } ?? []
-            self?.awaitingRefreshLocationIDs.removeAll()
-            let update = LocationUpdate(
-                coordinates: loc.coordinate,
-                timestamp: loc.timestamp,
-                accuracy: loc.horizontalAccuracy,
-                forceAcceptance: !waiterIDs.isEmpty
-            )
-            self?.logger.debug("Presence stage=received source=delegate_callback")
-            // Recheck authority at delivery, including callbacks queued before revocation.
-            let status = self?.currentAuthorizationStatus()
-            guard (status == .authorizedAlways || status == .authorizedWhenInUse),
-                  self?.currentAccuracyAuthorization() != .reducedAccuracy,
-                  !shouldHandleBackgroundLocationChange || status == .authorizedAlways else {
-                self?.logger.debug("Presence stage=rejected reason=callback_authority_or_accuracy")
-                self?.resolvePendingRefreshLocationContinuations(ids: waiterIDs, with: false)
-                return
-            }
-            let acceptance: LocationAcceptance
-            if shouldHandleBackgroundLocationChange {
-                guard status == .authorizedAlways, let self else { return }
-                acceptance = await BackgroundPresenceDelivery.run {
-                    let acceptance = await self.onBackgroundUpdate(update)
-                    await self.resolvePendingRefreshLocationContinuations(ids: waiterIDs, with: acceptance == .accepted)
-                    guard acceptance == .accepted, !Task.isCancelled else { return acceptance }
-                    async let drain: Void = self.drainBackgroundPresence()
-                    await self.onBackgroundLocationChange?()
-                    await drain
-                    return acceptance
-                }
-            } else {
-                acceptance = await onUpdate(update)
-            }
+        guard let location = locations.last else { return }
+        Task { @MainActor [weak self] in await self?.receiveLocation(location) }
+    }
 
-            if update.forceAcceptance, !shouldHandleBackgroundLocationChange {
-                self?.resolvePendingRefreshLocationContinuations(ids: waiterIDs, with: acceptance == .accepted)
-            }
-
+    func receiveLocation(_ loc: CLLocation) async {
+        // Authorization can stop monitoring before a queued background callback runs.
+        // The scene still owns the delivery's authorization requirements.
+        let shouldHandleBackgroundLocationChange = self.lastPhase == .background || self.currentMode == .background
+        // Snapshot ownership before acceptance suspends: later callers need a later delivery.
+        let allWaiterIDs = Array(self.awaitingRefreshLocationIDs)
+        self.awaitingRefreshLocationIDs.removeAll()
+        let scheduled = scheduledRequestInFlight
+        scheduledRequestInFlight = false
+        let owners = allWaiterIDs.filter { pendingRefreshLocationContinuations[$0]?.scheduledExecution != nil }
+        let joined = allWaiterIDs.filter { !owners.contains($0) }
+        if scheduled, owners.isEmpty, shouldHandleBackgroundLocationChange || joined.isEmpty {
+            resolvePendingRefreshLocationContinuations(ids: joined, with: false)
+            return
         }
+        let update = LocationUpdate(
+            coordinates: loc.coordinate,
+            timestamp: loc.timestamp,
+            accuracy: loc.horizontalAccuracy,
+            forceAcceptance: !allWaiterIDs.isEmpty
+        )
+        self.logger.debug("Presence stage=received source=delegate_callback")
+        // Recheck authority at delivery, including callbacks queued before revocation.
+        let status = self.currentAuthorizationStatus()
+        guard (status == .authorizedAlways || status == .authorizedWhenInUse),
+              self.currentAccuracyAuthorization() != .reducedAccuracy,
+              !(shouldHandleBackgroundLocationChange || (!owners.isEmpty && joined.isEmpty))
+                  || status == .authorizedAlways else {
+            self.logger.debug("Presence stage=rejected reason=callback_authority_or_accuracy")
+            self.resolvePendingRefreshLocationContinuations(ids: allWaiterIDs, with: false)
+            return
+        }
+        if !shouldHandleBackgroundLocationChange, !owners.isEmpty, !joined.isEmpty {
+            // A coalesced foreground caller has its own eligible delivery. Accept
+            // this callback once without making its outcome depend on a scheduled waiter.
+            let acceptance = await onUpdate(update)
+            resolvePendingRefreshLocationContinuations(ids: joined, with: acceptance == .accepted)
+            for id in owners {
+                guard let execution = pendingRefreshLocationContinuations[id]?.scheduledExecution else { continue }
+                let success = ContinuousClock.now < execution.budget.workDeadline
+                    && permitsPresenceRecovery(backgroundFix: true) && acceptance != .rejected
+                if success, acceptance == .accepted { execution.recordScheduledFix(update) }
+                resolvePendingRefreshLocationContinuations(ids: [id], with: success)
+            }
+            return
+        }
+        if !owners.isEmpty, status == .authorizedAlways {
+            deliverScheduledFix(update, owners: owners, joined: joined)
+            return
+        }
+        resolvePendingRefreshLocationContinuations(ids: owners, with: false)
+        let waiterIDs = joined
+        let acceptance: LocationAcceptance
+        if shouldHandleBackgroundLocationChange {
+            guard status == .authorizedAlways else { return }
+            acceptance = await self.runBackgroundPresence {
+                guard !Task.isCancelled, await self.permitsPresenceRecovery(backgroundFix: true) else {
+                    await self.resolvePendingRefreshLocationContinuations(ids: waiterIDs, with: false)
+                    return .rejected
+                }
+                let acceptance = await self.onBackgroundUpdate(update)
+                await self.resolvePendingRefreshLocationContinuations(ids: waiterIDs, with: acceptance == .accepted)
+                guard !Task.isCancelled else { return acceptance }
+                async let recovery: Void = self.recoverBackgroundPresence(acceptance: acceptance)
+                if acceptance == .accepted { await self.onBackgroundLocationChange?() }
+                await recovery
+                return acceptance
+            }
+            self.resolvePendingRefreshLocationContinuations(ids: waiterIDs, with: false)
+        } else {
+            acceptance = await self.onUpdate(update)
+        }
+
+        if !shouldHandleBackgroundLocationChange {
+            if update.forceAcceptance {
+                self.resolvePendingRefreshLocationContinuations(ids: waiterIDs, with: acceptance == .accepted)
+            }
+        }
+
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         Task { @MainActor [weak self] in
             self?.logger.error("Presence stage=deferred reason=location_acquisition_failed source=delegate_callback")
             guard let self else { return }
+            scheduledRequestInFlight = false
             resolvePendingRefreshLocationContinuations(ids: Array(awaitingRefreshLocationIDs), with: false)
         }
     }
@@ -379,7 +444,36 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    private func awaitFreshLocationRequest(timeout: Double) async -> Bool {
+    private func deliverScheduledFix(_ update: LocationUpdate, owners: [UUID], joined: [UUID]) {
+        for id in owners {
+            guard let execution = pendingRefreshLocationContinuations[id]?.scheduledExecution else { continue }
+            pendingRefreshLocationContinuations[id]?.scheduledDelivery = Task { [weak self] in
+                guard let self else { return }
+                let eligible: @MainActor @Sendable () -> Bool = { [weak self] in
+                    !Task.isCancelled && ContinuousClock.now < execution.budget.workDeadline
+                        && self?.pendingRefreshLocationContinuations[id] != nil
+                        && self?.permitsPresenceRecovery(backgroundFix: true) == true
+                }
+                guard eligible() else {
+                    self.resolvePendingRefreshLocationContinuations(ids: [id], with: false)
+                    return
+                }
+                let acceptance = await BackgroundRefreshExecutionContext.$current.withValue(execution) {
+                    await LocationSnapshotPusher.$executionIsEligible.withValue(eligible) {
+                        await self.onBackgroundUpdate(update)
+                    }
+                }
+                let success = eligible() && acceptance != .rejected
+                if success {
+                    if acceptance == .accepted { execution.recordScheduledFix(update) }
+                    self.resolvePendingRefreshLocationContinuations(ids: joined, with: true)
+                }
+                self.resolvePendingRefreshLocationContinuations(ids: [id], with: success)
+            }
+        }
+    }
+
+    private func awaitFreshLocationRequest(timeout: Double, scheduledExecution: BackgroundRefreshExecutionContext?) async -> Bool {
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -399,9 +493,12 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
                 }
                 pendingRefreshLocationContinuations[id] = RefreshLocationWaiter(
                     continuation: continuation,
-                    timeoutTask: timeoutTask
+                    timeoutTask: timeoutTask,
+                    scheduledExecution: scheduledExecution
                 )
                 awaitingRefreshLocationIDs.insert(id)
+                if shouldStartRequest { scheduledRequestInFlight = scheduledExecution != nil }
+                else if scheduledExecution != nil { scheduledRequestInFlight = true }
                 if shouldStartRequest {
                     logger.debug("Requesting one-shot current location")
                     manager.requestLocation()
@@ -421,8 +518,27 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
             guard let waiter = pendingRefreshLocationContinuations.removeValue(forKey: id) else { continue }
             awaitingRefreshLocationIDs.remove(id)
             waiter.timeoutTask.cancel()
+            waiter.scheduledDelivery?.cancel()
             waiter.continuation.resume(returning: success)
         }
+    }
+
+    private func recoverBackgroundPresence(acceptance: LocationAcceptance) async {
+        if let onBackgroundRecovery {
+            await onBackgroundRecovery()
+        } else if acceptance == .accepted {
+            await drainBackgroundPresence()
+        }
+    }
+
+    func permitsForegroundWork(revision: UInt64) -> Bool {
+        lastPhase == .active && foregroundWorkRevision == revision && permitsPresenceRecovery(backgroundFix: false)
+    }
+
+    func permitsPresenceRecovery(backgroundFix: Bool) -> Bool {
+        let status = currentAuthorizationStatus()
+        return currentAccuracyAuthorization() != .reducedAccuracy
+            && (status == .authorizedAlways || (!backgroundFix && status == .authorizedWhenInUse))
     }
 
     private func currentAuthorizationStatus() -> CLAuthorizationStatus {

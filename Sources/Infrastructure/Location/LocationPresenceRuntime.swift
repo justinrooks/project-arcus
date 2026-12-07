@@ -5,7 +5,7 @@ import OSLog
 
 /// Process-lifetime location authority, available before the weather store can open.
 @MainActor
-final class LocationPresenceRuntime {
+final class LocationPresenceRuntime: PendingLocationUploadDraining {
     static let shared = LocationPresenceRuntime()
 
     let provider: LocationProvider
@@ -13,6 +13,9 @@ final class LocationPresenceRuntime {
     let manager: LocationManager
     let enrichment: LocationPresenceEnrichment
     let contextResolver: LocationContextResolver
+    private let admission: LocationPresenceAdmission
+    private let protectedDataAvailable: @MainActor @Sendable () -> Bool
+    private let waitForScheduledDeadline: @Sendable (ContinuousClock.Instant) async throws -> Void
 
     private convenience init() {
         let provider = LocationProvider(snapshotCache: LocationSnapshotCache())
@@ -30,7 +33,17 @@ final class LocationPresenceRuntime {
 
     init(provider: LocationProvider, nwsClient: any NwsClient, pusher: LocationSnapshotPusher,
          contextCache: any DurableLocationContextCaching = NoOpDurableLocationContextCache(),
-         manager coreLocation: CLLocationManager = CLLocationManager()) {
+         manager coreLocation: CLLocationManager = CLLocationManager(),
+         foregroundUpdates: @escaping LocationManager.ForegroundUpdates = LocationManager.liveForegroundUpdates,
+         admissionNow: @escaping @MainActor @Sendable () -> Date = { .now },
+         waitForScheduledDeadline: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = {
+             try await ContinuousClock().sleep(until: $0)
+         },
+         protectedDataAvailable: @escaping @MainActor @Sendable () -> Bool = {
+             LocationPresenceRuntime.canAccessLocationStorage()
+         }) {
+        self.protectedDataAvailable = protectedDataAvailable
+        self.waitForScheduledDeadline = waitForScheduledDeadline
         self.provider = provider
         self.pusher = pusher
         let client = makeLocationClient(provider: provider)
@@ -40,23 +53,36 @@ final class LocationPresenceRuntime {
         let enrichment = LocationPresenceEnrichment(client: client, uploader: pusher, cache: contextCache,
                                                    grid: grid, fence: fence)
         self.enrichment = enrichment
-        let admission = LocationPresenceAdmission(provider: provider, foreground: ForegroundPresenceEnqueuer(pusher: pusher),
-            background: BackgroundPresenceEnqueuer(pusher: pusher),
-            evidenceCutoff: { pusher.minimumLocationObservationTimestamp },
-            onObservation: { snapshot, source, eligible in
-                enrichment.offer(snapshot, source: source, eligibleForDelivery: eligible)
-            })
+        let admission = LocationPresenceAdmission(
+            provider: provider, foreground: BackgroundPresenceEnqueuer(pusher: pusher),
+            background: BackgroundPresenceEnqueuer(pusher: pusher), now: admissionNow,
+            evidenceCutoff: { pusher.minimumLocationObservationTimestamp }
+        )
+        self.admission = admission
+        pusher.setPresenceApplicability { context in
+            guard fence.permitsLocalEvidence(capturedAt: context.capturedAt) else { return false }
+            let authority = provider.observationAuthority
+            guard let latest = authority.withLatest({ $0 }), latest.timestamp > context.capturedAt else { return true }
+            guard latest.h3Cell == context.h3Cell else { return false }
+            let known = await grid.acceptedGrid(for: latest)
+            guard fence.permitsLocalEvidence(capturedAt: context.capturedAt) else { return false }
+            return authority.withLatest { current in
+                guard let current, current.timestamp > context.capturedAt else { return true }
+                guard current.h3Cell == context.h3Cell else { return false }
+                guard current.hasSameObservation(as: latest), let known else { return true }
+                return (context.county == nil || known.countyCode == nil || context.county == known.countyCode)
+                    && (context.forecastZone == nil || known.forecastZone == nil || context.forecastZone == known.forecastZone)
+                    && (context.fireZone == nil || known.fireZone == nil || context.fireZone == known.fireZone)
+            }
+        }
         let manager = LocationManager(
             manager: coreLocation,
             onUpdate: { await admission.accept($0, source: .foregroundLocationChange).acceptance },
-            onForegroundActivation: { isEligible in
-                await admission.retryForegroundAdmission(isEligible: isEligible)
-                if isEligible() { await pusher.drainPendingUploads() }
+            onBackgroundUpdate: {
+                guard await protectedDataAvailable(), !Task.isCancelled else { return .rejected }
+                return await admission.accept($0, source: .backgroundLocationChange).acceptance
             },
-            onBackgroundUpdate: { update in
-                await admission.accept(update, source: .backgroundLocationChange).acceptance
-            },
-            drainBackgroundPresence: { await pusher.drainPendingUploads() }
+            foregroundUpdates: foregroundUpdates
         )
         self.manager = manager
         enrichment.observeAuthorization(manager.authStatus, manager.accuracyAuthorization)
@@ -69,13 +95,133 @@ final class LocationPresenceRuntime {
             authorizationRequester: { await manager.checkLocationAuthorization(isActive: $0) },
             refreshCurrentLocation: { await manager.refreshCurrentLocation(timeout: $0) }
         )
+        manager.onForegroundRecovery = { [weak self] eligible in
+            guard let self else { return }
+            _ = await self.reconcile(source: .foregroundLocationChange, isEligible: eligible)
+        }
+        manager.setForegroundLocationSink { [weak self] update in
+            guard let self else { return .rejected }
+            return await self.acceptForegroundUpdate(update)
+        }
+        manager.onForegroundRetirement = { enrichment.retireForegroundWork() }
+        manager.onBackgroundRecovery = { [weak self] in
+            guard let self else { return }
+            _ = await self.reconcile(source: .backgroundLocationChange, isEligible: {
+                self.manager.permitsPresenceRecovery(backgroundFix: true)
+            })
+        }
+    }
+
+    private func acceptForegroundUpdate(_ update: LocationUpdate) async -> LocationAcceptance {
+        let revision = manager.foregroundWorkRevision
+        let result = await admission.accept(update, source: .foregroundLocationChange)
+        guard result.acceptance == .accepted || result.retention == .retained else { return result.acceptance }
+        let eligible: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.protectedDataAvailable()
+                && self.manager.permitsForegroundWork(revision: revision)
+        }
+        if let snapshot = await provider.snapshot(), eligible(), !Task.isCancelled {
+            enrichment.offer(snapshot, source: .foregroundLocationChange,
+                             eligibleForDelivery: admission.canEnrich(snapshot), drain: { [pusher] in
+                await LocationSnapshotPusher.$executionIsEligible.withValue(eligible) {
+                    await pusher.drainPendingUploads()
+                }
+            })
+        }
+        return result.acceptance
+    }
+
+    static func canAccessLocationStorage(
+        deviceUnlocked: () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
+        existingIdentityReadable: () -> Bool = InstallationIdentityStore.hasReadableExistingIdentity
+    ) -> Bool {
+        // An ordinary relock does not withdraw after-first-unlock storage access.
+        deviceUnlocked() || existingIdentityReadable()
     }
 
     func restoreBackgroundMonitoring() {
         manager.updateMode(for: .background)
     }
 
-    /// Uses only persisted intent; an OS execution opportunity is not a new observation.
+    private func reconcile(
+        source: LocationUploadSource,
+        budget: PendingLocationUploadDrainBudget? = nil,
+        isEligible: @escaping @MainActor @Sendable () -> Bool
+    ) async -> PendingLocationUploadDrainOutcome {
+        let grantAvailable: @MainActor @Sendable () -> Bool = {
+            !Task.isCancelled && self.protectedDataAvailable()
+                && (budget.map { ContinuousClock.now < $0.deadline } ?? true)
+        }
+        let eligible: @MainActor @Sendable () -> Bool = { grantAvailable() && isEligible() }
+        guard grantAvailable() else { return .remaining }
+        // Scheduled preference reconciliation must still publish revocation. The pusher
+        // independently checks authorization before admitting any location transport.
+        guard isEligible() else {
+            return await LocationSnapshotPusher.$executionIsEligible.withValue(grantAvailable) {
+                await drainPresence(if: budget != nil, budget: budget, eligible: grantAvailable) ?? .remaining
+            }
+        }
+        return await LocationSnapshotPusher.$executionIsEligible.withValue(eligible) {
+            let snapshot = await provider.snapshot()
+            guard eligible() else { return .remaining }
+            let maximumAge = source == .backgroundRefresh
+                ? BackgroundLocationContextReusePolicy.maximumReuseAge : 60 * 60
+            if let snapshot, enrichment.canUseObservation(snapshot),
+               (0...maximumAge).contains(Date.now.timeIntervalSince(snapshot.timestamp)) {
+                _ = await admission.admit(snapshot, source: source, isEligible: eligible)
+            }
+
+            guard eligible() else { return .remaining }
+            // Spend at most one scheduled quota. Applicable durable work must
+            // not wait for the independent /points lookup to return.
+            let hasBudget = budget != nil
+            let shouldDrainImmediately = hasBudget ? await pusher.hasRecoverableUploads() : true
+            async let immediate = drainPresence(if: shouldDrainImmediately, budget: budget, eligible: eligible)
+            let upgraded = await enrichment.reconcile(snapshot, source: source,
+                                                       eligibleForDelivery: snapshot.map(admission.canEnrich) ?? false,
+                                                       maximumAge: maximumAge, isEligible: eligible)
+            let firstOutcome = await immediate
+            guard eligible() else { return .remaining }
+            if let budget {
+                if let firstOutcome {
+                    return await pusher.hasRecoverableUploads() ? .remaining : firstOutcome
+                }
+                return await drainPresence(if: true, budget: budget, eligible: eligible) ?? .remaining
+            }
+            if upgraded { await pusher.drainPendingUploads() }
+            return .drained
+        }
+    }
+
+    private func drainPresence(
+        if allowed: Bool, budget: PendingLocationUploadDrainBudget?,
+        eligible: @MainActor @Sendable () -> Bool
+    ) async -> PendingLocationUploadDrainOutcome? {
+        guard allowed, eligible() else { return nil }
+        if let budget {
+            guard budget.uploadQuota > 0 else { return .remaining }
+            guard await pusher.hasRecoverableUploads() else { return .drained }
+            guard eligible() else { return .remaining }
+            return await pusher.drainPendingUploads(using: budget)
+        }
+        await pusher.drainPendingUploads()
+        return .drained
+    }
+
+    func drainPendingUploads() async {
+        _ = await drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(5)))
+    }
+
+    func drainPendingUploads(using budget: PendingLocationUploadDrainBudget) async -> PendingLocationUploadDrainOutcome {
+        await Self.withScheduledGrant(protectedDataAvailable: protectedDataAvailable, budget: budget,
+                                      waitForDeadline: waitForScheduledDeadline) {
+            await self.reconcile(source: .backgroundRefresh, budget: budget, isEligible: {
+                self.manager.permitsPresenceRecovery(backgroundFix: false)
+            })
+        }
+    }
+
     static func drainScheduledPresence(
         using drainer: any PendingLocationUploadDraining,
         protectedDataAvailable: @MainActor @Sendable () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
@@ -84,13 +230,27 @@ final class LocationPresenceRuntime {
             try await ContinuousClock().sleep(until: $0)
         }
     ) async -> PendingLocationUploadDrainOutcome {
-        guard !Task.isCancelled, protectedDataAvailable(), ContinuousClock().now < budget.deadline else {
+        await withScheduledGrant(protectedDataAvailable: protectedDataAvailable, budget: budget,
+                                 waitForDeadline: waitForDeadline) {
+            await drainer.drainPendingUploads(using: budget)
+        }
+    }
+
+    private static func withScheduledGrant(
+        protectedDataAvailable: @MainActor @Sendable () -> Bool,
+        budget: PendingLocationUploadDrainBudget,
+        waitForDeadline: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = {
+            try await ContinuousClock().sleep(until: $0)
+        },
+        operation: @escaping @Sendable () async -> PendingLocationUploadDrainOutcome
+    ) async -> PendingLocationUploadDrainOutcome {
+        guard !Task.isCancelled, protectedDataAvailable(), ContinuousClock.now < budget.deadline else {
             return .remaining
         }
         return await withTaskGroup(of: PendingLocationUploadDrainOutcome.self) { group in
             group.addTask {
                 await InstallationEnrollmentCoordinator.$requiresExistingEnrollment.withValue(true) {
-                    await drainer.drainPendingUploads(using: budget)
+                    await LocationSnapshotPusher.$callerOwnsDrain.withValue(true) { await operation() }
                 }
             }
             group.addTask {
@@ -148,6 +308,9 @@ final class LocationPresenceAdmission {
     }
 
     func accept(_ update: LocationUpdate, source: LocationUploadSource) async -> Result {
+        guard await LocationSnapshotPusher.executionIsEligible(), !Task.isCancelled else {
+            return .init(acceptance: .rejected, retention: .notAttempted)
+        }
         if source == .backgroundLocationChange {
             let age = now().timeIntervalSince(update.timestamp)
             guard age >= 0, age <= 300 else {
@@ -156,7 +319,8 @@ final class LocationPresenceAdmission {
             }
         }
         let acceptance = await provider.send(update: update)
-        guard acceptance == .accepted || (acceptance == .redundant && attempt?.failed == true),
+        guard await LocationSnapshotPusher.executionIsEligible(), !Task.isCancelled,
+              acceptance == .accepted || (acceptance == .redundant && attempt?.failed == true),
               let snapshot = await provider.snapshot(),
               snapshot.timestamp == update.timestamp || (acceptance == .redundant && attempt?.failed == true) else {
             return .init(acceptance: acceptance, retention: .notAttempted)
@@ -179,6 +343,11 @@ final class LocationPresenceAdmission {
             let eligible = retention != .failed && (evidenceCutoff().map { snapshot.timestamp >= $0 } ?? true)
             onObservation(snapshot, .foregroundLocationChange, eligible)
         }
+    }
+
+    func canEnrich(_ snapshot: LocationSnapshot) -> Bool {
+        !(attempt?.snapshot.hasSameObservation(as: snapshot) == true && attempt?.failed == true)
+            && (evidenceCutoff().map { snapshot.timestamp >= $0 } ?? true)
     }
 
     func admit(_ snapshot: LocationSnapshot, source: LocationUploadSource,
@@ -208,7 +377,7 @@ final class LocationPresenceAdmission {
         attempt = (snapshot, time, false)
         inFlight.insert(snapshot.timestamp)
         defer { inFlight.remove(snapshot.timestamp) }
-        let enqueuer = source == .backgroundLocationChange ? background : foreground
+        let enqueuer = source == .foregroundLocationChange ? foreground : background
         let retained: Bool
         if source == .foregroundLocationChange, let isEligible {
             retained = await enqueuer.enqueueForegroundPresence(snapshot, isEligible: isEligible)
@@ -270,12 +439,15 @@ final class BackgroundPresenceDelivery {
             delivery.task?.cancel()
             delivery.finish()
         }
+        guard delivery.identifier != .invalid, !delivery.expired, !Task.isCancelled else {
+            delivery.finish()
+            return .rejected
+        }
         let task = Task {
             let result = await operation()
             return Task.isCancelled ? LocationAcceptance.rejected : result
         }
         delivery.task = task
-        if delivery.expired { task.cancel(); delivery.finish() }
         let result = await withTaskCancellationHandler {
             await task.value
         } onCancel: {

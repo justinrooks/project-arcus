@@ -43,6 +43,11 @@ struct WatchEngine: Sendable {
         logger.debug("Checking watch gate")
         guard await gate.allow(event, now: watchContext.now) else { return false }
 
+        guard BackgroundRefreshExecutionContext.permitsCurrentWork else {
+            await gate.finish(event, didSchedule: false)
+            return false
+        }
+
         logger.debug("Building watch notification")
         let message = composer.compose(event)
 

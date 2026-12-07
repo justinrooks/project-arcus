@@ -188,6 +188,12 @@ actor InstallationIdentityStore {
         return value
     }
 
+    /// This after-first-unlock sample must not create or cache an identity while locked.
+    nonisolated static func hasReadableExistingIdentity() -> Bool {
+        guard let value = readFromKeychain(service: keychainService, account: keychainAccount) else { return false }
+        return UUID(uuidString: value) != nil
+    }
+
     nonisolated private static func readFromKeychain(service: String, account: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

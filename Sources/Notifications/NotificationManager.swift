@@ -50,12 +50,14 @@ struct NotificationManager: Sendable {
     /// Sends the notification with checks for authorization every time
     private func internalNotify(request: UNNotificationRequest) async -> Bool {
         let authType = await checkAuthorized()
+        guard BackgroundRefreshExecutionContext.permitsCurrentWork else { return false }
 
         do {
             let center = UNUserNotificationCenter.current()
             switch authType {
             case .notDetermined:
                 let result = await requestAuthorization()
+                guard BackgroundRefreshExecutionContext.permitsCurrentWork else { return false }
                 if result {
                     try await center.add(request)
                     return true
