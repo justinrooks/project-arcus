@@ -76,6 +76,10 @@ protocol LocationUploadCoordinating: PendingLocationUploadDraining, Sendable {
     func enqueueEnrichment(
         _ context: LocationContext, source: LocationUploadSource, reason: LocationUploadReason
     ) async -> Bool
+    func enqueueEnrichment(
+        _ context: LocationContext, source: LocationUploadSource, reason: LocationUploadReason,
+        waitForDelivery: Bool, isCurrent: @escaping @Sendable () -> Bool
+    ) async -> Bool
     func enqueuePreferenceSync(
         source: LocationUploadSource,
         requestReason: LocationUploadReason,
@@ -92,6 +96,14 @@ extension LocationUploadCoordinating {
     ) async -> Bool {
         await enqueue(context, source: source, reason: reason, forceUpload: false)
         return true
+    }
+
+    func enqueueEnrichment(
+        _ context: LocationContext, source: LocationUploadSource, reason: LocationUploadReason,
+        waitForDelivery: Bool, isCurrent: @escaping @Sendable () -> Bool
+    ) async -> Bool {
+        guard isCurrent() else { return false }
+        return await enqueueEnrichment(context, source: source, reason: reason)
     }
 
     var minimumLocationObservationTimestamp: Date? { nil }
@@ -150,7 +162,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     nonisolated private let locationTransfers = Mutex<[UUID: Task<Void, Error>]>([:])
 
     private var queue: [QueuedUpload] = []
-    private var isProcessing = false
+    private(set) var isProcessing = false
     private var lastObservedConsent: DeviceConsentSnapshotV3?
     private var lastObservedEvidenceCutoff: Date?
     private var lastUploadBySemanticKey: [DeduplicationKey: (uploadedAt: Date, capturedAt: Date?)] = [:]
@@ -163,10 +175,13 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     private var hasLoadedPersistedPending = false
     private var newestContextByCoalescingKey: [PendingCoalescingKey: PersistedLocationContext] = [:]
     private struct DeferredEnrichment {
+        let revision: UInt64
+        var isRecovering = false
         let context: PersistedLocationContext
         let source: LocationUploadSource
         let reason: LocationUploadReason
         let forceUpload: Bool
+        let isCurrent: @Sendable () -> Bool
     }
     // Only explicit enrichment that could not enter the durable outbox is retried here.
     private var deferredEnrichment: [String: DeferredEnrichment] = [:]
@@ -246,8 +261,18 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     func enqueueEnrichment(
         _ context: LocationContext, source: LocationUploadSource, reason: LocationUploadReason
     ) async -> Bool {
-        await enqueueLocation(PersistedLocationContext(context), source: source, reason: reason,
-                              forceUpload: false, retainEnrichmentOnFailure: true, acceptsSupersededIntent: false)
+        await enqueueEnrichment(context, source: source, reason: reason, waitForDelivery: true, isCurrent: { true })
+    }
+
+    func enqueueEnrichment(
+        _ context: LocationContext, source: LocationUploadSource, reason: LocationUploadReason,
+        waitForDelivery: Bool, isCurrent: @escaping @Sendable () -> Bool
+    ) async -> Bool {
+        let retained = await enqueueLocation(PersistedLocationContext(context), source: source, reason: reason,
+            forceUpload: false, processImmediately: waitForDelivery, retainEnrichmentOnFailure: true,
+            acceptsSupersededIntent: false, isCurrent: isCurrent)
+        if retained, !waitForDelivery { scheduleQueuedProcessingIfNeeded() }
+        return retained
     }
 
     @discardableResult
@@ -282,13 +307,15 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         processImmediately: Bool = true,
         retainEnrichmentOnFailure: Bool = false,
         admissionOnly: Bool = false,
-        acceptsSupersededIntent: Bool = true
+        acceptsSupersededIntent: Bool = true,
+        isCurrent: @escaping @Sendable () -> Bool = { true },
+        deferredRecoveryRevision: UInt64? = nil
     ) async -> Bool {
         var admissionResult = "accuracy_ineligible"
         defer {
             logger.debug("Presence stage=outbox_result reason=\(admissionResult, privacy: .public) source=\(source.rawValue, privacy: .public)")
         }
-        guard accuracyAuthorizationProvider() == .fullAccuracy,
+        guard isCurrent(), accuracyAuthorizationProvider() == .fullAccuracy,
               context.horizontalAccuracyMeters.isFinite, context.horizontalAccuracyMeters > 0,
               context.horizontalAccuracyMeters <= LocationThrottleConfig().minAccuracy else { return false }
         logger.info(
@@ -305,22 +332,37 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
 
         await ensurePersistedPendingLoaded()
         let installationId = await installationIdProvider()
+        func ownsDeferredRecovery() -> Bool {
+            guard let deferredRecoveryRevision else { return true }
+            return deferredEnrichment[installationId]?.revision == deferredRecoveryRevision
+        }
+
+        guard ownsDeferredRecovery() else { return false }
         admissionRevision &+= 1
         let revision = admissionRevision
-        if let deferred = deferredEnrichment[installationId], canReplace(deferred.context, with: context) {
+        if deferredRecoveryRevision == nil,
+           let deferred = deferredEnrichment[installationId], canReplace(deferred.context, with: context) {
             deferredEnrichment.removeValue(forKey: installationId)
         }
         var admissionFailed = false
         defer {
-            if retainEnrichmentOnFailure, admissionFailed,
+            // A retry keeps its ownership marker through suspension. Only its own entry
+            // can be retired or re-deferred, even when a replacement has the same capture.
+            let ownsRecovery = ownsDeferredRecovery()
+            if deferredRecoveryRevision != nil, ownsRecovery {
+                deferredEnrichment.removeValue(forKey: installationId)
+            }
+            if ownsRecovery, retainEnrichmentOnFailure, admissionFailed, isCurrent(),
                successfulAdmissions[installationId].map({ $0.revision < revision || !canReplace(context, with: $0.context) }) ?? true,
                newestContextByCoalescingKey[.location(installationId: installationId)].map({ canReplace($0, with: context) }) ?? true,
                deferredEnrichment[installationId].map({ canReplace($0.context, with: context) }) ?? true {
-                deferredEnrichment[installationId] = .init(context: context, source: source, reason: reason, forceUpload: forceUpload)
+                deferredEnrichment[installationId] = .init(revision: revision, context: context, source: source,
+                    reason: reason, forceUpload: forceUpload, isCurrent: isCurrent)
             }
         }
         do {
             try await preferenceUploader.reconcileConsent(installationId: installationId)
+            guard ownsDeferredRecovery() else { return false }
             if let cutoff = try await preferenceUploader.locationEvidenceCutoff(installationId: installationId),
                context.capturedAt < cutoff {
                 admissionResult = "evidence_cutoff"
@@ -332,6 +374,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             admissionFailed = true
             return false
         }
+        guard ownsDeferredRecovery(), isCurrent() else { return false }
         let apnsToken = apnsTokenProvider().trimmingCharacters(in: .whitespacesAndNewlines)
         let isSubscribed = currentSubscription()
         let authorizationStatus = authorizationStatusProvider()
@@ -392,6 +435,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             return true
         }
         await waitForPendingSave()
+        guard ownsDeferredRecovery(), isCurrent() else { return false }
         let coalescingKey = coalescingKey(for: persisted)
         if let newest = newestContextByCoalescingKey[coalescingKey], !canReplace(newest, with: context) {
             let saved = await persistPendingState()
@@ -578,13 +622,21 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         let deferred = deferredEnrichment
         let currentInstallationId = await installationIdProvider()
         for (installationId, intent) in deferred {
-            guard installationId == currentInstallationId, locationUploadEnabledProvider(), accuracyAuthorizationProvider() == .fullAccuracy else {
+            guard let live = deferredEnrichment[installationId], live.revision == intent.revision,
+                  !live.isRecovering else { continue }
+            guard installationId == currentInstallationId, intent.isCurrent(), locationUploadEnabledProvider(),
+                  accuracyAuthorizationProvider() == .fullAccuracy else {
                 deferredEnrichment.removeValue(forKey: installationId)
                 continue
             }
+            deferredEnrichment[installationId]?.isRecovering = true
             _ = await enqueueLocation(intent.context, source: intent.source, reason: intent.reason,
                                       forceUpload: intent.forceUpload, processImmediately: false,
-                                      retainEnrichmentOnFailure: true, admissionOnly: true)
+                                      retainEnrichmentOnFailure: true, admissionOnly: true, isCurrent: intent.isCurrent,
+                                      deferredRecoveryRevision: intent.revision)
+            if deferredEnrichment[installationId]?.revision == intent.revision {
+                deferredEnrichment[installationId]?.isRecovering = false
+            }
         }
     }
 

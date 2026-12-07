@@ -39,7 +39,6 @@ final class Dependencies: Sendable {
     
     private let _locationProvider: LocationProvider?
     private let _locationManager: LocationManager?
-    private let _gridProvider: GridPointProvider?
     private let _locationSession: LocationSession?
     private let _locationContextResolver: (any LocationContextResolving)?
     
@@ -49,7 +48,6 @@ final class Dependencies: Sendable {
     // MARK: Providers
     
     private let _spcProvider: SpcProvider?
-    private let _nwsProvider: NwsProvider?
     private let _arcusProvider: ArcusAlertProvider?
     private let _arcusMesoProvider: (any ArcusMesoQuerying & RemoteMesoResolving)?
     
@@ -147,12 +145,6 @@ final class Dependencies: Sendable {
         return value
     }
     
-    var gridProvider: GridPointProvider {
-        guard let value = _gridProvider else {
-            fatalError("Dependencies.gridProvider used while unconfigured")
-        }
-        return value
-    }
     @MainActor
     var locationSession: LocationSession {
         guard let value = _locationSession else {
@@ -169,12 +161,6 @@ final class Dependencies: Sendable {
     var spcProvider: SpcProvider {
         guard let value = _spcProvider else {
             fatalError("Dependencies.spcProvider used while unconfigured")
-        }
-        return value
-    }
-    var nwsProvider: NwsProvider {
-        guard let value = _nwsProvider else {
-            fatalError("Dependencies.nwsProvider used while unconfigured")
         }
         return value
     }
@@ -247,14 +233,6 @@ final class Dependencies: Sendable {
         return _spcProvider
     }
     
-    // MARK: Protocol surfaces - NWS
-    var nwsMetadata: any NwsMetadataProviding {
-        guard let _nwsProvider else {
-            fatalError("Dependencies.nwsMetadata used while unconfigured")
-        }
-        return _nwsProvider
-    }
-    
     // MARK: Protocol surfaces - Location
     var locationClient: LocationClient {
         guard let _locationProvider else {
@@ -282,11 +260,9 @@ final class Dependencies: Sendable {
         homeIngestionCoordinator: (any HomeIngestionCoordinating)?,
         locationProvider: LocationProvider?,
         locationManager: LocationManager?,
-        gridProvider: GridPointProvider?,
         locationSession: LocationSession?,
         locationContextResolver: (any LocationContextResolving)?,
         spcProvider: SpcProvider?,
-        nwsProvider: NwsProvider?,
         arcusProvider: ArcusAlertProvider?,
         arcusMesoProvider: (any ArcusMesoQuerying & RemoteMesoResolving)?,
         refreshPolicy: RefreshPolicy?,
@@ -315,11 +291,9 @@ final class Dependencies: Sendable {
         self._homeIngestionCoordinator = homeIngestionCoordinator
         self._locationProvider = locationProvider
         self._locationManager = locationManager
-        self._gridProvider = gridProvider
         self._locationSession = locationSession
         self._locationContextResolver = locationContextResolver
         self._spcProvider = spcProvider
-        self._nwsProvider = nwsProvider
         self._arcusProvider = arcusProvider
         self._arcusMesoProvider = arcusMesoProvider
         self._refreshPolicy = refreshPolicy
@@ -384,7 +358,6 @@ final class Dependencies: Sendable {
         // HTTP clients
         let responseObserver = LastGlobalSuccessHTTPObserver()
         let httpClient = URLSessionHTTPClient(observer: responseObserver)
-        let nwsClient = NwsHttpClient(http: httpClient)
         let spcClient = SpcHttpClient(http: httpClient)
         let arcusBaseURL = ArcusSignalConfiguration.baseURL()
         let arcusClient = ArcusHttpClient(
@@ -397,7 +370,6 @@ final class Dependencies: Sendable {
             http: URLSessionHTTPClient(observer: responseObserver, foregroundPolicy: StormSetupHTTPClient.foregroundPolicy)
         )
         let airQualityClient = AirQualityHTTPClient(baseURL: arcusBaseURL, http: httpClient)
-        let metadataRepo = locationRuntime.metadataRepo
 
         // The same location authority survives weather-store startup failure and relaunch.
         let locationUploadCoordinator = locationRuntime.pusher
@@ -447,32 +419,14 @@ final class Dependencies: Sendable {
         let spcProvider = spc
         logger.debug("SPC provider initialized")
 
-        let gridProvider = locationRuntime.gridProvider
-        logger.info("GridPoint provider initialized")
-
-        let locationContextResolver = LocationContextResolver(
-            locationClient: makeLocationClient(provider: locationProvider),
-            locationProvider: locationProvider,
-            gridPointProvider: gridProvider,
-            authorizationStatusProvider: {
-                await MainActor.run { locationManager.authStatus }
-            },
-            authorizationRequester: { isActive in
-                await MainActor.run {
-                    locationManager.checkLocationAuthorization(isActive: isActive)
-                }
-            },
-            refreshCurrentLocation: { timeout in
-                await locationManager.refreshCurrentLocation(timeout: timeout)
-            }
-        )
-        logger.info("Location context resolver initialized")
+        let locationContextResolver = locationRuntime.contextResolver
 
         let locationSession = LocationSession(
             locationClient: makeLocationClient(provider: locationProvider),
             locationManager: locationManager,
             locationContextResolver: locationContextResolver,
             locationUploadCoordinator: locationUploadCoordinator,
+            presence: locationRuntime.enrichment,
             durableContextCache: DurableLocationContextCache(),
             retentionCoordinator: HomeProjectionRetentionCoordinator.forStore(container),
             onContextPublished: { await homeProjectionStore.publishAcceptedAwareness() },
@@ -487,14 +441,6 @@ final class Dependencies: Sendable {
                 await locationSession.drainPendingLocationUploads()
             }
         }
-        
-        let nws = NwsProvider(
-            alertRepo: alertRepo,
-            metadataRepo: metadataRepo,
-            gridMetadataProvider: gridProvider,
-            client: nwsClient)
-        let nwsProvider = nws
-        logger.debug("NWS provider initialized")
         
         let arcus = ArcusAlertProvider(
             alertRepo: alertRepo,
@@ -657,11 +603,9 @@ final class Dependencies: Sendable {
             homeIngestionCoordinator: homeIngestionCoordinator,
             locationProvider: locationProvider,
             locationManager: locationManager,
-            gridProvider: gridProvider,
             locationSession: locationSession,
             locationContextResolver: locationContextResolver,
             spcProvider: spcProvider,
-            nwsProvider: nwsProvider,
             arcusProvider: arcusProvider,
             arcusMesoProvider: arcusMesoProvider,
             refreshPolicy: refreshPolicy,
@@ -690,11 +634,9 @@ final class Dependencies: Sendable {
                                                          homeIngestionCoordinator: nil,
                                                          locationProvider: nil,
                                                          locationManager: nil,
-                                                         gridProvider: nil,
                                                          locationSession: nil,
                                                          locationContextResolver: nil,
                                                          spcProvider: nil,
-                                                         nwsProvider: nil,
                                                          arcusProvider: nil,
                                                          arcusMesoProvider: nil,
                                                          refreshPolicy: nil,

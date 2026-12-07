@@ -86,7 +86,7 @@ See [Ingestion and State](ingestion-and-state.md) for shared execution, coordina
 | Integration | Client boundary |
 | --- | --- |
 | SPC | Acquire outlook and risk products; validate and interpret accepted local data. See [SpcProvider](../../Sources/Providers/SPC/SpcProvider.swift). |
-| NWS | Resolve geographic and gridpoint metadata for local weather context. See [NwsProvider](../../Sources/Providers/NWS/NwsProvider.swift) and [LocationContextResolver](../../Sources/Infrastructure/Location/LocationContextResolver.swift). The operational alert path is Arcus, not a parallel direct NWS alert pipeline. |
+| NWS | Resolve geographic and gridpoint metadata for local weather context. See [GridPointProvider](../../Sources/Providers/NWS/GridPointProvider.swift) and [LocationContextResolver](../../Sources/Infrastructure/Location/LocationContextResolver.swift). The operational alert path is Arcus, not a parallel direct NWS alert pipeline. |
 | Apple WeatherKit | Current conditions and attribution through [WeatherClient](../../Sources/Clients/WeatherClient.swift). |
 | [Arcus Signal](https://github.com/justinrooks/arcus-signal) | Existing alerts, mesoscale discussions, Storm Setup, AQI, installation and presence adapters. |
 | [Arcus Forge](https://github.com/justinrooks/arcus-forge) | WSSI manifest and immutable geometry acquisition through [ForgeWSSIClient](../../Sources/Clients/ForgeWSSIClient.swift); local acceptance and assessment remain client responsibilities. |

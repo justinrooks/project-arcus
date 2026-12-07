@@ -68,6 +68,8 @@ struct LocationContextResolverTests {
             }
         }
 
+        var isSuspended: Bool { continuation != nil }
+
         func waitForStart() async -> Bool {
             for await _ in start.stream { return true }
             return false
@@ -279,16 +281,20 @@ struct LocationContextResolverTests {
         }
     }
 
-    private actor PointGateClient: NwsClient {
+    actor PointGateClient: NwsClient {
         private let start = AsyncStream<Void>.makeStream()
         var payload: Data
         var fails = false
         var starts = 0
+        var requested: [Coordinate2D] = []
+        var requestModes: [HTTPExecutionMode] = []
         var waiters: [CheckedContinuation<Void, Never>] = []
         var blocked = true
         init(payload: Data) { self.payload = payload }
         func fetchPointMetadata(for location: Coordinate2D) async throws -> Data {
             starts += 1
+            requested.append(location)
+            requestModes.append(HTTPExecutionMode.current)
             let response = payload
             let shouldFail = fails
             if blocked {
@@ -300,7 +306,7 @@ struct LocationContextResolverTests {
         func waitForStart() async {
             for await _ in start.stream { return }
         }
-        func releaseLatest() { waiters.removeLast().resume() }
+        func releaseActive() { waiters.removeFirst().resume() }
         func setPayload(_ data: Data, fails: Bool = false) { payload = data; self.fails = fails }
         func release() {
             blocked = false
@@ -330,82 +336,346 @@ struct LocationContextResolverTests {
         #expect(await client.starts == 2)
     }
 
-    @Test("older points completion cannot replace newer region publication")
-    func pointsPublicationSurvivesOutOfOrderCompletion() async throws {
+    @Test("one active request and one latest pending request preserve observation provenance")
+    func pointsWorkIsBounded() async throws {
         let payload = makePointPayload(includeCounty: true, includeFireZone: true)
         let client = PointGateClient(payload: payload)
-        let repo = NwsMetadataRepo()
-        let provider = GridPointProvider(client: client, repo: repo)
-        let timestamp = Date()
-        let old = Task { await provider.resolveGridPoint(for: .init(latitude: 35, longitude: -97), capturedAt: timestamp) }
-        await client.waitForStart()
-        await client.setPayload(Data(String(decoding: payload, as: UTF8.self).replacingOccurrences(of: "OKC109", with: "COC031").utf8))
-        let newer = Task { await provider.resolveGridPoint(for: .init(latitude: 40, longitude: -105),
-                                                          capturedAt: timestamp.addingTimeInterval(1)) }
-        await client.waitForStart()
-        await client.releaseLatest()
-        #expect(await newer.value?.countyCode == "COC031")
+        let grid = GridPointProvider(client: client, repo: NwsMetadataRepo())
+        let now = Date.now
+        let a = Task { await grid.resolveGridPoint(for: .init(latitude: 35, longitude: -97), capturedAt: now) }
+        let started = await waitUntil(timeout: .seconds(3)) { await client.starts == 1 }
+        guard started else { await client.release(); Issue.record("First lookup did not start"); return }
+        let b = Task { await grid.resolveGridPoint(for: .init(latitude: 36, longitude: -97), capturedAt: now + 1) }
+        #expect(await waitUntil(timeout: .seconds(3)) { await grid.pendingCapturedAt == now + 1 })
+        let c = Task { await grid.resolveGridPoint(for: .init(latitude: 37, longitude: -97), capturedAt: now + 2) }
+        #expect(await waitUntil(timeout: .seconds(3)) { await grid.pendingCapturedAt == now + 2 })
+        let d = Task {
+            await HTTPExecutionMode.$current.withValue(.foreground) {
+                await grid.resolveGridPoint(for: .init(latitude: 38, longitude: -97), capturedAt: now + 3)
+            }
+        }
+        // B and C must be dismissed before the active lookup is released.
+        #expect(await waitUntil(timeout: .seconds(3)) { await grid.pendingCapturedAt == now + 3 })
+        #expect(await client.starts == 1)
         await client.release()
-        #expect(await old.value?.countyCode == "OKC109")
-        #expect(await repo.currentRegionContextSnapshot()?.countyCode == "COC031")
+        #expect(await b.value == nil)
+        #expect(await c.value == nil)
+        #expect(await a.value?.latitude == 35)
+        #expect(await d.value?.latitude == 38)
+        #expect(await client.requested.map(\.latitude) == [35, 38])
+        #expect(await client.requestModes == [.background, .foreground])
+    }
+
+    @Test("a delayed pre-transition offer cannot start points under the new authority")
+    func pointsAdmissionKeepsTheSubmittingRevision() async throws {
+        let client = PointGateClient(payload: makePointPayload(includeCounty: true, includeFireZone: true))
+        await client.release()
+        let fence = LocationEnrichmentFence()
+        let grid = GridPointProvider(client: client, repo: NwsMetadataRepo(), fence: fence)
+        let point = CLLocationCoordinate2D(latitude: 35.2226, longitude: -97.4395)
+        let old = fence.current
+        let cutoff = Date.now
+        fence.advance(at: cutoff, invalidatingPrecision: true)
+        #expect(await grid.resolveGridPoint(for: point, capturedAt: cutoff - 1, expectedRevision: old) == nil)
+        #expect(await grid.resolveGridPoint(for: point, capturedAt: cutoff - 1) == nil)
+        #expect(await client.starts == 0)
+        let fresh = try #require(await grid.resolveGridPoint(for: point, capturedAt: cutoff, expectedRevision: fence.current))
+        #expect(fresh.countyCode == "OKC109")
+        #expect(await client.starts == 1)
+    }
+
+    @Test("pending points work does not change authority behind a different active request")
+    func pendingPointsKeepTheirRevision() async throws {
+        let client = PointGateClient(payload: makePointPayload(includeCounty: true, includeFireZone: true))
+        let fence = LocationEnrichmentFence()
+        let grid = GridPointProvider(client: client, repo: NwsMetadataRepo(), fence: fence)
+        let now = Date.now
+        let revision = fence.current
+        let active = Task {
+            await grid.resolveGridPoint(for: .init(latitude: 40, longitude: -105),
+                                       capturedAt: now - 2, expectedRevision: revision)
+        }
+        #expect(await waitUntil(timeout: .seconds(3)) { await client.starts == 1 })
+        let queued = Task {
+            await grid.resolveGridPoint(for: .init(latitude: 35.22261, longitude: -97.43951),
+                                       capturedAt: now - 1, expectedRevision: revision)
+        }
+        #expect(await waitUntil(timeout: .seconds(3)) { await grid.pendingCapturedAt == now - 1 })
+        fence.advance(at: now, invalidatingPrecision: false)
+        fence.advance(at: now, invalidatingPrecision: false)
+        await client.release()
+        #expect(await active.value?.latitude == 40)
+        #expect(await queued.value == nil)
+        #expect(await client.starts == 1)
+
+        let newFix = try #require(await grid.resolveGridPoint(for: .init(latitude: 35.22265, longitude: -97.43955),
+                                                              capturedAt: now, expectedRevision: fence.current))
+        #expect(newFix.latitude == 35.22265)
+        #expect(await client.starts == 2)
     }
 
     private actor PresenceUploads: LocationSnapshotUploading {
         var payloads: [LocationSnapshotPushPayload] = []
-        func upload(_ payload: LocationSnapshotPushPayload) async throws { payloads.append(payload) }
+        var offlineAttempts: [LocationSnapshotPushPayload] = []
+        var online = false
+        func restoreConnectivity() { online = true }
+        func upload(_ payload: LocationSnapshotPushPayload) async throws {
+            guard online else {
+                offlineAttempts.append(payload)
+                throw URLError(.notConnectedToInternet)
+            }
+            payloads.append(payload)
+        }
     }
     private struct PreferenceUploads: DevicePreferenceSyncUploading {
         func upload(_ payload: DevicePreferenceSyncPayload) async throws {}
     }
 
-    @Test("process enrichment preserves durable H3 and retries failure/partial metadata", arguments: ["complete", "partial", "failure", "move", "revoke"])
+    private struct FailingPresenceStore: LocationUploadQueueStoring {
+        let backing: UserDefaultsLocationUploadQueueStore
+        let failsH3: Bool
+
+        func loadPendingRequests() async -> [PersistedLocationUploadRequest] { await backing.loadPendingRequests() }
+        func savePendingRequests(_ requests: [PersistedLocationUploadRequest]) async throws {
+            if requests.contains(where: {
+                if case .locationSnapshot(let context) = $0.operation { return failsH3 || context.county != nil }
+                return false
+            }) {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try await backing.savePendingRequests(requests)
+        }
+    }
+
+    @Test("process accepts and enriches independently of weather startup", arguments: [
+        "complete", "partial", "failure", "move", "revoke", "precision", "equivalent", "localOnly",
+        "sharingRecovery", "precisionRecovery", "displayPending", "failedH3", "failedEnrichment"
+    ])
     @MainActor
     func processEnrichmentReachesOutbox(scenario: String) async throws {
-        let now = Date()
-        let provider = LocationProvider(geocoder: TestGeocoder(result: .failure(.geocodeFailed)))
-        await provider.send(update: .init(coordinates: .init(latitude: 35.2226, longitude: -97.4395),
-                                         timestamp: now, accuracy: 15, forceAcceptance: true))
-        let snapshot = try #require(await provider.snapshot())
+        let now = Date.now - 2
+        let geocoder = MovementGeocoder()
+        defer { Task { await geocoder.finish(fails: true) } }
         let suite = "process-enrichment-\(UUID())"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let provider = LocationProvider(geocoder: geocoder, snapshotCache: LocationSnapshotCache(suiteName: suite))
+        let cache = DurableLocationContextCache(suiteName: suite)
         let queue = UserDefaultsLocationUploadQueueStore(suiteName: suite, key: "outbox")
+        let storageFailure = ["failedH3", "failedEnrichment"].contains(scenario)
         let uploads = PresenceUploads()
-        let sharing = Mutex(true)
-        let pusher = LocationSnapshotPusher(locationUploader: uploads, preferenceUploader: PreferenceUploads(),
-            apnsTokenProvider: { "" }, installationIdProvider: { "install-878" }, subscriptionStatusProvider: { true },
-            locationUploadEnabledProvider: { sharing.withLock { $0 } }, authorizationStatusProvider: { .authorizedAlways },
-            accuracyAuthorizationProvider: { .fullAccuracy }, retryDelaysSeconds: [0], queueStore: queue)
-        #expect(await pusher.retainPresence(snapshot, source: .foregroundLocationChange))
+        let sharing = Mutex(scenario != "localOnly")
+        let token = Mutex("eligible-token")
+        let accuracy = Mutex(CLAccuracyAuthorization.fullAccuracy)
+        func makePusher(store: any LocationUploadQueueStoring) -> LocationSnapshotPusher {
+            LocationSnapshotPusher(locationUploader: uploads, preferenceUploader: PreferenceUploads(),
+                apnsTokenProvider: { token.withLock { $0 } }, installationIdProvider: { "install-1051" },
+                subscriptionStatusProvider: { true }, locationUploadEnabledProvider: { sharing.withLock { $0 } },
+                authorizationStatusProvider: { .authorizedAlways }, accuracyAuthorizationProvider: { accuracy.withLock { $0 } },
+                retryDelaysSeconds: [0], queueStore: store)
+        }
+        let pusher = makePusher(store: storageFailure
+            ? FailingPresenceStore(backing: queue, failsH3: scenario == "failedH3")
+            : queue)
         let client = PointGateClient(payload: makePointPayload(includeCounty: scenario != "partial", includeFireZone: true))
         if scenario == "failure" { await client.setPayload(Data(), fails: true) }
-        let grid = GridPointProvider(client: client, repo: NwsMetadataRepo())
-        let enrichment = Task { await LocationPresenceRuntime.enrichObservation(snapshot,
-            source: .foregroundLocationChange, provider: provider, gridProvider: grid, pusher: pusher) }
-        await client.waitForStart()
-        let retained = await UserDefaultsLocationUploadQueueStore(suiteName: suite, key: "outbox").loadPendingRequests()
-        #expect(retained.count == 1)
-        #expect(await uploads.payloads.isEmpty)
-        if scenario == "move" {
-            await provider.send(update: .init(coordinates: .init(latitude: 40, longitude: -105),
-                timestamp: now.addingTimeInterval(0.001), accuracy: 15, forceAcceptance: true))
+        let core = LocationManagerTests.StubAuthorizationManager(status: .authorizedAlways)
+        let runtime = LocationPresenceRuntime(provider: provider, nwsClient: client, pusher: pusher,
+                                              contextCache: cache, manager: core)
+
+        func ingest(latitude: Double, longitude: Double, timestamp: Date) async -> Bool {
+            let previous = core.requestLocationCount
+            let request = Task { await runtime.manager.refreshCurrentLocation(timeout: 3) }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while core.requestLocationCount == previous, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            guard core.requestLocationCount > previous else { request.cancel(); return await request.value }
+            runtime.manager.locationManager(core, didUpdateLocations: [
+                CLLocation(coordinate: .init(latitude: latitude, longitude: longitude),
+                           altitude: 0, horizontalAccuracy: 15, verticalAccuracy: 0, timestamp: timestamp)
+            ])
+            return await request.value
         }
-        if scenario == "revoke" { sharing.withLock { $0 = false } }
+
+        let firstLatitude = scenario == "displayPending" ? 35.2226 : 35.22261
+        let first = await ingest(latitude: firstLatitude, longitude: -97.43951, timestamp: now)
+        #expect(first)
+        guard await waitUntil(timeout: .seconds(3), { await client.starts == 1 }) else {
+            await client.release()
+            Issue.record("Process did not initiate points lookup")
+            return
+        }
+        let retained = await queue.loadPendingRequests()
+        #expect(retained.count == (["localOnly", "failedH3"].contains(scenario) ? 0 : 1))
+        if let request = retained.first, case .locationSnapshot(let context) = request.operation {
+            #expect(context.capturedAt == now && context.county == nil)
+        }
+        if scenario == "move" {
+            // Simulate an accepted fix whose admission still has not reached the enrichment owner.
+            await provider.send(update: .init(coordinates: .init(latitude: 40, longitude: -105),
+                timestamp: now + 1, accuracy: 15, forceAcceptance: true))
+        }
+        if scenario == "equivalent" {
+            #expect(await ingest(latitude: 35.22265, longitude: -97.43955, timestamp: now + 1))
+        }
+        let authorityRestored = ["sharingRecovery", "precisionRecovery"].contains(scenario)
+        if ["revoke", "sharingRecovery"].contains(scenario) {
+            sharing.withLock { $0 = false }
+            runtime.enrichment.captureSharingChange(enabled: false, at: .now)
+            if authorityRestored {
+                sharing.withLock { $0 = true }
+                runtime.enrichment.captureSharingChange(enabled: true, at: .now)
+            }
+        }
+        if ["precision", "precisionRecovery"].contains(scenario) {
+            accuracy.withLock { $0 = .reducedAccuracy }
+            core.stubAccuracy = .reducedAccuracy
+            runtime.manager.checkLocationAuthorization(isActive: false)
+            if authorityRestored {
+                accuracy.withLock { $0 = .fullAccuracy }
+                core.stubAccuracy = .fullAccuracy
+                runtime.manager.checkLocationAuthorization(isActive: false)
+            }
+        }
+        var expectedCapture = scenario == "equivalent" ? now + 1 : now
+        var expectedCounty = "OKC109"
+        var weatherRead: Task<LocationContext, any Error>?
+        if authorityRestored || scenario == "displayPending" {
+            if authorityRestored {
+                expectedCapture = .now
+                expectedCounty = "COC031"
+                #expect(await ingest(latitude: 35.22265, longitude: -97.43955, timestamp: expectedCapture))
+                let original = makePointPayload(includeCounty: true, includeFireZone: true)
+                let replacement = String(decoding: original, as: UTF8.self)
+                    .replacingOccurrences(of: "OKC109", with: expectedCounty)
+                await client.setPayload(Data(replacement.utf8))
+            } else {
+                #expect(await waitUntil(timeout: .seconds(3)) { await geocoder.isSuspended })
+            }
+            if let snapshot = await provider.snapshot() {
+                weatherRead = Task {
+                    try await runtime.contextResolver.resolveContext(from: snapshot)
+                }
+            }
+            if authorityRestored {
+                await client.releaseActive()
+                #expect(await waitUntil(timeout: .seconds(3)) { await client.starts == 2 })
+                let interim = await queue.loadPendingRequests()
+                #expect(interim.allSatisfy {
+                    if case .locationSnapshot(let context) = $0.operation { return context.county == nil }
+                    return true
+                })
+            }
+        }
         await client.release()
-        let success = await enrichment.value
-        #expect(success == (scenario == "complete" || scenario == "partial"))
-        if scenario == "failure" || scenario == "partial" {
+        try #require(await waitUntil(timeout: .seconds(3)) { await MainActor.run { !runtime.enrichment.isResolving } })
+        if ["failure", "partial"].contains(scenario) {
+            let beforeRetry = try #require(await queue.loadPendingRequests().first)
+            if case .locationSnapshot(let context) = beforeRetry.operation {
+                #expect(context.county == nil)
+                #expect(context.fireZone == (scenario == "partial" ? "OKZ025" : nil))
+                #expect(context.forecastZone == (scenario == "partial" ? "OKZ025" : nil))
+                #expect(context.capturedAt == now)
+            } else {
+                Issue.record("Expected retained location before retry")
+            }
             await client.setPayload(makePointPayload(includeCounty: true, includeFireZone: true))
-            #expect(await LocationPresenceRuntime.enrichObservation(snapshot, source: .foregroundLocationChange,
-                provider: provider, gridProvider: grid, pusher: pusher))
+            runtime.enrichment.offer(try #require(await provider.snapshot()), source: .foregroundLocationChange)
+            try #require(await waitUntil(timeout: .seconds(3)) { await MainActor.run { !runtime.enrichment.isResolving } })
             #expect(await client.starts == 2)
         }
-        let sent = await uploads.payloads
-        if scenario == "move" || scenario == "revoke" { #expect(sent.isEmpty) }
-        else {
-            let latest = try #require(sent.last)
-            #expect(latest.county == "OKC109" && latest.zone == "OKZ025" && latest.fireZone == "OKZ025")
-            #expect(latest.capturedAt == snapshot.timestamp)
+        if storageFailure {
+            let diskCache = DurableLocationContextCache(suiteName: suite)
+            let recoveredContext = try #require(diskCache.load())
+            #expect(diskCache.requiresPresenceEnrichment)
+            #expect(recoveredContext.snapshot.timestamp == now)
+            #expect(recoveredContext.grid.countyCode == "OKC109")
+            #expect(await uploads.payloads.isEmpty)
+
+            let reopenedProvider = LocationProvider(geocoder: geocoder, snapshotCache: LocationSnapshotCache(suiteName: suite))
+            let reopened = LocationPresenceRuntime(provider: reopenedProvider, nwsClient: client,
+                pusher: makePusher(store: queue), contextCache: diskCache,
+                manager: LocationManagerTests.StubAuthorizationManager(status: .authorizedAlways))
+            #expect(await reopenedProvider.snapshot()?.hasSameObservation(as: recoveredContext.snapshot) == true)
+            token.withLock { $0 = "eligible-token" }
+            await uploads.restoreConnectivity()
+            await reopened.enrichment.recoverCachedIntent(recoveredContext, isPersistedObservation: true,
+                source: .backgroundRefresh, reason: .locationResolved)
+            #expect(!diskCache.requiresPresenceEnrichment)
+            let sent = await uploads.payloads
+            #expect(sent.map(\.capturedAt) == [now])
+            #expect(sent.map(\.county) == ["OKC109"])
+            return
         }
+        if scenario == "revoke" {
+            #expect(await runtime.enrichment.acceptedContext() == nil)
+            let snapshot = try #require(await provider.snapshot())
+            let local = try await runtime.contextResolver.resolveContext(from: snapshot)
+            #expect(local.grid.countyCode == "OKC109")
+            #expect(await client.starts == 2)
+        }
+        let evidence = await runtime.enrichment.acceptedContext()
+        if ["move", "precision"].contains(scenario) { #expect(evidence == nil) }
+        else {
+            let snapshot = try #require(await provider.snapshot())
+            #expect(evidence?.snapshot.hasSameObservation(as: snapshot) == true)
+            #expect(evidence?.grid.latitude == snapshot.coordinates.latitude)
+            #expect(evidence?.grid.countyCode == expectedCounty)
+        }
+        if let weatherRead {
+            let weather = try await weatherRead.value
+            #expect(weather.snapshot.timestamp == expectedCapture)
+            #expect(weather.grid.latitude == evidence?.grid.latitude)
+            #expect(weather.grid.countyCode == expectedCounty)
+        }
+        if scenario == "displayPending" {
+            #expect(await geocoder.isSuspended)
+            #expect(await client.starts == 1)
+        }
+        if scenario == "equivalent" { #expect(await client.starts == 1) }
+        let intent = await queue.loadPendingRequests()
+        guard scenario != "localOnly" else { #expect(intent.isEmpty); return }
+        if ["move", "revoke", "precision"].contains(scenario) {
+            #expect(intent.allSatisfy {
+                if case .locationSnapshot(let context) = $0.operation { return context.county == nil }
+                return true
+            })
+            return
+        }
+        if let pending = intent.first, case .locationSnapshot(let context) = pending.operation {
+            #expect(context.county == expectedCounty)
+        }
+        if scenario == "complete" {
+            #expect(await waitUntil(timeout: .seconds(3)) {
+                let failed = await uploads.offlineAttempts.contains { $0.county == "OKC109" }
+                let processing = await pusher.isProcessing
+                return failed && !processing
+            })
+        }
+        await uploads.restoreConnectivity()
+        if scenario == "complete", let evidence {
+            await runtime.enrichment.retain(evidence, source: .manualRefresh, reason: .locationResolved)
+            await runtime.enrichment.retain(evidence, source: .manualRefresh, reason: .locationResolved)
+        } else {
+            await pusher.drainPendingUploads()
+        }
+        let county = expectedCounty
+        #expect(await waitUntil(timeout: .seconds(3)) { await uploads.payloads.last?.county == county })
+        let sent = await uploads.payloads
+        let latest = try #require(sent.last)
+        #expect(latest.county == expectedCounty && latest.zone == "OKZ025" && latest.fireZone == "OKZ025")
+        #expect(latest.capturedAt == expectedCapture)
+        let attempts = await uploads.offlineAttempts + sent
+        #expect(attempts.allSatisfy { payload in
+            let hasGeography = payload.county != nil || payload.zone != nil || payload.fireZone != nil
+            if !hasGeography { return true }
+            if scenario == "partial", payload.county == nil {
+                return payload.capturedAt == expectedCapture && payload.zone == "OKZ025" && payload.fireZone == "OKZ025"
+            }
+            return payload.capturedAt == expectedCapture && payload.county == expectedCounty
+                && payload.zone == "OKZ025" && payload.fireZone == "OKZ025"
+        })
+        if scenario == "complete" { #expect(sent.filter { $0.county != nil }.count == 1) }
     }
 
     @Test("targeting completeness requires every operational identifier", arguments: ["county", "fire", "forecast"])
@@ -539,10 +809,6 @@ struct LocationContextResolverTests {
         let (county, fire) = try await repo.getLocationLabels(using: client, for: "OKC109", and: "OKZ025")
         #expect(county == (failedZones.contains("OKC109") ? nil : "Oklahoma County"))
         #expect(fire == (failedZones.contains("OKZ025") ? nil : "Central Oklahoma"))
-        let cached = await repo.currentRegionContextSnapshot()
-        #expect(cached?.countyCode == "OKC109")
-        #expect(cached?.forecastZone == "OKZ025")
-        #expect(cached?.fireZone == "OKZ025")
     }
 
     @Test("slow optional label times out without withholding the other label")
@@ -1081,7 +1347,7 @@ struct LocationContextResolverTests {
         #expect(context.snapshot.placemarkSummary == nil)
     }
 
-    private func makePointPayload(includeCounty: Bool, includeFireZone: Bool) -> Data {
+    func makePointPayload(includeCounty: Bool, includeFireZone: Bool) -> Data {
         let countyEntry = includeCounty
             ? #""county": "https://api.weather.gov/zones/county/OKC109","#
             : ""
@@ -1096,6 +1362,7 @@ struct LocationContextResolverTests {
               "type": "Feature",
               "geometry": null,
               "properties": {
+                "@id": "https://api.weather.gov/points/35.2226,-97.4395",
                 "gridId": "OUN",
                 "gridX": 34,
                 "gridY": 74,

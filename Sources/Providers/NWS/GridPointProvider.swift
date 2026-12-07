@@ -1,94 +1,193 @@
-//
-//  GridPointProvider.swift
-//  SkyAware
-//
-//  Created by Justin Rooks on 12/23/25.
-//
-
-import Foundation
 import CoreLocation
+import Foundation
 import OSLog
 
-// TODO: Create a stream like the location provider for grid point metadata changes. may be able to fuse these
-actor GridPointProvider {
-    let logger = Logger.providersNwsGrid
-    private let client: NwsClient
-    private let metadataRepo: NwsMetadataRepo
-    private struct RequestKey: Hashable {
-        let coordinate: Coordinate2D
-        let capturedAt: Date?
+/// A request identity only. Neither H3 nor the accepted observation is rounded.
+struct NwsPointsRequestKey: Equatable, Sendable {
+    let pathComponent: String
+
+    init(_ point: Coordinate2D) {
+        pathComponent = "\(point.latitude.truncated(to: 4)),\(point.longitude.truncated(to: 4))"
     }
-    private(set) var coalescedRequestCount = 0
-    private var inFlight: [RequestKey: Task<GridPointSnapshot?, Never>] = [:]
-    private var completed: (key: RequestKey, snapshot: GridPointSnapshot)?
-    private var publicationID = UUID()
-    private var latestCapturedAt: Date?
-
-
-    init(client: NwsClient, repo: NwsMetadataRepo) {
-        self.client = client
-        metadataRepo = repo
-    }
-    
-    func resolveGridPoint(for point: CLLocationCoordinate2D, capturedAt: Date? = nil) async -> GridPointSnapshot? {
-        let key = RequestKey(coordinate: Coordinate2D(point), capturedAt: capturedAt)
-        if capturedAt != nil, completed?.key == key { return completed?.snapshot }
-        if let task = inFlight[key] {
-            coalescedRequestCount += 1
-            return await task.value
-        }
-        let task = Task { await self.loadGridPoint(for: point, capturedAt: capturedAt) }
-        inFlight[key] = task
-        let result = await task.value
-        inFlight[key] = nil
-        if let result, result.hasCompleteTargetingSignature, let capturedAt, capturedAt >= (completed?.key.capturedAt ?? .distantPast) {
-            completed = (key, result)
-        }
-        return result
-    }
-
-    private func loadGridPoint(for point: CLLocationCoordinate2D, capturedAt: Date?) async -> GridPointSnapshot? {
-        let id = UUID()
-        if capturedAt.map({ $0 >= (latestCapturedAt ?? .distantPast) }) ?? true {
-            publicationID = id
-            latestCapturedAt = capturedAt
-        }
-        let trace = LocationEnrichmentDiagnostics.token(coordinate: Coordinate2D(point), capturedAt: capturedAt)
-        LocationEnrichmentDiagnostics.record("points_started", token: trace)
-        logger.info("Resolving NWS grid point metadata")
-        do {
-            let coordinates:Coordinate2D = .init(latitude: point.latitude, longitude: point.longitude)
-            let decoded = try await LocationEnrichmentDiagnostics.$pointTrace.withValue(trace) {
-                try await metadataRepo.getPointMetadata(using: client, for: coordinates)
-            }
-            let snapshot = GridPointSnapshot(from: decoded, with: coordinates)
-            LocationEnrichmentDiagnostics.record("codes_ready", token: trace,
-                shape: LocationEnrichmentDiagnostics.shape(county: snapshot.countyCode,
-                    forecast: snapshot.forecastZone, fire: snapshot.fireZone))
-            if publicationID == id {
-                await publish(snapshot)
-            }
-
-            logger.info(
-                "Resolved NWS grid point metadata hasCounty=\((snapshot.countyCode?.isEmpty == false), privacy: .public) hasFireZone=\((snapshot.fireZone?.isEmpty == false), privacy: .public)"
-            )
-            return snapshot
-        } catch {
-            LocationEnrichmentDiagnostics.record(error is CancellationError ? "points_cancelled" : "points_failed", token: trace)
-            logger.error("Failed to fetch gridpoint metadata")
-            return nil
-        }
-    }
-    private func publish(_ snapshot: GridPointSnapshot) async {
-        await metadataRepo.updateCurrentRegionContext(
-            countyCode: snapshot.countyCode, forecastZone: snapshot.forecastZone,
-            fireZone: snapshot.fireZone, countyLabel: snapshot.countyLabel, fireZoneLabel: snapshot.fireZoneLabel
-        )
-    }
-
-
 }
 
+/// The process's single /points loader. Keep one request running and only the latest
+/// distinct request waiting. Consumers can join matching transport without sharing identity.
+actor GridPointProvider {
+    private struct Observation: Equatable {
+        let coordinate: Coordinate2D
+        let capturedAt: Date?
+        let revision: LocationEnrichmentFence.Revision
+        var key: NwsPointsRequestKey { .init(coordinate) }
+
+        func sharesRequest(with other: Self) -> Bool {
+            revision == other.revision && key == other.key
+        }
+    }
+
+    private struct Job {
+        var observation: Observation
+        var mode: HTTPExecutionMode
+        var waiters: [UUID: CheckedContinuation<NWSGridPoint?, Never>]
+    }
+
+    private let client: any NwsClient
+    private let metadataRepo: NwsMetadataRepo
+    private let fence: LocationEnrichmentFence?
+    private var revision: LocationEnrichmentFence.Revision { fence?.current ?? .init() }
+    private let observationAuthority: LocationObservationAuthority?
+    private var active: Job?
+    private var pending: Job?
+    var pendingCapturedAt: Date? { pending?.observation.capturedAt }
+    private var completed: (observation: Observation, metadata: NWSGridPoint, complete: Bool)?
+    private(set) var coalescedRequestCount = 0
+
+    init(client: any NwsClient, repo: NwsMetadataRepo, observationAuthority: LocationObservationAuthority? = nil,
+         fence: LocationEnrichmentFence? = nil) {
+        self.client = client
+        metadataRepo = repo
+        self.observationAuthority = observationAuthority
+        self.fence = fence
+    }
+
+    func resolveGridPoint(for point: CLLocationCoordinate2D, capturedAt: Date? = nil,
+                          expectedRevision: LocationEnrichmentFence.Revision? = nil) async -> GridPointSnapshot? {
+        let observation = Observation(coordinate: Coordinate2D(point), capturedAt: capturedAt,
+                                      revision: expectedRevision ?? revision)
+        guard permitsTransport(for: observation) else { return nil }
+        if !Task.isCancelled, capturedAt != nil, let completed, completed.observation == observation, completed.complete {
+            return .init(from: completed.metadata, with: observation.coordinate)
+        }
+        let id = UUID()
+        let metadata: NWSGridPoint? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, permitsTransport(for: observation) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                submit(observation, id: id, continuation: continuation)
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
+        // An opted-out caller may finish reading its original point for local weather.
+        // A precision change invalidates even that read. Neither transition may promote old work.
+        guard !Task.isCancelled, observation.revision.precision == revision.precision, let metadata else { return nil }
+        return .init(from: metadata, with: observation.coordinate)
+    }
+
+    func acceptedGrid(for snapshot: LocationSnapshot) -> GridPointSnapshot? {
+        guard let completed,
+              completed.observation == Observation(coordinate: Coordinate2D(snapshot.coordinates),
+                                                   capturedAt: snapshot.timestamp, revision: revision) else {
+            return nil
+        }
+        return .init(from: completed.metadata, with: completed.observation.coordinate)
+    }
+
+    private func submit(_ observation: Observation, id: UUID, continuation: CheckedContinuation<NWSGridPoint?, Never>) {
+        if active?.observation.sharesRequest(with: observation) == true {
+            coalescedRequestCount += 1
+            if let prior = active?.observation, isAtLeastAsRecent(observation, as: prior) {
+                active?.observation = observation
+            }
+            active?.waiters[id] = continuation
+        } else if pending?.observation.sharesRequest(with: observation) == true {
+            coalescedRequestCount += 1
+            if let prior = pending?.observation, isAtLeastAsRecent(observation, as: prior) {
+                pending?.observation = observation
+                pending?.mode = HTTPExecutionMode.current
+            }
+            pending?.waiters[id] = continuation
+        } else {
+            let job = Job(observation: observation, mode: HTTPExecutionMode.current, waiters: [id: continuation])
+            if active == nil {
+                start(job)
+            } else if pending.map({ isAtLeastAsRecent(observation, as: $0.observation) }) ?? true {
+                pending?.waiters.values.forEach { $0.resume(returning: nil) }
+                pending = job
+            } else {
+                continuation.resume(returning: nil)
+            }
+        }
+    }
+
+    private func start(_ job: Job) {
+        active = job
+        let (observation, mode) = (job.observation, job.mode)
+        Task {
+            await HTTPExecutionMode.$current.withValue(mode) { await self.load(observation) }
+        }
+    }
+
+    private func load(_ request: Observation) async {
+        guard permitsTransport(for: request) else { finish(nil); return }
+        let trace = LocationEnrichmentDiagnostics.token(coordinate: request.coordinate, capturedAt: request.capturedAt)
+        LocationEnrichmentDiagnostics.record("points_started", token: trace)
+        let response: NWSGridPoint?
+        do {
+            let metadata = try await LocationEnrichmentDiagnostics.$pointTrace.withValue(trace) {
+                try await metadataRepo.getPointMetadata(using: client, for: request.coordinate, canStart: { [fence] in
+                    fence?.permitsTransport(revision: request.revision, capturedAt: request.capturedAt) ?? true
+                })
+            }
+            let grid = GridPointSnapshot(from: metadata, with: request.coordinate)
+            LocationEnrichmentDiagnostics.record("codes_ready", token: trace,
+                shape: LocationEnrichmentDiagnostics.shape(county: grid.countyCode,
+                    forecast: grid.forecastZone, fire: grid.fireZone))
+            if let resolved = active?.observation, resolved.capturedAt != nil, resolved.revision == revision {
+                let latest = observationAuthority?.withLatest { $0 }.map {
+                    Observation(coordinate: Coordinate2D($0.coordinates), capturedAt: $0.timestamp, revision: resolved.revision)
+                }
+                // A response can satisfy the fix that arrived during its transport, but only for this
+                // same request. Never seed a future capture from this completed in-memory response.
+                let candidate = latest.flatMap { isAtLeastAsRecent($0, as: resolved) && $0.sharesRequest(with: resolved) ? $0 : nil }
+                    ?? resolved
+                if (latest == nil || latest == candidate),
+                   completed.map({ isAtLeastAsRecent(candidate, as: $0.observation) }) ?? true {
+                    completed = (candidate, metadata, grid.hasCompleteTargetingSignature)
+                }
+            }
+            response = metadata
+        } catch {
+            LocationEnrichmentDiagnostics.record(error is CancellationError ? "points_cancelled" : "points_failed", token: trace)
+            Logger.providersNwsGrid.error("Failed to fetch gridpoint metadata")
+            response = nil
+        }
+        finish(response)
+    }
+
+    private func permitsTransport(for observation: Observation) -> Bool {
+        fence?.permitsTransport(revision: observation.revision, capturedAt: observation.capturedAt) ?? true
+    }
+
+    private func finish(_ response: NWSGridPoint?) {
+        active?.waiters.values.forEach { $0.resume(returning: response) }
+        active = nil
+        if let next = pending {
+            pending = nil
+            if !permitsTransport(for: next.observation) {
+                next.waiters.values.forEach { $0.resume(returning: nil) }
+            } else if let latest = observationAuthority?.withLatest({ $0 }),
+               let capturedAt = next.observation.capturedAt, latest.timestamp > capturedAt,
+               NwsPointsRequestKey(Coordinate2D(latest.coordinates)) != next.observation.key {
+                next.waiters.values.forEach { $0.resume(returning: nil) }
+            } else {
+                start(next)
+            }
+        }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        active?.waiters.removeValue(forKey: id)?.resume(returning: nil)
+        pending?.waiters.removeValue(forKey: id)?.resume(returning: nil)
+        if pending?.waiters.isEmpty == true { pending = nil }
+    }
+
+    private func isAtLeastAsRecent(_ observation: Observation, as prior: Observation) -> Bool {
+        (observation.capturedAt ?? .distantPast) >= (prior.capturedAt ?? .distantPast)
+    }
+}
 extension GridPointSnapshot {
     /// Operational completeness is independent of optional human-readable labels.
     var hasCompleteTargetingSignature: Bool {

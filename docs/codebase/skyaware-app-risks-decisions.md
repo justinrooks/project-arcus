@@ -43,7 +43,7 @@ Evidence:
 - [WatchRepo.swift](../../Sources/Repos/WatchRepo.swift) refreshes watches via `ArcusClient`.
 - [NWSWatchParser.swift](../../Sources/Infrastructure/Parsing/NWS/NWSWatchParser.swift) is explicitly deprecated with `"Use the Arcus instead"`.
 - [NwsClient.swift](../../Sources/Clients/NwsClient.swift) still exposes `fetchActiveAlertsJsonData`.
-- [NwsProvider.swift](../../Sources/Providers/NWS/NwsProvider.swift) still exists, but only `NwsMetadataProviding` is visibly active.
+- [then-existing NwsProvider.swift](https://github.com/justinrooks/project-arcus/blob/65bff817856b3c0104ec0b8b0d3436387711ad92/Sources/Providers/NWS/NwsProvider.swift) still exists, but only `NwsMetadataProviding` is visibly active.
 - [NwsProviderSyncTests.swift](../../Tests/UnitTests/NwsProviderSyncTests.swift) contains commented-out tests for the old watch-sync behavior.
 
 Architectural implication:
@@ -112,7 +112,7 @@ Arcus is the operational alert/watch path, while NWS is primarily used for point
 Evidence:
 - [WatchRepo.swift](../../Sources/Repos/WatchRepo.swift) refreshes with `ArcusClient`.
 - [ArcusSignalConfiguration.swift](../../Sources/App/ArcusSignalConfiguration.swift) defines both alert and location-snapshot endpoints for Arcus.
-- [NwsProvider.swift](../../Sources/Providers/NWS/NwsProvider.swift) exposes `NwsMetadataProviding` rather than an active watch path.
+- [then-existing NwsProvider.swift](https://github.com/justinrooks/project-arcus/blob/65bff817856b3c0104ec0b8b0d3436387711ad92/Sources/Providers/NWS/NwsProvider.swift) exposes `NwsMetadataProviding` rather than an active watch path.
 - [NWSWatchParser.swift](../../Sources/Infrastructure/Parsing/NWS/NWSWatchParser.swift) is deprecated in favor of Arcus.
 
 Why it should be documented:
@@ -201,7 +201,7 @@ The app already has good runtime seams, but the names no longer teach contributo
 Evidence:
 - [ConvectiveOutlookRepo.swift](../../Sources/Repos/ConvectiveOutlookRepo.swift) is not just a repo; it also parses and maps.
 - [NwsMetadataRepo.swift](../../Sources/Repos/NwsMetadataRepo.swift) is not persistence-backed at all; it is an in-memory fetch/cache actor.
-- [NwsProvider.swift](../../Sources/Providers/NWS/NwsProvider.swift) is much narrower than the name suggests.
+- [then-existing NwsProvider.swift](https://github.com/justinrooks/project-arcus/blob/65bff817856b3c0104ec0b8b0d3436387711ad92/Sources/Providers/NWS/NwsProvider.swift) is much narrower than the name suggests.
 - [MorningEngine.swift](../../Sources/Notifications/Morning/MorningEngine.swift), [MesoEngine.swift](../../Sources/Notifications/Meso/MesoEngine.swift), and [WatchEngine.swift](../../Sources/Notifications/Watch/WatchEngine.swift) actually have very crisp responsibilities by comparison.
 
 Suggested direction:

@@ -11,16 +11,13 @@ final class LocationPresenceRuntime {
     let provider: LocationProvider
     let pusher: LocationSnapshotPusher
     let manager: LocationManager
-    let metadataRepo: NwsMetadataRepo
-    let gridProvider: GridPointProvider
+    let enrichment: LocationPresenceEnrichment
+    let contextResolver: LocationContextResolver
 
-    private init() {
+    private convenience init() {
         let provider = LocationProvider(snapshotCache: LocationSnapshotCache())
         let http = URLSessionHTTPClient(observer: LastGlobalSuccessHTTPObserver(), urlCache: .skyAwareCache)
-        let metadataRepo = NwsMetadataRepo()
-        let gridProvider = GridPointProvider(client: NwsHttpClient(http: http), repo: metadataRepo)
-        self.metadataRepo = metadataRepo
-        self.gridProvider = gridProvider
+        let client = NwsHttpClient(http: http)
         let baseURL = ArcusSignalConfiguration.baseURL()
         let pusher = LocationSnapshotPusher(
             locationUploader: HTTPLocationSnapshotUploader(
@@ -28,19 +25,29 @@ final class LocationPresenceRuntime {
             ),
             preferenceUploader: HTTPDevicePreferenceSyncUploader(baseURL: baseURL, http: http)
         )
+        self.init(provider: provider, nwsClient: client, pusher: pusher, contextCache: DurableLocationContextCache())
+    }
+
+    init(provider: LocationProvider, nwsClient: any NwsClient, pusher: LocationSnapshotPusher,
+         contextCache: any DurableLocationContextCaching = NoOpDurableLocationContextCache(),
+         manager coreLocation: CLLocationManager = CLLocationManager()) {
         self.provider = provider
         self.pusher = pusher
+        let client = makeLocationClient(provider: provider)
+        let fence = LocationEnrichmentFence()
+        let grid = GridPointProvider(client: nwsClient, repo: NwsMetadataRepo(),
+                                     observationAuthority: provider.observationAuthority, fence: fence)
+        let enrichment = LocationPresenceEnrichment(client: client, uploader: pusher, cache: contextCache,
+                                                   grid: grid, fence: fence)
+        self.enrichment = enrichment
         let admission = LocationPresenceAdmission(provider: provider, foreground: ForegroundPresenceEnqueuer(pusher: pusher),
             background: BackgroundPresenceEnqueuer(pusher: pusher),
             evidenceCutoff: { pusher.minimumLocationObservationTimestamp },
-            onObservation: { snapshot, source in
-                guard pusher.isLocationSharingEnabled else { return }
-                Task {
-                    _ = await Self.enrichObservation(snapshot, source: source, provider: provider,
-                                                     gridProvider: gridProvider, pusher: pusher)
-                }
+            onObservation: { snapshot, source, eligible in
+                enrichment.offer(snapshot, source: source, eligibleForDelivery: eligible)
             })
-        manager = LocationManager(
+        let manager = LocationManager(
+            manager: coreLocation,
             onUpdate: { await admission.accept($0, source: .foregroundLocationChange).acceptance },
             onForegroundActivation: { isEligible in
                 await admission.retryForegroundAdmission(isEligible: isEligible)
@@ -51,18 +58,17 @@ final class LocationPresenceRuntime {
             },
             drainBackgroundPresence: { await pusher.drainPendingUploads() }
         )
-    }
-
-    /// Shared by process-owned delivery and deterministic tests; never waits before H3 retention.
-    static func enrichObservation(_ snapshot: LocationSnapshot, source: LocationUploadSource,
-                                  provider: LocationProvider, gridProvider: GridPointProvider,
-                                  pusher: LocationSnapshotPusher) async -> Bool {
-        guard pusher.isLocationSharingEnabled, let h3 = snapshot.h3Cell,
-              let grid = await gridProvider.resolveGridPoint(for: snapshot.coordinates, capturedAt: snapshot.timestamp),
-              !Task.isCancelled, let current = await provider.snapshot(),
-              current.hasSameObservation(as: snapshot) else { return false }
-        return await pusher.enqueueEnrichment(.init(snapshot: snapshot, h3Cell: h3, grid: grid),
-                                              source: source, reason: .locationChanged)
+        self.manager = manager
+        enrichment.observeAuthorization(manager.authStatus, manager.accuracyAuthorization)
+        manager.onOperationalAuthorizationChange = { status, accuracy in
+            enrichment.observeAuthorization(status, accuracy)
+        }
+        contextResolver = LocationContextResolver(
+            locationClient: client, locationProvider: provider, gridPointProvider: grid,
+            authorizationStatusProvider: { await manager.authStatus },
+            authorizationRequester: { await manager.checkLocationAuthorization(isActive: $0) },
+            refreshCurrentLocation: { await manager.refreshCurrentLocation(timeout: $0) }
+        )
     }
 
     func restoreBackgroundMonitoring() {
@@ -126,13 +132,13 @@ final class LocationPresenceAdmission {
     private var inFlight: Set<Date> = []
     private let evidenceCutoff: @MainActor @Sendable () -> Date?
     private var previousCutoff: Date?
-    private let onObservation: @MainActor @Sendable (LocationSnapshot, LocationUploadSource) -> Void
+    private let onObservation: @MainActor @Sendable (LocationSnapshot, LocationUploadSource, Bool) -> Void
 
     init(provider: LocationProvider, foreground: any LocationPresenceEnqueuing,
          background: any LocationPresenceEnqueuing,
          now: @escaping @MainActor @Sendable () -> Date = { .now },
          evidenceCutoff: @escaping @MainActor @Sendable () -> Date? = { nil },
-         onObservation: @escaping @MainActor @Sendable (LocationSnapshot, LocationUploadSource) -> Void = { _, _ in }) {
+         onObservation: @escaping @MainActor @Sendable (LocationSnapshot, LocationUploadSource, Bool) -> Void = { _, _, _ in }) {
         self.provider = provider
         self.foreground = foreground
         self.background = background
@@ -159,9 +165,8 @@ final class LocationPresenceAdmission {
             token: LocationEnrichmentDiagnostics.token(h3: snapshot.h3Cell, capturedAt: snapshot.timestamp),
             source: source.rawValue)
         let retention = await admit(snapshot, source: source)
-        if retention != .failed, evidenceCutoff().map({ snapshot.timestamp >= $0 }) ?? true {
-            onObservation(snapshot, source)
-        }
+        let eligible = retention != .failed && (evidenceCutoff().map { snapshot.timestamp >= $0 } ?? true)
+        onObservation(snapshot, source, eligible)
         return .init(acceptance: acceptance, retention: retention)
     }
 
@@ -170,9 +175,9 @@ final class LocationPresenceAdmission {
     ) async {
         guard isEligible(), let snapshot = await provider.snapshot(), isEligible() else { return }
         let retention = await admit(snapshot, source: .foregroundLocationChange, isEligible: isEligible)
-        if isEligible(), retention != .failed,
-           evidenceCutoff().map({ snapshot.timestamp >= $0 }) ?? true {
-            onObservation(snapshot, .foregroundLocationChange)
+        if isEligible() {
+            let eligible = retention != .failed && (evidenceCutoff().map { snapshot.timestamp >= $0 } ?? true)
+            onObservation(snapshot, .foregroundLocationChange, eligible)
         }
     }
 

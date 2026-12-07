@@ -802,12 +802,25 @@ struct LocationProviderTests {
         private var failure: String?
         private var pauseNext = false
         private var blocked: CheckedContinuation<Void, Never>?
+        private var holdNextSave = false
+        private var blockedSave: CheckedContinuation<Void, Never>?
+        func pauseNextSave() { holdNextSave = true }
+        func isSaveBlocked() -> Bool { blockedSave != nil }
+        func releaseSave() {
+            holdNextSave = false
+            blockedSave?.resume()
+            blockedSave = nil
+        }
         func pauseNextConsent() { pauseNext = true }
         func isBlocked() -> Bool { blocked != nil }
         func releaseFailure() { blocked?.resume(); blocked = nil }
         func setFailure(_ failure: String?) { self.failure = failure }
         func loadPendingRequests() async -> [PersistedLocationUploadRequest] { requests }
         func savePendingRequests(_ requests: [PersistedLocationUploadRequest]) async throws {
+            if holdNextSave {
+                holdNextSave = false
+                await withCheckedContinuation { blockedSave = $0 }
+            }
             if failure == "store" { throw URLError(.cannotWriteToFile) }
             self.requests = requests
         }
@@ -888,6 +901,113 @@ struct LocationProviderTests {
         #expect(payloads.count == 2)
         #expect(payloads.last?.capturedAt == Date(timeIntervalSince1970: superseded ? 400 : 300))
         #expect(payloads.last?.county == enriched.grid.countyCode)
+        #expect(await boundary.loadPendingRequests().isEmpty)
+    }
+
+    private actor RecoveryIdentityGate {
+        private var callsBeforePause: Int?
+        private var blocked: CheckedContinuation<Void, Never>?
+
+        func pause(after calls: Int) { callsBeforePause = calls }
+        func isBlocked() -> Bool { blocked != nil }
+        func release() {
+            callsBeforePause = nil
+            blocked?.resume()
+            blocked = nil
+        }
+
+        func installationID() async -> String {
+            if let callsBeforePause {
+                if callsBeforePause == 0 {
+                    self.callsBeforePause = nil
+                    await withCheckedContinuation { blocked = $0 }
+                } else {
+                    self.callsBeforePause = callsBeforePause - 1
+                }
+            }
+            return "install"
+        }
+    }
+
+    @Test("stale deferred recovery cannot discard or admit over replacement enrichment",
+          arguments: ["obsolete", "eligible", "admission"])
+    func deferredEnrichmentRecoveryPreservesReplacement(suspension: String) async throws {
+        let boundary = RecoverableAdmissionBoundary()
+        let identity = RecoveryIdentityGate()
+        let uploader = MockSnapshotUploader()
+        let aIsCurrent = Mutex(true)
+        let pusher = LocationSnapshotPusher(locationUploader: uploader, preferenceUploader: boundary,
+            installationIdProvider: { await identity.installationID() }, subscriptionStatusProvider: { true },
+            locationUploadEnabledProvider: { true }, authorizationStatusProvider: { .authorizedAlways },
+            accuracyAuthorizationProvider: { .fullAccuracy }, retryDelaysSeconds: [0], queueStore: boundary)
+
+        let a = makeContext(timestamp: Date(timeIntervalSince1970: 300))
+        let b = makeContext(timestamp: Date(timeIntervalSince1970: 400), grid: makeGridSnapshot(countyCode: "OKC017"))
+        await boundary.setFailure("consent")
+        #expect(await !pusher.enqueueEnrichment(a, source: .foregroundLocationChange, reason: .locationResolved,
+            waitForDelivery: true, isCurrent: { aIsCurrent.withLock { $0 } }))
+
+        await identity.pause(after: suspension == "admission" ? 1 : 0)
+        let recovery = Task { await pusher.drainPendingUploads() }
+        guard await waitUntilLocationSnapshot(timeout: .seconds(5), { await identity.isBlocked() }) else {
+            await identity.release()
+            await recovery.value
+            Issue.record("Deferred recovery did not reach the identity gate")
+            return
+        }
+
+        if suspension == "obsolete" { aIsCurrent.withLock { $0 = false } }
+        #expect(await !pusher.enqueueEnrichment(b, source: .foregroundLocationChange, reason: .locationResolved))
+        #expect(await boundary.loadPendingRequests().isEmpty)
+        await boundary.setFailure(nil)
+        await identity.release()
+        await recovery.value
+
+        #expect(await boundary.loadPendingRequests().isEmpty)
+        #expect(await uploader.uploadedPayloads().isEmpty)
+        let result = await pusher.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(5)))
+        #expect(result == .drained)
+        let payloads = await uploader.uploadedPayloads()
+        #expect(payloads.map(\.capturedAt) == [b.snapshot.timestamp])
+        #expect(payloads.map(\.county) == [b.grid.countyCode])
+        #expect(await boundary.loadPendingRequests().isEmpty)
+    }
+
+    @Test("overlapping drains cannot re-defer an enrichment whose save is in progress")
+    func deferredEnrichmentRecoveryClaimsOneRetry() async throws {
+        let boundary = RecoverableAdmissionBoundary()
+        let uploader = MockSnapshotUploader()
+        let context = makeContext(timestamp: Date(timeIntervalSince1970: 300))
+        let clock = Mutex(context.snapshot.timestamp)
+        let pusher = LocationSnapshotPusher(locationUploader: uploader, preferenceUploader: boundary,
+            installationIdProvider: { "install" }, subscriptionStatusProvider: { true },
+            locationUploadEnabledProvider: { true }, authorizationStatusProvider: { .authorizedAlways },
+            accuracyAuthorizationProvider: { .fullAccuracy }, nowProvider: { clock.withLock { $0 } },
+            retryDelaysSeconds: [0], queueStore: boundary)
+        await boundary.setFailure("consent")
+        #expect(await !pusher.enqueueEnrichment(context, source: .foregroundLocationChange, reason: .locationResolved))
+
+        await boundary.setFailure(nil)
+        await boundary.pauseNextSave()
+        let recovery = Task { await pusher.drainPendingUploads() }
+        guard await waitUntilLocationSnapshot(timeout: .seconds(5), { await boundary.isSaveBlocked() }) else {
+            await boundary.releaseSave()
+            await recovery.value
+            Issue.record("Deferred recovery did not reach the outbox save gate")
+            return
+        }
+
+        await boundary.setFailure("consent")
+        await pusher.drainPendingUploads()
+        await boundary.setFailure(nil)
+        await boundary.releaseSave()
+        await recovery.value
+        #expect(await uploader.uploadedPayloads().map(\.capturedAt) == [context.snapshot.timestamp])
+
+        // Advance past the exact-capture dedupe window so it cannot mask a redundant deferred retry.
+        clock.withLock { $0 += 30 }
+        await pusher.drainPendingUploads()
+        #expect(await uploader.uploadedPayloads().map(\.capturedAt) == [context.snapshot.timestamp])
         #expect(await boundary.loadPendingRequests().isEmpty)
     }
 
