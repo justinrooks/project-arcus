@@ -61,7 +61,8 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
         isOffline: Bool,
         winter: WinterImpactsPresentation? = nil,
         hasHistoricalFire: Bool = false,
-        isLocalFireAssessmentResolving: Bool = false
+        isLocalFireAssessmentResolving: Bool = false,
+        isLocalDay1AssessmentResolving: Bool = false
     ) -> SummaryAwarenessPrimaryState {
         if let alert = Self.activeAlert(from: alerts) {
             return .alert(title: alert.title, detail: alert.detail, timing: alert.timing, instruction: alert.instruction)
@@ -92,7 +93,8 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
         }
 
         if stormRisk == nil || severeRisk == nil || fireRisk == nil {
-            if isOffline == false, todayContentState != .unavailable, isSevereRiskResolving, severeRisk == nil {
+            let showsDay1Resolution = isLocalDay1AssessmentResolving || !isOffline
+            if showsDay1Resolution, isSevereRiskResolving, severeRisk == nil {
                 return .loading(
                     title: "Severe Risk",
                     detail: "Getting severe risk…",
@@ -100,7 +102,7 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
                 )
             }
 
-            if isOffline == false, todayContentState != .unavailable, isStormRiskResolving, stormRisk == nil {
+            if showsDay1Resolution, isStormRiskResolving, stormRisk == nil {
                 return .loading(
                     title: "Storm Risk",
                     detail: "Getting storm risk…",

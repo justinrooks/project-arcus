@@ -148,6 +148,147 @@ struct HomeViewRefreshTriggerTests {
 struct HomeVisibleRevisionTests {
     private let key = "h3:1|county:COC001|forecast:COZ001|fire:COZ201"
 
+    @Test("a matching successful Day 1 core acknowledgment recovers a failed retained assessment", arguments: [false, true])
+    @MainActor
+    func day1CoreAcknowledgmentRecoversRetainedFailure(undated: Bool) throws {
+        typealias Day1 = HomeVisibleRevision.Day1
+        let now = Date(timeIntervalSince1970: 1_000)
+        let source = SPCAcceptedDay1Convective(
+            issued: undated ? nil : now - 100, valid: undated ? nil : now - 50, expires: undated ? nil : now + 50,
+            acceptedAt: now - 10, stormCount: undated ? 0 : 1, severeCount: 0
+        )
+        let identity = try #require(source.source)
+        let point = LocationSnapshot(
+            coordinates: .init(latitude: 39, longitude: -104), timestamp: now - 5, accuracy: 5, h3Cell: 1
+        )
+        let request = Day1.Request(observation: point, revision: source.id)
+        let failure = Day1.Evaluation(request: request, risk: nil)
+        let risk = SPCDay1LocalRisk(
+            revision: source.id, source: identity, acceptedAt: source.acceptedAt,
+            storm: undated ? .allClear : .slight, severe: .allClear, latitude: 39, longitude: -104
+        )
+        let accepted = Day1.Accepted(observation: point, risk: risk)
+        func select(
+            _ request: Day1.Request?, _ evidence: Day1.Accepted?, at time: Date = now
+        ) -> Day1 {
+            .select(
+                request: request, evaluation: failure,
+                canAssess: source.isEffective(at: time, newlyAcceptedSource: nil), foreground: false,
+                coreAcceptance: evidence?.applicable(to: source, at: time)
+            )
+        }
+
+        #expect(select(request, nil) == .unavailable)
+        #expect(select(request, accepted) == .current(risk))
+        #expect(select(nil, accepted) == .unavailable)
+        #expect(select(.init(observation: point, revision: UUID()), accepted) == .unavailable)
+        let recapture = LocationSnapshot(
+            coordinates: point.coordinates, timestamp: point.timestamp + 1, accuracy: point.accuracy, h3Cell: point.h3Cell
+        )
+        #expect(select(.init(observation: recapture, revision: source.id), accepted) == .unavailable)
+        #expect(select(request, accepted, at: now - 11) == .unavailable)
+        if !undated { #expect(select(request, accepted, at: now + 50) == .unavailable) }
+    }
+
+    @Test("Today uses one exact-point Day 1 readiness for both rows and the hero", arguments: [false, true], [false, true])
+    @MainActor
+    func day1Handoff(crossesCell: Bool, offline: Bool) throws {
+        typealias Day1 = HomeVisibleRevision.Day1
+        let old = record(at: 100, stormRisk: .slight)
+        let previous = HomeVisibleRevision.derive(previous: nil, observed: old, projectionKey: key)
+        let destination = LocationSnapshot(
+            coordinates: .init(latitude: 39.00001, longitude: -104),
+            timestamp: .init(timeIntervalSince1970: 110), accuracy: 5, h3Cell: crossesCell ? 2 : 1
+        )
+        let revision = UUID()
+        let source = SpcMapSourceIdentity.forecast(issued: old.updatedAt, valid: old.updatedAt, expires: .distantFuture)
+        let first = Day1.Request(observation: old.locationSnapshot, revision: revision)
+        let next = Day1.Request(observation: destination, revision: revision)
+        let priorRisk = SPCDay1LocalRisk(
+            revision: revision, source: source, acceptedAt: old.updatedAt,
+            storm: .slight, severe: .allClear, latitude: old.latitude, longitude: old.longitude
+        )
+        let replacementRisk = SPCDay1LocalRisk(
+            revision: revision, source: source, acceptedAt: old.updatedAt,
+            storm: .allClear, severe: .allClear, latitude: destination.coordinates.latitude, longitude: -104
+        )
+        func panel(_ day1: Day1, productResolving: Bool = false) -> PrimaryAwarenessPanel {
+            let presentation = HomeView.presentationSnapshot(
+                now: destination.timestamp, visibleRevision: previous, startupProjection: nil, currentContext: nil,
+                pipeline: HomeRefreshPipeline(), isUITestStaticMode: false, acceptedLocation: destination, day1: day1
+            )
+            return PrimaryAwarenessPanel(
+                stormRisk: presentation.stormRisk, severeRisk: presentation.severeRisk, fireRisk: .clear,
+                alerts: [], todayContentState: offline ? .degraded : .quietRefreshing,
+                resolutionState: .init(
+                    resolvingSections: [.fireRisk, .atmosphere], day1: presentation.day1,
+                    isDay1ProductResolving: productResolving
+                ),
+                showsOfflineToken: offline, onOpenMapLayer: { _ in }, onOpenAlerts: {}
+            )
+        }
+        let previousEvaluation = Day1.Evaluation(request: first, risk: priorRisk)
+        #expect(Day1.select(request: first, evaluation: previousEvaluation, canAssess: true, foreground: true) == .current(priorRisk))
+        let pending = panel(.select(request: next, evaluation: previousEvaluation, canAssess: true, foreground: true))
+        #expect(pending.stormRisk == nil && pending.severeRisk == nil)
+        #expect(pending.primaryState.source == .loading)
+        #expect(pending.stormCardValue == "Getting risk…")
+        #expect(pending.severeCardValue == "Getting risk…")
+
+        let replacement = Day1.Evaluation(request: next, risk: replacementRisk)
+        let current = panel(.select(request: next, evaluation: replacement, canAssess: true, foreground: true))
+        #expect(current.primaryState == .quiet)
+        #expect(current.stormRisk == .allClear && current.severeRisk == .allClear)
+        let failed = Day1.select(
+            request: next, evaluation: .init(request: next, risk: nil), canAssess: true, foreground: true
+        )
+        let terminal = panel(failed)
+        #expect(terminal.primaryState == .unavailable)
+        #expect(terminal.stormCardValue == "Unavailable")
+        #expect(terminal.severeCardValue == "Unavailable")
+        #expect(panel(failed, productResolving: true).primaryState.source == (offline ? .unavailable : .loading))
+        #expect(Day1.select(request: next, evaluation: replacement, canAssess: false, foreground: true) == .unavailable)
+        #expect(Day1.select(request: nil, evaluation: replacement, canAssess: true, foreground: true) == .unavailable)
+
+        let newerSource = Day1.Request(observation: destination, revision: UUID())
+        #expect(Day1.select(request: newerSource, evaluation: replacement, canAssess: true, foreground: true) == .pending)
+        let wrongRevision = Day1.Evaluation(request: newerSource, risk: replacementRisk)
+        #expect(Day1.select(request: newerSource, evaluation: wrongRevision, canAssess: true, foreground: true) == .unavailable)
+
+        let undatedRisk = SPCDay1LocalRisk(
+            revision: revision, source: .acceptedAllClear(at: old.updatedAt), acceptedAt: old.updatedAt,
+            storm: .allClear, severe: .allClear, latitude: destination.coordinates.latitude, longitude: -104
+        )
+        let accepted = Day1.Accepted(observation: destination, risk: undatedRisk)
+        #expect(Day1.select(request: next, evaluation: nil, canAssess: false, foreground: true, coreAcceptance: accepted)
+                == .current(undatedRisk))
+        let recapture = LocationSnapshot(
+            coordinates: destination.coordinates, timestamp: destination.timestamp + 1,
+            accuracy: destination.accuracy, h3Cell: destination.h3Cell
+        )
+        let stationary = Day1.Request(observation: recapture, revision: revision)
+        #expect(Day1.select(
+            request: stationary, evaluation: replacement, canAssess: true, foreground: true,
+            stationaryEvidenceStart: destination.timestamp
+        ) == .current(replacementRisk))
+        #expect(Day1.select(
+            request: stationary, evaluation: replacement, canAssess: true, foreground: true,
+            stationaryEvidenceStart: recapture.timestamp
+        ) == .pending)
+        #expect(Day1.select(
+            request: stationary, evaluation: nil, canAssess: false, foreground: true, coreAcceptance: accepted
+        ) == .unavailable)
+
+        if crossesCell && !offline {
+            for (step, panel) in [("pending", pending), ("current", current), ("unavailable", terminal)] {
+                let renderer = ImageRenderer(content: panel.frame(width: 360).padding().environment(\.colorScheme, .light))
+                renderer.scale = 2
+                let image = try #require(renderer.uiImage?.pngData())
+                Attachment.record(image, named: "day1-\(step).png")
+            }
+        }
+    }
+
     @Test @MainActor func initialFirePendingIsScopedToTheEligibleObservation() throws {
         let now = Date(timeIntervalSince1970: 1000)
         let first = LocationSnapshot(

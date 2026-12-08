@@ -38,6 +38,7 @@ struct HomeView: View {
     private var cachedOutlooks: [ConvectiveOutlook]
     @Query private var fireProjections: [HomeFireProjection]
     @Query private var acceptedFireSources: [SPCAcceptedFire]
+    @Query private var acceptedDay1Sources: [SPCAcceptedDay1Convective]
 
     private let logger = Logger.appHomeRefresh
     private let locationReliabilityLogger = Logger.uiLocationReliability
@@ -53,7 +54,8 @@ struct HomeView: View {
     @State private var locationReliabilityRailQualifyingDay: String?
     @State private var locationReliabilityRailLastEligibilityReason: LocationReliabilitySummaryRailEligibilityReason?
     @State private var showsLocationReliabilitySheet: Bool = false
-    @State private var fireExpiryTick: Date?
+    @State private var presentationExpiryTick: Date?
+    @State private var day1Evaluation: HomeVisibleRevision.Day1.Evaluation?
     private let fireReassessment: HomeVisibleRevision.Fire.ForegroundReassessment
     private var isUITestStaticMode: Bool {
         ProcessInfo.processInfo.environment["UI_TESTS_STATIC_HOME"] == "1"
@@ -76,24 +78,44 @@ struct HomeView: View {
     }
 
     private var homeProjectionObservation: some View {
-        let now = max(.now, fireExpiryTick ?? .distantPast)
+        let now = max(.now, presentationExpiryTick ?? .distantPast)
         let point = locationSession.acceptedCurrentPoint(at: now)
         let fireSource = acceptedFireSources.count == 1 ? acceptedFireSources.first : nil
-        let usesLegacyFire = isUITestStaticMode || isPreviewMode
-        let acceptedLocation = usesLegacyFire ? nil : locationSession.acceptedLocationForPresentation
+        let usesRiskFixtures = isUITestStaticMode || isPreviewMode
+        let acceptedLocation = usesRiskFixtures ? nil : locationSession.acceptedLocationForPresentation
         let historicalCutoff = selectedTab == .today && scenePhase == .active
             ? locationSession.historicalContextCutoff(at: now) : nil
-        let fire = usesLegacyFire ? .legacy : HomeVisibleRevision.Fire.current(
+        let fire = usesRiskFixtures ? .legacy : HomeVisibleRevision.Fire.current(
             fireProjections.count == 1 ? fireProjections.first?.record : nil,
             point: point, source: fireSource, at: now,
             stationarySince: selectedTab == .today ? locationSession.stationaryEvidenceStart(for: point) : nil,
             historicalCutoff: historicalCutoff, completed: fireReassessment.completed,
             isForegroundResolving: scenePhase == .active && point.map(fireReassessment.isResolving) == true
         )
+        let day1Source = !usesRiskFixtures && acceptedDay1Sources.count == 1 ? acceptedDay1Sources.first : nil
+        let day1Request = point.flatMap { point in
+            day1Source.map { HomeVisibleRevision.Day1.Request(observation: point.withoutPlacemark, revision: $0.id) }
+        }
+        let canAssessDay1 = day1Source?.isEffective(at: now, newlyAcceptedSource: nil) == true
+        let acceptedDay1 = refreshPipeline.acceptedDay1.flatMap { accepted in
+            accepted.applicable(to: day1Source, at: now)
+        }
+        let isForeground = scenePhase == .active
+        let priorDay1ObservationExpiry = day1Evaluation?.request.observation.timestamp
+            .addingTimeInterval(LocationSession.foregroundMaximumAcceptedLocationAge)
+        let day1 = usesRiskFixtures ? .regional : HomeVisibleRevision.Day1.select(
+            request: day1Request, evaluation: day1Evaluation, canAssess: canAssessDay1,
+            foreground: isForeground,
+            stationaryEvidenceStart: now < (priorDay1ObservationExpiry ?? .distantPast)
+                ? locationSession.stationaryEvidenceStart(for: point) : nil,
+            coreAcceptance: acceptedDay1
+        )
+        let loadDay1 = isForeground && canAssessDay1 ? day1Request : nil
         let placemarkDeadline = acceptedLocation?.previousPlacemarkWhileResolving?.observedAt
             .addingTimeInterval(LocationSession.foregroundMaximumAcceptedLocationAge)
         let presentationDeadline = [locationSession.acceptedPointExpiresAt, fireSource?.expires,
-                                    fire.observationExpiresAt, placemarkDeadline]
+                                    fire.observationExpiresAt, placemarkDeadline, day1Source?.expires,
+                                    priorDay1ObservationExpiry]
             .compactMap { $0 }
             .filter { $0 > now }
             .min()
@@ -109,7 +131,7 @@ struct HomeView: View {
                 pipeline: refreshPipeline,
                 isUITestStaticMode: isUITestStaticMode,
                 acceptedLocation: acceptedLocation,
-                fire: fire, historicalCutoff: historicalCutoff
+                fire: fire, historicalCutoff: historicalCutoff, day1: day1
             )
             let readinessState = readinessState(presentation: presentation)
             let todayContentState = todayContentState(
@@ -139,11 +161,17 @@ struct HomeView: View {
                 cancelPendingReviewRequest()
             }
         }
+        .task(id: loadDay1) {
+            guard let loadDay1, day1Evaluation?.request != loadDay1 else { return }
+            let risk = await dependencies.homeProjectionStore.retainedDay1Risk(for: loadDay1.observation)
+            guard !Task.isCancelled else { return }
+            day1Evaluation = .init(request: loadDay1, risk: risk)
+        }
         .task(id: presentationDeadline) {
             guard let presentationDeadline else { return }
             do {
                 try await Task.sleep(for: .seconds(max(0, presentationDeadline.timeIntervalSinceNow)))
-                fireExpiryTick = presentationDeadline
+                presentationExpiryTick = presentationDeadline
             } catch { /* A new point or source replaces this deadline. */ }
         }
         .onChange(of: refreshPipeline.manualRefreshAccessibilityEvent) { _, event in
@@ -173,7 +201,8 @@ struct HomeView: View {
         isUITestStaticMode: Bool,
         acceptedLocation: LocationSnapshot? = nil,
         fire: HomeVisibleRevision.Fire = .legacy,
-        historicalCutoff: Date? = nil
+        historicalCutoff: Date? = nil,
+        day1: HomeVisibleRevision.Day1 = .regional
     ) -> HomePresentationSnapshot {
         // Production presents accepted revisions; avoid observing discarded static-test payloads.
         HomePresentationSnapshot(
@@ -197,7 +226,8 @@ struct HomeView: View {
             now: now,
             acceptedLocation: acceptedLocation,
             fire: fire,
-            historicalCutoff: historicalCutoff
+            historicalCutoff: historicalCutoff,
+            day1: day1
         )
     }
 
@@ -443,7 +473,7 @@ struct HomeView: View {
         )
         .modifier(SummaryIntensityModifier(
             request: SummaryIntensityRequest(
-                projection: presentation.projection,
+                projection: presentation.intensityProjection,
                 location: presentation.locationSnapshot,
                 threat: presentation.severeRisk,
                 contentState: todayContentState
@@ -512,6 +542,10 @@ struct HomeView: View {
     private func summaryResolutionState(presentation: HomePresentationSnapshot) -> SummaryResolutionState {
         var state = refreshPipeline.resolutionState
         state.localFireAssessment = presentation.localFireAssessment
+        state.day1 = presentation.day1
+        if scenePhase != .active || locationSession.acceptedCurrentPoint(at: .now) == nil {
+            state.isDay1ProductResolving = false
+        }
         return state
     }
 
@@ -526,11 +560,12 @@ struct HomeView: View {
             fireRisk: presentation.fireRisk,
             alerts: presentation.alerts,
             todayContentState: todayContentState,
-            isStormRiskResolving: resolutionState.isResolving(.stormRisk),
-            isSevereRiskResolving: resolutionState.isResolving(.severeRisk),
+            isStormRiskResolving: resolutionState.isDay1Resolving(.stormRisk, offline: runtimeConnectivityState.isOffline),
+            isSevereRiskResolving: resolutionState.isDay1Resolving(.severeRisk, offline: runtimeConnectivityState.isOffline),
             isFireRiskResolving: resolutionState.isFireRiskResolving,
             isOffline: runtimeConnectivityState.isOffline,
-            isLocalFireAssessmentResolving: resolutionState.localFireAssessment == .pending
+            isLocalFireAssessmentResolving: resolutionState.localFireAssessment == .pending,
+            isLocalDay1AssessmentResolving: resolutionState.day1 == .pending
         )
     }
 

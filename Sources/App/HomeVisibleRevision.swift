@@ -4,6 +4,68 @@ import Foundation
 /// A location-scoped, persisted Home picture. Core fields always come from one accepted projection.
 /// Alerts and optional enrichment may advance independently without changing that core picture.
 struct HomeVisibleRevision: Sendable, Equatable {
+    /// Today-only applicability, separate from the regional core and its acceptance markers.
+    enum Day1: Equatable {
+        case regional
+        case pending
+        case unavailable
+        case current(SPCDay1LocalRisk)
+
+        struct Request: Sendable, Equatable {
+            let observation: LocationSnapshot
+            let revision: UUID
+        }
+
+        struct Evaluation: Sendable, Equatable {
+            let request: Request
+            let risk: SPCDay1LocalRisk?
+        }
+
+        struct Accepted: Sendable, Equatable {
+            let observation: LocationSnapshot
+            let risk: SPCDay1LocalRisk
+
+            func applicable(to source: SPCAcceptedDay1Convective?, at now: Date) -> Self? {
+                guard let source, source.id == risk.revision, source.source == risk.source,
+                      source.isEffective(at: now, newlyAcceptedSource: risk.source) else { return nil }
+                return self
+            }
+        }
+
+        static func select(
+            request: Request?, evaluation: Evaluation?, canAssess: Bool, foreground: Bool,
+            stationaryEvidenceStart: Date? = nil,
+            coreAcceptance: Accepted? = nil
+        ) -> Self {
+            guard let request else { return .unavailable }
+            // A committed assessment can replace a failed retained read, but only for its exact observation.
+            if let accepted = coreAcceptance,
+               accepted.observation.hasSameObservation(as: request.observation),
+               matches(accepted.risk, request: request) {
+                return .current(accepted.risk)
+            }
+            guard canAssess else { return .unavailable }
+            let canReuseStationaryRisk = evaluation.map { previous in
+                guard let stationaryEvidenceStart, previous.risk != nil else { return false }
+                return previous.request.revision == request.revision
+                    && previous.request.observation.timestamp >= stationaryEvidenceStart
+                    && previous.request.observation.timestamp < request.observation.timestamp
+                    && previous.request.observation.hasSamePoint(as: request.observation)
+            } ?? false
+            guard evaluation?.request == request || canReuseStationaryRisk else {
+                return foreground ? .pending : .unavailable
+            }
+            guard let risk = evaluation?.risk, matches(risk, request: request) else { return .unavailable }
+            return .current(risk)
+        }
+
+        private static func matches(_ risk: SPCDay1LocalRisk, request: Request) -> Bool {
+            risk.revision == request.revision &&
+                risk.latitude == request.observation.coordinates.latitude &&
+                risk.longitude == request.observation.coordinates.longitude
+        }
+    }
+
     enum Fire: Sendable, Equatable {
         case legacy
         case point(HomeFireProjectionRecord?)

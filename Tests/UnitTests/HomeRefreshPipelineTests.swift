@@ -4048,6 +4048,77 @@ struct HomeRefreshPipelineTests {
         #expect(await spc.syncMapProductsCount() == 1)
     }
 
+    @Test("Day 1 progress tracks ordinary maps and Fire revalidation through the proper endpoint",
+          arguments: [false, true], [false, true])
+    func day1ProgressTracksBothMapPaths(freshMaps: Bool, acceptsUndated: Bool) async throws {
+        actor Trace {
+            enum Entry: Equatable {
+                case progress(HomeIngestionProgressEvent)
+                case core(acceptedDay1: Bool)
+            }
+            private(set) var entries: [Entry] = []
+            func append(_ entry: Entry) { entries.append(entry) }
+        }
+        let now = Date() - 5
+        let container = try fireAssessmentContainer()
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let feed = FeedStateStore(directoryURL: directory)
+        if freshMaps {
+            for id in ["spc.map.convective", "spc.map.fire", "spc.outlook"] {
+                _ = try await feed.update(.init(
+                    feedID: id, attemptedAt: now, networkSucceededAt: now,
+                    canonicalAcceptedAt: now, transportSource: .live
+                ))
+            }
+        }
+        if acceptsUndated {
+            try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedAllClearConvectiveBatch(
+                syncTime: now
+            )
+        }
+        let fake = FakeSpcProvider(mapSyncOutcome: .init(
+            convective: acceptsUndated ? .accepted : .rejected,
+            fire: .rejected,
+            convectiveSource: acceptsUndated ? .acceptedAllClear(at: now) : nil
+        ))
+        let point = makeContext(timestamp: now.timeIntervalSince1970)
+        let location = FakeLocationSession(currentContext: point, preparedContext: point)
+        let alerts = FakeAlertProvider(activeAlerts: [])
+        let coordinator = fireAssessmentCoordinator(
+            container: container, repo: FireRiskRepo(modelContainer: container), location: location, spc: fake,
+            feed: feed, snapshotStore: HomeSnapshotStore(
+                spcRisk: fake, spcOutlook: fake, arcusAlerts: alerts, arcusMesos: fake
+            )
+        )
+        let trace = Trace()
+        let trigger: HomeRefreshTrigger = freshMaps ? .foregroundActivate : .manualRefresh
+        _ = try await coordinator.enqueueAndWait(
+            .init(trigger: trigger, locationContext: point),
+            progress: { update in
+                if let event = update.latestEvent { await trace.append(.progress(event)) }
+            },
+            publication: { update in
+                if case .core(let core) = update.stage {
+                    await trace.append(.core(acceptedDay1: core.acceptedDay1 != nil))
+                }
+            }
+        )
+        #expect(await fake.syncMapProductsCount() == 1)
+        #expect(await fake.mapRevalidationCalls == (freshMaps ? 1 : 0))
+        let fire = HomeIngestionProgressScope.fireProducts(refreshKey: point.refreshKey)
+        let entries = await trace.entries.filter {
+            [.progress(.started(.day1Products)), .progress(.completed(.day1Products)),
+             .progress(.started(fire)), .progress(.completed(fire)), .core(acceptedDay1: false),
+             .core(acceptedDay1: true)].contains($0)
+        }
+        let start: [Trace.Entry] = [.progress(.started(.day1Products)), .progress(.started(fire)),
+                                    .progress(.completed(fire))]
+        let day1Complete = Trace.Entry.progress(.completed(.day1Products))
+        let core = Trace.Entry.core(acceptedDay1: acceptsUndated)
+        #expect(entries == start + (acceptsUndated ? [core, day1Complete] : [day1Complete, core]))
+    }
+
     @Test("movement with terminal Fire evidence does not signal Fire work during convective fetch")
     func convectiveOnlyRefreshDoesNotReportFireActivity() async throws {
         let container = try fireAssessmentContainer()
@@ -6136,6 +6207,15 @@ struct HomeRefreshPipelineTests {
         try #require(source.generation == 1)
         try #require(await store.projection(for: destination) == nil)
 
+        // The foreground display can assess the new point without a regional row or a transport request.
+        let retained = try #require(await store.retainedDay1Risk(for: destination.snapshot))
+        let storedRevision = try SpcMapBatchPersistenceRepo.acceptedDay1Revision(in: ModelContext(container))
+        let acceptedRevision = try #require(storedRevision)
+        #expect(retained.storm == .marginal)
+        #expect(retained.severe == .tornado(probability: 0.02))
+        #expect(retained.revision == acceptedRevision.id && retained.acceptedAt == acceptedRevision.acceptedAt)
+        #expect(try await store.projection(for: destination) == nil)
+
         let publications = PipelinePublicationRecorder()
         let snapshot = try await refresh(
             .foregroundLocationChange, at: destination, with: providers.futureOnly,
@@ -6165,6 +6245,7 @@ struct HomeRefreshPipelineTests {
         #expect(core.stormRisk == projected.stormRisk)
         #expect(core.severeRisk == projected.severeRisk)
         #expect(core.fireRisk == projected.fireRisk)
+        #expect(core.acceptedDay1 == .init(observation: destination.snapshot, risk: retained))
         let widget = try #require(widgets.lastInput())
         #expect(widget.publication?.projection == projected)
         #expect(widget.riskSnapshotTimestamp == priorWidgetTime)
@@ -8814,6 +8895,7 @@ private actor FakeSpcProvider: SpcSyncing, SpcRiskQuerying, SpcOutlookQuerying, 
     private var fireRiskValue: FireRiskLevel
 
     private var syncMapProductsCalls = 0
+    private(set) var mapRevalidationCalls = 0
     private var syncConvectiveOutlooksCalls = 0
     private var syncMesoscaleCalls = 0
     private var observedHTTPModeValues: [HTTPExecutionMode] = []
@@ -8885,6 +8967,11 @@ private actor FakeSpcProvider: SpcSyncing, SpcRiskQuerying, SpcOutlookQuerying, 
             cancelledSyncCalls += 1
         }
         return mapSyncOutcome
+    }
+
+    func revalidateMapProductsForFireProjection() async -> SpcMapSyncOutcome {
+        mapRevalidationCalls += 1
+        return await syncMapProductsOutcome()
     }
 
     func configureMapSync(

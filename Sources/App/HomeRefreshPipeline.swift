@@ -161,6 +161,7 @@ final class HomeRefreshPipeline {
     private(set) var outlookSnapshot: HomeOutlookSnapshot
     private(set) var outlookRefreshStatus: ConvectiveOutlookRefreshStatus
     private(set) var hasAcceptedEmptyOutlookSnapshot = false
+    private(set) var acceptedDay1: HomeVisibleRevision.Day1.Accepted?
     var resolutionState: SummaryResolutionState {
         let currentKey = environment?.locationSession.currentContext?.refreshKey
         var state = SummaryResolutionState()
@@ -177,6 +178,8 @@ final class HomeRefreshPipeline {
                 if lane == .hotAlerts { state.activeSections.insert(.alerts) }
             case .fireProducts(let refreshKey):
                 if refreshKey == nil || refreshKey == currentKey { state.isFireProductResolving = true }
+            case .day1Products:
+                state.isDay1ProductResolving = true
             case .outlook(let refreshKey):
                 if refreshKey == nil || refreshKey == currentKey { state.resolvingSections.insert(.outlook) }
             }
@@ -1024,6 +1027,10 @@ final class HomeRefreshPipeline {
     }
 
     private func applyCore(_ core: HomeIngestionCorePublication) {
+        if let accepted = core.acceptedDay1,
+           environment?.locationSession.currentContext?.snapshot.hasSameObservation(as: accepted.observation) == true {
+            acceptedDay1 = accepted
+        }
         let locationChanged = core.hasAcceptedCoreSnapshot && core.locationSnapshot != nil
             && lastResolvedLocationScopedRefreshKey != nil
             && core.refreshKey != lastResolvedLocationScopedRefreshKey
