@@ -401,6 +401,8 @@ private extension SkyAwareApp {
 #if DEBUG
         if isUITestStaticHome && ProcessInfo.processInfo.environment["UI_TESTS_WINTER_IMPACTS_DETAIL"] == "1" {
             WinterImpactsDetailFixture()
+        } else if isUITestStaticHome && ProcessInfo.processInfo.environment["UI_TESTS_STORM_SETUP_TRANSITION"] == "1" {
+            StormSetupTransitionFixture()
         } else if isUITestStaticHome && ProcessInfo.processInfo.environment["UI_TESTS_TODAY_MOTION"] == "1" {
             TodayMotionFixture(
                 initialAlerts: Array(Self.makeUITestSeedWatches(includesWarningDetails: false).prefix(1)),
@@ -796,6 +798,53 @@ private extension SkyAwareApp {
         }
     }
 }
+
+#if DEBUG
+private struct StormSetupTransitionFixture: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hasGuidance = false
+    @State private var isRefreshing = true
+
+    var body: some View {
+        let fixture = UITestStormSetupFixture.supportive
+        NavigationStack {
+            ScrollView {
+                SummaryView(
+                    snap: fixture.context.snapshot,
+                    stormSetup: hasGuidance ? fixture.stormSetup : nil,
+                    stormSetupPreferences: .init(stormSetupEnabled: true),
+                    stormRisk: fixture.stormRisk,
+                    todayContentState: .current,
+                    localAlertsDisplayState: .current(content: .empty, source: .live),
+                    readinessState: .ready,
+                    resolutionState: .init(),
+                    isStormSetupRefreshInFlight: isRefreshing,
+                    showsOfflineToken: false,
+                    onOpenMapLayer: { _ in },
+                    onOpenAlerts: {},
+                    onOpenOutlooks: {}
+                )
+            }
+            .accessibilityIdentifier("summary-scroll")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(hasGuidance ? "Finish refresh" : "Accept guidance") {
+                        if hasGuidance {
+                            isRefreshing = false
+                        } else {
+                            hasGuidance = true
+                        }
+                    }
+                    .accessibilityIdentifier("storm-setup-fixture-advance")
+                    .accessibilityValue(reduceMotion ? "Reduce Motion on" : "Reduce Motion off")
+                }
+            }
+            .appBackground()
+        }
+    }
+}
+#endif
 
 private struct UITestStormSetupFixture {
     let context: LocationContext

@@ -15,7 +15,9 @@ struct StormSetupSummaryCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            header
+            StormSetupSummaryHeader(isActive: isRefreshing, showsDisclosure: true) {
+                showsRefreshActivity = $0
+            }
             Text(presentation.overallTitle)
                 .font(.headline.weight(.semibold))
                 .foregroundStyle(.primary)
@@ -55,7 +57,20 @@ struct StormSetupSummaryCard: View {
         .accessibilityHint(presentation.accessibilityHint)
     }
 
-    private var header: some View {
+    static func summaryCopyLines(for presentation: StormSetupSummaryPresentation) -> [String] {
+        [
+            presentation.overallTitle,
+            presentation.summaryProse ?? "Guidance summary unavailable."
+        ]
+    }
+}
+
+struct StormSetupSummaryHeader: View {
+    let isActive: Bool
+    var showsDisclosure = false
+    let onActivityVisibilityChange: (Bool) -> Void
+
+    var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "cloud.bolt.fill")
                 .foregroundStyle(.secondary)
@@ -63,22 +78,19 @@ struct StormSetupSummaryCard: View {
             Text("Storm Setup")
                 .todaySectionLabel()
                 .fixedSize(horizontal: false, vertical: true)
-            TodayActivityDot(isActive: isRefreshing, accessibilityLabel: "Refreshing Storm Setup") {
-                showsRefreshActivity = $0
+            TodayActivityDot(
+                isActive: isActive,
+                accessibilityLabel: "Refreshing Storm Setup",
+                onVisibilityChange: onActivityVisibilityChange
+            )
+            if showsDisclosure {
+                Spacer(minLength: 20)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
-            Spacer(minLength: 20)
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
-                .accessibilityHidden(true)
         }
-    }
-
-    static func summaryCopyLines(for presentation: StormSetupSummaryPresentation) -> [String] {
-        [
-            presentation.overallTitle,
-            presentation.summaryProse ?? "Guidance summary unavailable."
-        ]
     }
 }
 

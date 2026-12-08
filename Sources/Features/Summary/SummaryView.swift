@@ -462,6 +462,7 @@ struct SummaryView: View {
                 case .status(let state):
                     if let presentation = state.statusPresentation {
                         StormSetupSummaryStatusCard(presentation: presentation)
+                            .padding(.vertical, 8)
                     }
 
                 case .visible(let presentation):
