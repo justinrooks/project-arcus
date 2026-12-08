@@ -158,23 +158,32 @@ struct LocationProviderTests {
         }
     }
 
+    private struct FirstAttemptSignal: Sendable {
+        private let event = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingOldest(1))
+
+        func record() { event.continuation.yield(()) }
+        func finish() { event.continuation.finish() }
+
+        func wait() async -> Bool {
+            var iterator = event.stream.makeAsyncIterator()
+            return await iterator.next() != nil
+        }
+    }
+
+    // These assertions exercise quota, cancellation, or recovery, not the passage of time.
+    private func quotaBudget(_ quota: Int) -> PendingLocationUploadDrainBudget {
+        .init(uploadQuota: quota, deadline: .now + .seconds(3600))
+    }
+
     private actor BackoffCancellingUploader: LocationSnapshotUploading {
         private var payloads: [LocationSnapshotPushPayload] = []
-        private var firstAttemptContinuation: CheckedContinuation<Void, Never>?
+        let firstAttempt = FirstAttemptSignal()
 
         func upload(_ payload: LocationSnapshotPushPayload) async throws {
             payloads.append(payload)
             if payloads.count == 1 {
-                firstAttemptContinuation?.resume()
-                firstAttemptContinuation = nil
+                firstAttempt.record()
                 throw LocationPushError.invalidResponseStatus(503)
-            }
-        }
-
-        func waitForFirstAttempt() async {
-            if payloads.isEmpty == false { return }
-            await withCheckedContinuation { continuation in
-                firstAttemptContinuation = continuation
             }
         }
 
@@ -248,26 +257,18 @@ struct LocationProviderTests {
     private actor GateablePreferenceUploader: DevicePreferenceSyncUploading {
         private var payloads: [DevicePreferenceSyncPayload] = []
         private var isBlocked = true
-        private var firstAttemptContinuation: CheckedContinuation<Void, Never>?
+        let firstAttempt = FirstAttemptSignal()
         private var unblockContinuation: CheckedContinuation<Void, Never>?
 
         func upload(_ payload: DevicePreferenceSyncPayload) async throws {
             payloads.append(payload)
             if payloads.count == 1 {
-                firstAttemptContinuation?.resume()
-                firstAttemptContinuation = nil
+                firstAttempt.record()
             }
             while isBlocked {
                 await withCheckedContinuation { continuation in
                     unblockContinuation = continuation
                 }
-            }
-        }
-
-        func waitForFirstAttempt() async {
-            if payloads.isEmpty == false { return }
-            await withCheckedContinuation { continuation in
-                firstAttemptContinuation = continuation
             }
         }
 
@@ -926,7 +927,7 @@ struct LocationProviderTests {
         await boundary.pauseNextConsent(throwOnRelease: false)
         let interrupted = Task {
             await LocationSnapshotPusher.$executionIsEligible.withValue({ eligible.withLock { $0 } }) {
-                await pusher.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(5)))
+                await pusher.drainPendingUploads(using: quotaBudget(1))
             }
         }
         defer { interrupted.cancel(); Task { await boundary.releaseFailure() } }
@@ -939,7 +940,7 @@ struct LocationProviderTests {
         await boundary.releaseFailure()
         #expect(await interrupted.value == .remaining)
         #expect(await uploader.uploadedPayloads().isEmpty)
-        let outcome = await pusher.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(5)))
+        let outcome = await pusher.drainPendingUploads(using: quotaBudget(1))
         #expect(outcome == .drained)
         let payloads = await uploader.uploadedPayloads()
         #expect(payloads.count == 1)
@@ -1008,7 +1009,7 @@ struct LocationProviderTests {
 
         #expect(await boundary.loadPendingRequests().isEmpty)
         #expect(await uploader.uploadedPayloads().isEmpty)
-        let result = await pusher.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now + .seconds(5)))
+        let result = await pusher.drainPendingUploads(using: quotaBudget(1))
         #expect(result == .drained)
         let payloads = await uploader.uploadedPayloads()
         #expect(payloads.map(\.capturedAt) == [b.snapshot.timestamp])
@@ -1450,7 +1451,7 @@ struct LocationProviderTests {
             locationUploadEnabledProvider: { false }, authorizationStatusProvider: { .authorizedAlways },
             accuracyAuthorizationProvider: { .fullAccuracy }, retryDelaysSeconds: [0], queueStore: queue)
         await http.failOnce()
-        let budget = PendingLocationUploadDrainBudget(uploadQuota: 4, deadline: .now.advanced(by: .seconds(10)))
+        let budget = quotaBudget(4)
         #expect(await pusher.drainPendingUploads(using: budget) == .remaining)
         #expect(restored.hasPendingPreferenceIntent)
         #expect(await queue.loadPendingRequests().count == 1)
@@ -1498,7 +1499,7 @@ struct LocationProviderTests {
             accuracyAuthorizationProvider: { .fullAccuracy }, retryDelaysSeconds: [0], queueStore: queue)
 
         await http.failOnce()
-        let budget = PendingLocationUploadDrainBudget(uploadQuota: 1, deadline: .now + .seconds(10))
+        let budget = quotaBudget(1)
         let grant = BackgroundRefreshExecutionContext(budget: .standard(start: .now))
         await BackgroundRefreshExecutionContext.$current.withValue(grant) {
             #expect(await pusher.drainPendingUploads(using: budget) == .remaining)
@@ -2377,8 +2378,11 @@ struct LocationProviderTests {
                 source: .settingsPreference, requestReason: .preferenceChanged,
                 forceUpload: true, detail: "meso-notification"
             )
+            uploader.firstAttempt.finish()
         }
-        await uploader.waitForFirstAttempt()
+        let started = await uploader.firstAttempt.wait()
+        if !started { await uploader.unblock() }
+        try #require(started)
         state.set("false")
         await pusher.enqueuePreferenceSync(
             source: .settingsPreference, requestReason: .preferenceChanged,
@@ -2790,8 +2794,9 @@ struct LocationProviderTests {
         #expect(await preferences.uploadedPayloads().map(\.isSubscribed) == [false, false, true])
     }
 
-    @Test("changed replay consent cannot coalesce away a newer opt-out", arguments: [false, true])
-    func consentReplay_preservesFollowup(bounded: Bool) async throws {
+    @Test("changed replay consent cannot coalesce away a newer opt-out",
+          arguments: ["unbounded", "bounded", "expired"])
+    func consentReplay_preservesFollowup(mode: String) async throws {
         let subscribed = BoolBox(true)
         let preferences = GateablePreferenceUploader()
         let request = PersistedLocationUploadRequest(
@@ -2806,19 +2811,31 @@ struct LocationProviderTests {
             subscriptionStatusProvider: { subscribed.value() }, locationUploadEnabledProvider: { true },
             authorizationStatusProvider: { .authorizedAlways }, accuracyAuthorizationProvider: { .fullAccuracy }, retryDelaysSeconds: [0], queueStore: store
         )
-        let drain = Task {
-            if bounded {
-                _ = await pusher.drainPendingUploads(using: .init(uploadQuota: 1, deadline: .now.advanced(by: .seconds(5))))
-            } else {
+        let drain = Task { () -> PendingLocationUploadDrainOutcome? in
+            defer { preferences.firstAttempt.finish() }
+            if mode == "unbounded" {
                 await pusher.drainPendingUploads()
+                return nil
             }
+            let budget = mode == "expired" ? .init(uploadQuota: 1, deadline: .now) : quotaBudget(1)
+            return await pusher.drainPendingUploads(using: budget)
         }
-        await preferences.waitForFirstAttempt()
+        let started = await preferences.firstAttempt.wait()
+        if mode == "expired" {
+            await preferences.unblock()
+            #expect(!started)
+            #expect(await drain.value == .remaining)
+            #expect(await preferences.uploadedPayloads().isEmpty)
+            #expect(await store.current() == [request])
+            return
+        }
+        if !started { await preferences.unblock() }
+        try #require(started, "Replay completed before its first preference upload")
         subscribed.set(false)
         await pusher.enqueuePreferenceSync(source: .settingsPreference, requestReason: .preferenceChanged,
                                            forceUpload: true, detail: "opt-out", isSubscribedOverride: false)
         await preferences.unblock()
-        await drain.value
+        _ = await drain.value
         #expect(await store.waitForEmpty())
         #expect(await preferences.uploadedPayloads().map(\.isSubscribed) == [true, false])
     }
@@ -3215,14 +3232,16 @@ struct LocationProviderTests {
             apnsTokenProvider: { "apns-token-123" },
             installationIdProvider: { "install-abc-123" },
             authorizationStatusProvider: { .authorizedAlways }, accuracyAuthorizationProvider: { .fullAccuracy },
-            retryDelaysSeconds: [0, 1],
+            retryDelaysSeconds: [0, 30],
             queueStore: store
         )
 
         let enqueueTask = Task {
+            defer { uploader.firstAttempt.finish() }
             await pusher.enqueue(makeContext(), source: .manualRefresh, reason: .locationResolved)
         }
-        await uploader.waitForFirstAttempt()
+        defer { enqueueTask.cancel() }
+        try #require(await uploader.firstAttempt.wait())
         enqueueTask.cancel()
         await enqueueTask.value
 
@@ -3277,7 +3296,7 @@ struct LocationProviderTests {
         )
 
         let outcome = await pusher.drainPendingUploads(
-            using: .init(uploadQuota: 1, deadline: .now.advanced(by: .seconds(10)))
+            using: quotaBudget(1)
         )
 
         #expect(outcome == .drained)
@@ -3309,7 +3328,7 @@ struct LocationProviderTests {
         )
 
         let firstOutcome = await pusher.drainPendingUploads(
-            using: .init(uploadQuota: 2, deadline: .now.advanced(by: .seconds(10)))
+            using: quotaBudget(2)
         )
 
         #expect(firstOutcome == .remaining)
@@ -3317,7 +3336,7 @@ struct LocationProviderTests {
         #expect(await store.current() == [third])
 
         let secondOutcome = await pusher.drainPendingUploads(
-            using: .init(uploadQuota: 1, deadline: .now.advanced(by: .seconds(10)))
+            using: quotaBudget(1)
         )
 
         #expect(secondOutcome == .drained)
@@ -3432,7 +3451,7 @@ struct LocationProviderTests {
     }
 
     @Test("bounded drain cancellation preserves current and unattempted pending work")
-    func snapshotPusher_boundedDrainCancellationPreservesPendingRequests() async {
+    func snapshotPusher_boundedDrainCancellationPreservesPendingRequests() async throws {
         let uploader = BackoffCancellingUploader()
         let first = persistedUploadRequest(requestedAt: Date(timeIntervalSince1970: 10_000))
         let second = persistedUploadRequest(
@@ -3446,16 +3465,16 @@ struct LocationProviderTests {
             apnsTokenProvider: { "apns-token-123" },
             installationIdProvider: { "install-abc-123" },
             authorizationStatusProvider: { .authorizedAlways }, accuracyAuthorizationProvider: { .fullAccuracy },
-            retryDelaysSeconds: [0, 5],
+            retryDelaysSeconds: [0, 30],
             queueStore: store
         )
 
         let drainTask = Task {
-            await pusher.drainPendingUploads(
-                using: .init(uploadQuota: 2, deadline: .now.advanced(by: .seconds(10)))
-            )
+            defer { uploader.firstAttempt.finish() }
+            return await pusher.drainPendingUploads(using: quotaBudget(2))
         }
-        await uploader.waitForFirstAttempt()
+        defer { drainTask.cancel() }
+        try #require(await uploader.firstAttempt.wait(), "Drain completed before its first location upload")
         drainTask.cancel()
         let outcome = await drainTask.value
 
@@ -3966,8 +3985,11 @@ struct LocationProviderTests {
                 forceUpload: true,
                 detail: "notification"
             )
+            uploader.firstAttempt.finish()
         }
-        await uploader.waitForFirstAttempt()
+        let started = await uploader.firstAttempt.wait()
+        if !started { await uploader.unblock() }
+        try #require(started)
         await pusher.enqueuePreferenceSync(
             source: .settingsPreference,
             requestReason: .preferenceChanged,
@@ -4503,9 +4525,9 @@ private func waitUntilLocationSnapshot(
 }
 
 extension LocationProviderTests {
-    @Test("nonaccepted v3 presence clears pending work without successful-transfer deduplication",
-          arguments: ["accepted", "ignored", "stale"])
-    func v3PresenceAcknowledgment(status: String) async throws {
+    @Test("only accepted V3/V4 presence establishes exact-capture and complete cadence baselines",
+          arguments: ["accepted", "ignored", "stale"], [false, true])
+    func presenceAcknowledgment(status: String, v4: Bool) async throws {
         let http = ConsentHTTP()
         await http.presenceResponse(status)
         let consent = isolatedConsentStore()
@@ -4513,19 +4535,23 @@ extension LocationProviderTests {
         let base = URL(string: "https://arcus.example.com")!
         let pending = InMemoryUploadQueueStore()
         let pusher = LocationSnapshotPusher(
-            locationUploader: HTTPLocationSnapshotUploader(baseURL: base, http: http, enrollment: enrollment, consent: consent),
+            locationUploader: HTTPLocationSnapshotUploader(baseURL: base, http: http, enrollment: enrollment,
+                consent: consent, protocolVersion: v4 ? .geographyInvalidatingV4 : .legacyV3),
             preferenceUploader: HTTPDevicePreferenceSyncUploader(baseURL: base, http: http, enrollment: enrollment, consent: consent),
             apnsTokenProvider: { "" }, installationIdProvider: { "f0465f55-f0a2-48a0-aac0-6a5c48a95891" },
             subscriptionStatusProvider: { true }, mesoNotificationEnabledProvider: { true },
             locationUploadEnabledProvider: { true }, authorizationStatusProvider: { .authorizedWhenInUse }, accuracyAuthorizationProvider: { .fullAccuracy },
             retryDelaysSeconds: [0], dedupeWindowSeconds: 60, queueStore: pending
         )
-        let context = makeContext()
+        let capturedAt = Date.now.addingTimeInterval(-10)
+        let context = makeContext(timestamp: capturedAt)
         await pusher.enqueue(context, source: .manualRefresh, reason: .locationResolved)
         #expect(await pending.current().isEmpty)
         await pusher.enqueue(context, source: .manualRefresh, reason: .locationResolved)
-        let presence = await http.recorded().filter { $0.path == "/v3/devices/location-snapshots" }
-        #expect(presence.count == (status == "accepted" ? 1 : 2))
+        #expect(await pending.current().isEmpty)
+        await pusher.enqueue(makeContext(timestamp: capturedAt + 1), source: .manualRefresh, reason: .locationResolved)
+        let presence = await http.recorded().filter { $0.path == (v4 ? "/v4" : "/v3") + "/devices/location-snapshots" }
+        #expect(presence.count == (status == "accepted" ? 1 : 3))
         #expect(await pending.current().isEmpty)
     }
 }

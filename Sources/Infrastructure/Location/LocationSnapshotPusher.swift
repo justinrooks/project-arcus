@@ -145,6 +145,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     nonisolated private static let serverNotificationEnabledKey = "serverNotificationEnabled"
     nonisolated private static let locationUploadEnabledKey = "sendL8ntoSignal"
     nonisolated private static let pendingRequestsKey = "pendingLocationUploadRequests"
+    private static let unchangedCompleteRenewalAge: TimeInterval = 60 * 60
 
     private let locationUploader: any LocationSnapshotUploading
     private let preferenceUploader: any DevicePreferenceSyncUploading
@@ -176,7 +177,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     private var lastObservedEvidenceCutoff: Date?
     private var lastUploadBySemanticKey: [DeduplicationKey: (uploadedAt: Date, capturedAt: Date?)] = [:]
     // Unknown after restart: conservatively deliver first current evidence and recover the durable outbox.
-    private var latestCompleteAcknowledgment: [String: (key: DeduplicationKey, at: Date, capturedAt: Date)] = [:]
+    private var latestCompleteAcknowledgment: [String: (key: DeduplicationKey, acknowledgedAt: Date, capturedAt: Date)] = [:]
     private var pendingByCoalescingKey: [PendingCoalescingKey: PersistedLocationUploadRequest] = [:]
     private var queuedOrActiveCoalescingKeys: Set<PendingCoalescingKey> = []
     private var activeRequests: [PendingCoalescingKey: PersistedLocationUploadRequest] = [:]
@@ -426,7 +427,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         let locationKey = PendingCoalescingKey.location(installationId: installationId)
         if pendingByCoalescingKey[locationKey] == nil, activeRequests[locationKey] == nil,
            suppressUnchangedComplete(dedupeKey, capturedAt: context.capturedAt, now: now) {
-            // Advance chronology without claiming a new acknowledgment or extending cadence.
+            // Advance local chronology without replacing the acknowledged capture.
             if newestContextByCoalescingKey[locationKey].map({ canReplace($0, with: context) }) ?? true {
                 newestContextByCoalescingKey[locationKey] = context
             }
@@ -899,10 +900,11 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     }
 
     private func suppressUnchangedComplete(_ key: DeduplicationKey, capturedAt: Date, now: Date) -> Bool {
-        guard isComplete(key), let last = latestCompleteAcknowledgment[key.installationId],
+        guard let last = latestCompleteAcknowledgment[key.installationId],
               last.key == key, capturedAt > last.capturedAt else { return false }
-        let elapsed = now.timeIntervalSince(last.at)
-        return elapsed >= 0 && elapsed < 300
+        let age = now.timeIntervalSince(last.capturedAt)
+        // A time before the acknowledged capture does not establish cadence.
+        return age >= 0 && age < Self.unchangedCompleteRenewalAge
     }
 
     private func shouldDedupeRequest(for key: DeduplicationKey, now: Date, capturedAt: Date? = nil) -> Bool {
@@ -1210,16 +1212,27 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         let token = apnsTokenProvider().trimmingCharacters(in: .whitespacesAndNewlines)
         let subscribed = currentSubscription()
         recordPreparedKey(request, token: token, subscribed: subscribed, authorization: authorization)
+        let now = nowProvider()
         if let key = preparedKeys[coalescingKey(for: request)] {
-            if let last = latestCompleteAcknowledgment[request.installationId],
-               request.requestedAt > last.at,
-               suppressUnchangedComplete(key, capturedAt: context.capturedAt, now: nowProvider()) {
+            let previous = latestCompleteAcknowledgment[request.installationId]
+            // A renewal that was due at admission must not become redundant on clock rollback.
+            let reachedRenewalAge = previous.map {
+                max(request.requestedAt, now).timeIntervalSince($0.capturedAt) >= Self.unchangedCompleteRenewalAge
+            } ?? false
+            // Also protect work retained before the current ACK.
+            if let previous, request.requestedAt > previous.acknowledgedAt, !reachedRenewalAge,
+               suppressUnchangedComplete(key, capturedAt: context.capturedAt, now: now) {
                 logger.debug("Presence stage=suppressed reason=unchanged_signature_cadence")
                 throw TransferSuppressed.obsolete
             }
-            let previous = latestCompleteAcknowledgment[request.installationId]
-            let reason = previous == nil ? "retry_recovery" :
-                (previous?.key == key ? "scheduled_freshness" : "geography_change")
+            let reason: String
+            if let previous, previous.key.operation != key.operation {
+                reason = "geography_change"
+            } else if let previous, previous.key == key, context.capturedAt > previous.capturedAt, reachedRenewalAge {
+                reason = "scheduled_freshness"
+            } else {
+                reason = "retry_recovery"
+            }
             logger.debug("Presence stage=eligible reason=\(reason, privacy: .public)")
             // A prepared request can reach Signal even when its acknowledgment is lost.
             // Never use prior complete geography to suppress a subsequent completion.
@@ -1227,7 +1240,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         }
         return makeLocationPayload(
             from: request, apnsToken: token, isSubscribed: subscribed,
-            authorizationState: Self.authorizationName(for: authorization), now: nowProvider(),
+            authorizationState: Self.authorizationName(for: authorization), now: now,
             osVersion: osVersion, legacy: legacy
         )
     }
