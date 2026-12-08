@@ -95,7 +95,11 @@ final class LocationPresenceEnrichment {
         pending = nil
         retained = nil
         retaining = nil
-        cache.completePresenceEnrichment()
+        if invalidatingPrecision {
+            cache.invalidate()
+        } else {
+            cache.completePresenceEnrichment(matching: nil)
+        }
         uploader.invalidateLocationEvidence(at: date)
     }
 
@@ -152,7 +156,7 @@ final class LocationPresenceEnrichment {
                    eligibleForDelivery: Bool, maximumAge: TimeInterval,
                    isEligible: @escaping @MainActor @Sendable () -> Bool) async -> Bool {
         guard isEligible() else { return false }
-        if cache.requiresPresenceEnrichment, let context = cache.load(),
+        if let context = cache.loadPendingEnrichment(),
            snapshot.map({ $0.hasSameObservation(as: context.snapshot) }) ?? true,
            (0...maximumAge).contains(Date.now.timeIntervalSince(context.snapshot.timestamp)) {
             return await retain(context, source: source, reason: .locationResolved,
@@ -204,6 +208,7 @@ final class LocationPresenceEnrichment {
     }
 
     func recordWeatherContext(_ context: LocationContext, needsPresenceEnrichment: Bool) {
+        guard isCurrent(context.snapshot), allowsLocalEvidence(context.snapshot) else { return }
         if needsPresenceEnrichment, allowsPresence(context.snapshot), !matchesEnrichment(context, retained) {
             cache.saveForPresenceEnrichment(context)
         } else {
@@ -244,9 +249,7 @@ final class LocationPresenceEnrichment {
         guard didRetain, retaining?.id == id, expectedRevision == revision,
               allowsPresence(snapshot), isCurrent(snapshot) else { return false }
         retained = context
-        if cache.load()?.snapshot.hasSameObservation(as: snapshot) == true {
-            cache.completePresenceEnrichment()
-        }
+        cache.completePresenceEnrichment(matching: context)
         return true
     }
 

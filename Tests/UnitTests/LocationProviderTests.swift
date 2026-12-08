@@ -1464,6 +1464,124 @@ struct LocationProviderTests {
         #expect(payload.consent.locationSharingEnabled == false && payload.apnsDeviceToken == nil)
     }
 
+    @Test("durable revocation can send with an unreadable outbox, without sending or replacing location intent")
+    func preferenceRecoveryWhileOutboxUnreadable() async throws {
+        let suite = "unreadable-outbox-consent-\(UUID())"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "pending.json")
+        let queue = FileLocationUploadQueueStore(fileURL: file, legacySuite: suite, legacyKey: "pending")
+        let id = "f0465f55-f0a2-48a0-aac0-6a5c48a95891"
+        let location = makeContext(timestamp: Date(timeIntervalSince1970: 11))
+        try await queue.savePendingRequests([.init(source: .manualRefresh, reason: .locationResolved,
+            forceUpload: false, installationId: id, requestedAt: location.snapshot.timestamp, isSubscribed: true,
+            authorizationState: "always", apnsToken: "previous-token",
+            operation: .locationSnapshot(context: PersistedLocationContext(location)))])
+        let before = try Data(contentsOf: file)
+        let unreadable = Data("{".utf8)
+        try unreadable.write(to: file, options: .atomic)
+
+        let consent = InstallationConsentStore(suiteName: suite, settings: {
+            .init(isSubscribed: true, mesoNotificationsEnabled: true,
+                  locationSharingEnabled: false, locationAuthorization: .always)
+        }, markerExists: { false }, createMarker: {}, accuracy: { .fullAccuracy })
+        try consent.invalidateLocationEvidence(at: Date(timeIntervalSince1970: 20))
+        let http = ConsentHTTP()
+        let locations = MockSnapshotUploader()
+        let pusher = LocationSnapshotPusher(locationUploader: locations,
+            preferenceUploader: HTTPDevicePreferenceSyncUploader(baseURL: URL(string: "https://arcus.example.com")!,
+                http: http, enrollment: enrolledTestCoordinator(), consent: consent),
+            apnsTokenProvider: { "" }, installationIdProvider: { id },
+            // Even a lagging enabled setting may not override the persisted consent cutoff.
+            locationUploadEnabledProvider: { true }, authorizationStatusProvider: { .authorizedAlways },
+            accuracyAuthorizationProvider: { .fullAccuracy }, retryDelaysSeconds: [0], queueStore: queue)
+
+        await http.failOnce()
+        let budget = PendingLocationUploadDrainBudget(uploadQuota: 1, deadline: .now + .seconds(10))
+        let grant = BackgroundRefreshExecutionContext(budget: .standard(start: .now))
+        await BackgroundRefreshExecutionContext.$current.withValue(grant) {
+            #expect(await pusher.drainPendingUploads(using: budget) == .remaining)
+            #expect(await pusher.drainPendingUploads(using: budget) == .remaining)
+        }
+        #expect(await http.recorded().count == 1)
+        #expect(consent.hasPendingPreferenceIntent)
+        await pusher.enqueuePreferenceSync(source: .settingsPreference, requestReason: .preferenceChanged,
+                                           forceUpload: true, detail: "test-revocation")
+        #expect(!consent.hasPendingPreferenceIntent)
+        #expect(try Data(contentsOf: file) == unreadable)
+        #expect(await locations.uploadedPayloads().isEmpty)
+
+        try before.write(to: file, options: .atomic)
+        #expect(await pusher.drainPendingUploads(using: budget) == .drained)
+        #expect(await locations.uploadedPayloads().isEmpty)
+        let requests = await http.recorded()
+        #expect(requests.count == 2 && requests.allSatisfy { $0.path == "/v3/devices/preferences" })
+        let payload = try JSONDecoder().decode(DevicePreferencesV3Payload.self, from: #require(requests.last?.body))
+        #expect(payload.consent.locationSharingEnabled == false && payload.apnsDeviceToken == nil)
+    }
+
+    @Test("an explicit notification opt-out retains a new consent intent when the outbox cannot read or write",
+          arguments: [false, true])
+    func explicitPreferenceChangeRetainsRecoveryIntent(failsOnWrite: Bool) async throws {
+        let suite = "outbox-meso-optout-\(UUID())"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "pending.json")
+        let id = "f0465f55-f0a2-48a0-aac0-6a5c48a95891"
+        let mesoEnabled = Mutex(true)
+        let consent = InstallationConsentStore(suiteName: suite, settings: {
+            .init(isSubscribed: true, mesoNotificationsEnabled: mesoEnabled.withLock { $0 },
+                  locationSharingEnabled: false, locationAuthorization: .always)
+        }, markerExists: { false }, createMarker: {}, accuracy: { .fullAccuracy })
+        let http = ConsentHTTP()
+        let locations = MockSnapshotUploader()
+        func makePusher() -> LocationSnapshotPusher {
+            LocationSnapshotPusher(locationUploader: locations,
+                preferenceUploader: HTTPDevicePreferenceSyncUploader(baseURL: URL(string: "https://arcus.example.com")!,
+                    http: http, enrollment: enrolledTestCoordinator(), consent: consent),
+                apnsTokenProvider: { "" }, installationIdProvider: { id },
+                mesoNotificationEnabledProvider: { mesoEnabled.withLock { $0 } },
+                authorizationStatusProvider: { .authorizedAlways }, accuracyAuthorizationProvider: { .fullAccuracy },
+                retryDelaysSeconds: [0], queueStore: FileLocationUploadQueueStore(fileURL: file, legacySuite: suite, legacyKey: "queue"))
+        }
+        let healthy = makePusher()
+        await healthy.drainPendingUploads()
+        #expect(!consent.hasPendingPreferenceIntent)
+        #expect(await http.recorded().count == 1)
+
+        let unreadable = Data("{".utf8)
+        if failsOnWrite {
+            // The pusher already opened the queue, but neither this write nor a later retry can commit.
+            try FileManager.default.removeItem(at: file)
+            try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        } else {
+            try unreadable.write(to: file, options: .atomic)
+        }
+        mesoEnabled.withLock { $0 = false }
+        await http.failOnce()
+        let pusher = failsOnWrite ? healthy : makePusher()
+        await pusher.enqueuePreferenceSync(source: .settingsPreference, requestReason: .preferenceChanged,
+                                           forceUpload: true, detail: "meso-notification")
+        #expect(consent.hasPendingPreferenceIntent)
+        #expect(await http.recorded().count == 2)
+        await pusher.drainPendingUploads()
+        #expect(!consent.hasPendingPreferenceIntent)
+        if failsOnWrite {
+            #expect(try file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true)
+        } else {
+            #expect(try Data(contentsOf: file) == unreadable)
+        }
+        #expect(await locations.uploadedPayloads().isEmpty)
+        let requests = await http.recorded()
+        #expect(requests.count == 3 && requests.allSatisfy { $0.path == "/v3/devices/preferences" })
+        let first = try JSONDecoder().decode(DevicePreferencesV3Payload.self, from: #require(requests.first?.body))
+        let latest = try JSONDecoder().decode(DevicePreferencesV3Payload.self, from: #require(requests.last?.body))
+        #expect(first.consent.mesoNotificationsEnabled && !latest.consent.mesoNotificationsEnabled)
+        #expect(latest.consentRevision > first.consentRevision)
+    }
+
     @Test("preference recovery retries failed queue persistence without relaunch")
     func preferenceRecoveryRetriesQueuePersistence() async throws {
         let suite = "preference-save-retry-\(UUID())"
@@ -1481,15 +1599,16 @@ struct LocationProviderTests {
             installationIdProvider: { id }, locationUploadEnabledProvider: { false },
             authorizationStatusProvider: { .denied }, accuracyAuthorizationProvider: { .fullAccuracy },
             retryDelaysSeconds: [0], queueStore: queue)
+        await http.failOnce()
         let first = Task { await pusher.drainPendingUploads() }
         while await !queue.hasStarted() { await Task.yield() }
         await queue.release()
         await first.value
         #expect(consent.hasPendingPreferenceIntent)
-        #expect(await http.recorded().isEmpty)
+        #expect(await http.recorded().map(\.path) == ["/v3/devices/preferences"])
         await pusher.drainPendingUploads()
         #expect(consent.hasPendingPreferenceIntent == false)
-        #expect(await http.recorded().map(\.path) == ["/v3/devices/preferences"])
+        #expect(await http.recorded().map(\.path) == Array(repeating: "/v3/devices/preferences", count: 2))
         #expect(await queue.loadPendingRequests().isEmpty)
     }
 

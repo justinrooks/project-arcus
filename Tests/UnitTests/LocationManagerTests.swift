@@ -1168,7 +1168,7 @@ struct LocationSessionTests {
             self.onHold = onHold
         }
         func recover() { fails = false }
-        func loadPendingRequests() async -> [PersistedLocationUploadRequest] { await backing.loadPendingRequests() }
+        func loadPendingRequests() async throws -> [PersistedLocationUploadRequest] { try await backing.loadPendingRequests() }
         func savePendingRequests(_ requests: [PersistedLocationUploadRequest]) async throws {
             if fails { throw URLError(.cannotWriteToFile) }
             if hold {
@@ -1340,7 +1340,8 @@ struct LocationSessionTests {
         if storageFails {
             #expect(await movement.value.retention == .failed)
             #expect(await queueStore.loadPendingRequests().isEmpty)
-            #expect(await http.recorded().isEmpty)
+            // Failed location retention must not block independently retained consent.
+            #expect(await http.recorded().map(\.path) == ["/v3/devices/preferences"])
             await recoveringStore.recover()
             manager.updateMode(for: .inactive)
             manager.updateMode(for: .active)
@@ -2690,6 +2691,7 @@ struct LocationSessionTests {
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let cache = DurableLocationContextCache(suiteName: suiteName)
         let context = durableContext(timestamp: timestamp)
+        LocationSnapshotCache(suiteName: suiteName).save(context.snapshot)
         cache.save(context)
         if variant.hasPrefix("named") {
             var accepted = context.snapshot
@@ -2776,12 +2778,17 @@ struct LocationSessionTests {
         private var captures: [Date] = []
         private var payloads: [LocationSnapshotPushPayload] = []
         private var losesAcknowledgment: Bool
+        private let observeUpload: @Sendable (LocationSnapshotPushPayload) throws -> Void
 
-        init(losesAcknowledgment: Bool) { self.losesAcknowledgment = losesAcknowledgment }
+        init(losesAcknowledgment: Bool, observeUpload: @escaping @Sendable (LocationSnapshotPushPayload) throws -> Void = { _ in }) {
+            self.losesAcknowledgment = losesAcknowledgment
+            self.observeUpload = observeUpload
+        }
 
         func upload(_ payload: LocationSnapshotPushPayload) async throws {
             captures.append(payload.capturedAt)
             payloads.append(payload)
+            try observeUpload(payload)
             if losesAcknowledgment { throw URLError(.networkConnectionLost) }
         }
 
@@ -2790,6 +2797,53 @@ struct LocationSessionTests {
         func loseAcknowledgment() { losesAcknowledgment = true }
         func recordedCaptures() -> [Date] { captures }
         func recordedPayloads() -> [LocationSnapshotPushPayload] { payloads }
+    }
+
+    @Test("an unreadable or unwritable file cannot dispatch, and recovery retains only newest evidence",
+          arguments: [false, true])
+    func protectedOutboxFailureRecoversNewest(failsOnWrite: Bool) async throws {
+        let now = Date.now
+        let older = durableContext(timestamp: now - 1)
+        let latest = durableContext(timestamp: now, county: "COC005")
+        let suite = "outbox-recovery-\(UUID())"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "pending.json")
+        let store = FileLocationUploadQueueStore(fileURL: file, legacySuite: suite, legacyKey: "queue")
+        let transport = ScheduledReuseTransport(losesAcknowledgment: false) { payload in
+            let disk = try JSONDecoder().decode([PersistedLocationUploadRequest].self, from: Data(contentsOf: file))
+            let retained = try #require(disk.first?.operation)
+            #expect(disk.count == 1 && payload.capturedAt == now)
+            #expect(retained == .locationSnapshot(context: PersistedLocationContext(latest)))
+        }
+        let pusher = LocationSnapshotPusher(locationUploader: transport, preferenceUploader: transport,
+            installationIdProvider: { "durable-outbox" }, locationUploadEnabledProvider: { true },
+            authorizationStatusProvider: { .authorizedAlways }, accuracyAuthorizationProvider: { .fullAccuracy },
+            retryDelaysSeconds: [0], queueStore: store)
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if failsOnWrite {
+            // First load succeeds; subsequent atomic replacement cannot write over a directory.
+            #expect(await pusher.hasRecoverableUploads() == false)
+            try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        } else {
+            try Data("{".utf8).write(to: file)
+        }
+        #expect(await pusher.enqueueEnrichment(older, source: .foregroundLocationChange, reason: .locationResolved) == false)
+        #expect(await pusher.enqueueEnrichment(latest, source: .foregroundLocationChange, reason: .locationResolved) == false)
+        #expect(await transport.recordedPayloads().isEmpty)
+        let budget = PendingLocationUploadDrainBudget(uploadQuota: 1, deadline: .now + .seconds(10))
+        #expect(await pusher.drainPendingUploads(using: budget) == .remaining)
+        #expect(await transport.recordedPayloads().isEmpty)
+
+        try FileManager.default.removeItem(at: file)
+        #expect(await pusher.drainPendingUploads(using: budget) == .drained)
+        let sent = await transport.recordedPayloads()
+        #expect(sent.map(\.capturedAt) == [now])
+        #expect(sent.map(\.county) == ["COC005"])
+        #expect(try await FileLocationUploadQueueStore(fileURL: file, legacySuite: suite, legacyKey: "queue")
+            .loadPendingRequests().isEmpty)
     }
 
     @MainActor
@@ -2999,6 +3053,7 @@ struct LocationSessionTests {
         let suite = "ugc-opt-out-\(UUID())"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let context = durableContext(timestamp: .now.addingTimeInterval(-1))
+        LocationSnapshotCache(suiteName: suite).save(context.snapshot)
         let resolver = ControlledResolver()
         let entered = AsyncStream<Void>.makeStream()
         let release = AsyncStream<Void>.makeStream()
@@ -3042,6 +3097,7 @@ struct LocationSessionTests {
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let cache = DurableLocationContextCache(suiteName: suite)
         let context = durableContext(timestamp: .now.addingTimeInterval(-1))
+        LocationSnapshotCache(suiteName: suite).save(context.snapshot)
         cache.saveForPresenceEnrichment(context)
         #expect(DurableLocationContextCache(suiteName: suite).requiresPresenceEnrichment)
         let transport = ScheduledReuseTransport(losesAcknowledgment: false)
@@ -3102,6 +3158,7 @@ struct LocationSessionTests {
         }
         let pending = await UserDefaultsLocationUploadQueueStore(suiteName: suite, key: "queue").loadPendingRequests()
         #expect(pending.count == 1)
+        LocationSnapshotCache(suiteName: suite).save(old.snapshot)
         DurableLocationContextCache(suiteName: suite).save(old)
         LocationSnapshotCache(suiteName: suite).save(snapshot)
         await transport.restoreConnectivity()
@@ -3119,7 +3176,7 @@ struct LocationSessionTests {
         }
         let restored = try #require(LocationSnapshotCache(suiteName: suite).load())
         #expect(restored.timestamp == snapshot.timestamp)
-        #expect(DurableLocationContextCache(suiteName: suite).load()?.snapshot.timestamp == old.snapshot.timestamp)
+        #expect(DurableLocationContextCache(suiteName: suite).load() == nil)
         let recovered = LocationContext(snapshot: restored, h3Cell: current.h3Cell, grid: current.grid)
         let resolver = StubResolver(context: recovered, error: nil)
         if ["admissionFailure", "nilSource", "foregroundPending"].contains(scenario) {
@@ -3199,6 +3256,7 @@ struct LocationSessionTests {
         clock.withLock { $0 = now }
         await transport.restoreConnectivity()
         let cache = DurableLocationContextCache(suiteName: suite)
+        LocationSnapshotCache(suiteName: suite).save(context.snapshot)
         cache.save(context)
         let session = LocationSession(
             locationClient: .init(snapshot: { context.snapshot }, updates: { AsyncStream { $0.finish() } }),
@@ -3230,6 +3288,7 @@ struct LocationSessionTests {
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let durableCache = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now })
         let cachedContext = durableContext(timestamp: now.addingTimeInterval(-2 * 60 * 60))
+        LocationSnapshotCache(suiteName: suiteName).save(cachedContext.snapshot)
         durableCache.save(cachedContext)
         let freshSnapshot = LocationSnapshot(
             coordinates: cachedContext.snapshot.coordinates,
@@ -3238,6 +3297,7 @@ struct LocationSessionTests {
             placemarkSummary: nil,
             h3Cell: cachedContext.h3Cell
         )
+        LocationSnapshotCache(suiteName: suiteName).save(freshSnapshot)
         let providerClient = LocationClient(
             snapshot: { freshSnapshot },
             updates: { AsyncStream { $0.finish() } }
@@ -3286,6 +3346,7 @@ struct LocationSessionTests {
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let durableCache = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now })
         let cachedContext = durableContext(timestamp: now.addingTimeInterval(-60))
+        LocationSnapshotCache(suiteName: suiteName).save(cachedContext.snapshot)
         durableCache.save(cachedContext)
         let inaccurateSnapshot = LocationSnapshot(
             coordinates: cachedContext.snapshot.coordinates,
@@ -3345,6 +3406,7 @@ struct LocationSessionTests {
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let durableCache = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now })
         let cachedContext = durableContext(timestamp: now.addingTimeInterval(-60))
+        LocationSnapshotCache(suiteName: suiteName).save(cachedContext.snapshot)
         durableCache.save(cachedContext)
         let movedSnapshot = LocationSnapshot(coordinates: .init(latitude: 40, longitude: -105), timestamp: now, accuracy: 20, placemarkSummary: nil, h3Cell: 2)
         let providerClient = LocationClient(snapshot: { movedSnapshot }, updates: { AsyncStream { $0.finish() } })

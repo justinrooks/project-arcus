@@ -6,7 +6,7 @@
 import Foundation
 
 protocol LocationUploadQueueStoring: Sendable {
-    func loadPendingRequests() async -> [PersistedLocationUploadRequest]
+    func loadPendingRequests() async throws -> [PersistedLocationUploadRequest]
     func savePendingRequests(_ requests: [PersistedLocationUploadRequest]) async throws
 }
 
@@ -23,6 +23,45 @@ enum LocationPersistenceCoding {
             return try Date.ISO8601FormatStyle().parse(value.decode(String.self))
         }
         return decoder
+    }
+}
+
+/// The file, including an empty queue, supersedes the legacy defaults value.
+actor FileLocationUploadQueueStore: LocationUploadQueueStoring {
+    private let fileURL: URL
+    private let legacySuite: String
+    private let legacyKey: String
+
+    init(fileURL: URL, legacySuite: String, legacyKey: String) {
+        self.fileURL = fileURL
+        self.legacySuite = legacySuite
+        self.legacyKey = legacyKey
+    }
+
+    func loadPendingRequests() throws -> [PersistedLocationUploadRequest] {
+        let decoder = LocationPersistenceCoding.makeDecoder()
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            let defaults = UserDefaults(suiteName: legacySuite) ?? .standard
+            guard let legacy = defaults.object(forKey: legacyKey) else { return [] }
+            guard let legacyData = legacy as? Data else { throw CocoaError(.fileReadCorruptFile) }
+            let requests = try decoder.decode([PersistedLocationUploadRequest].self, from: legacyData)
+            try savePendingRequests(requests)
+            defaults.removeObject(forKey: legacyKey)
+            return requests
+        }
+        let requests = try decoder.decode([PersistedLocationUploadRequest].self, from: data)
+        // An interrupted import may have committed the file before retiring the old key.
+        (UserDefaults(suiteName: legacySuite) ?? .standard).removeObject(forKey: legacyKey)
+        return requests
+    }
+
+    func savePendingRequests(_ requests: [PersistedLocationUploadRequest]) throws {
+        let data = try JSONEncoder().encode(requests)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }
 

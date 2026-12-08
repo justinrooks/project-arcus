@@ -4,6 +4,7 @@ import ArcusCore
 protocol DevicePreferenceSyncUploading: Sendable {
     func upload(_ payload: DevicePreferenceSyncPayload) async throws
     var hasPendingPreferenceIntent: Bool { get }
+    func retainPreferenceRecoveryIntent() throws
     func savedLocationEvidenceCutoff() throws -> Date?
     func invalidateLocationEvidence(at date: Date) throws
     func locationEvidenceCutoff(installationId: String) async throws -> Date?
@@ -15,6 +16,7 @@ protocol DevicePreferenceSyncUploading: Sendable {
 
 extension DevicePreferenceSyncUploading {
     var hasPendingPreferenceIntent: Bool { false }
+    func retainPreferenceRecoveryIntent() throws {}
     func savedLocationEvidenceCutoff() throws -> Date? { nil }
     func invalidateLocationEvidence(at date: Date) throws {}
     func locationEvidenceCutoff(installationId: String) async throws -> Date? { nil }
@@ -61,6 +63,10 @@ actor HTTPDevicePreferenceSyncUploader: DevicePreferenceSyncUploading {
     }
 
     nonisolated var hasPendingPreferenceIntent: Bool { consent.hasPendingPreferenceIntent }
+
+    nonisolated func retainPreferenceRecoveryIntent() throws {
+        try consent.retainPreferenceRecoveryIntent()
+    }
 
     nonisolated func savedLocationEvidenceCutoff() throws -> Date? {
         try consent.savedLocationEvidenceCutoff()

@@ -1773,6 +1773,9 @@ struct DurableLocationContextCacheTests {
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
 
         let cache = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now })
+        var accepted = makeContext().snapshot
+        accepted.placemarkSummary = nil
+        LocationSnapshotCache(suiteName: suiteName).save(accepted)
         cache.save(makeContext())
 
         let restored = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now }).load()
@@ -1799,34 +1802,61 @@ struct DurableLocationContextCacheTests {
         #expect(String(decoding: data, as: UTF8.self).contains("placemarkSummary") == false)
     }
 
-    @Test("legacy durable records reconcile only compatible accepted metadata")
-    func legacyRecordsRejectIncompatibleNames() throws {
-        let suiteName = "DurableLocationContextCacheTests.\(UUID().uuidString)"
+    @Test("shipped metadata and pending enrichment require the exact accepted observation")
+    func legacyRecordsRequireAcceptedObservation() throws {
+        let suiteName = "DurableLocationContextCacheTests.\(UUID())"
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         let cache = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now })
-        for variant in ["matching", "coordinates", "cell", "older", "future", "accuracy", "missing", "blank"] {
-            defaults.set(Data(recordJSON(latitude: 39.7392, timestamp: now).utf8), forKey: "location.durableContext.v1")
-            let original = makeContext().snapshot
-            var snapshot = LocationSnapshot(
-                coordinates: .init(latitude: variant == "coordinates" ? 40 : original.coordinates.latitude,
-                                   longitude: original.coordinates.longitude),
-                timestamp: now.addingTimeInterval(variant == "older" ? -1 : (variant == "future" ? 1 : 0)),
-                accuracy: variant == "accuracy" ? -1 : 20,
-                placemarkSummary: original.placemarkSummary,
-                h3Cell: variant == "cell" ? 2 : original.h3Cell
-            )
-            if variant == "missing" { snapshot.placemarkSummary = nil }
-            if variant == "blank" { snapshot.placemarkSummary = "  " }
-            LocationSnapshotCache(suiteName: suiteName).save(snapshot)
+        let acceptedCache = LocationSnapshotCache(suiteName: suiteName)
+        defaults.set(Data(recordJSON(latitude: 39.7392, timestamp: now).utf8), forKey: "location.durableContext.v1")
+        defaults.set(true, forKey: "location.durableContext.v1.presenceEnrichmentPending")
+        #expect(cache.load() == nil && cache.loadPendingEnrichment() == nil)
 
-            let restored = try #require(cache.load())
-            let expected: String? = variant == "matching" ? "Denver, CO" : (variant == "blank" ? "  " : nil)
-            #expect(restored.snapshot.placemarkSummary == expected)
-            #expect(restored.snapshot.timestamp == now)
+        let accepted = makeContext().snapshot
+        acceptedCache.save(accepted)
+        let restored = try #require(cache.loadPendingEnrichment())
+        #expect(restored.snapshot == accepted)
+        #expect(restored.grid.countyCode == "COC031")
+
+        for variant in ["coordinates", "cell", "older", "future", "accuracy"] {
+            acceptedCache.save(.init(
+                coordinates: .init(latitude: variant == "coordinates" ? 40 : accepted.coordinates.latitude,
+                                   longitude: accepted.coordinates.longitude),
+                timestamp: now.addingTimeInterval(variant == "older" ? -1 : (variant == "future" ? 1 : 0)),
+                accuracy: variant == "accuracy" ? 21 : accepted.accuracy,
+                h3Cell: variant == "cell" ? 2 : accepted.h3Cell
+            ))
+            #expect(cache.load() == nil && cache.loadPendingEnrichment() == nil)
         }
-        cache.invalidate()
-        #expect(cache.load() == nil)
+    }
+
+    @Test("reopening never associates an interrupted enrichment update with the wrong capture")
+    func pendingEnrichmentSurvivesOnlyForLatestCapture() throws {
+        let suiteName = "DurableLocationContextCacheTests.\(UUID())"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let cache = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now })
+        let acceptedCache = LocationSnapshotCache(suiteName: suiteName)
+        let older = makeContext(at: now - 1)
+        let latest = makeContext()
+        acceptedCache.save(older.snapshot)
+        cache.saveForPresenceEnrichment(older)
+
+        // Interruption between accepting B and retaining its geography must never replay A.
+        acceptedCache.save(latest.snapshot)
+        let reopened = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now })
+        #expect(reopened.load() == nil && reopened.loadPendingEnrichment() == nil)
+        reopened.saveForPresenceEnrichment(latest)
+        reopened.completePresenceEnrichment(matching: older)
+        #expect(reopened.loadPendingEnrichment()?.snapshot == latest.snapshot)
+        let otherGeography = makeContext(countyCode: "COC005")
+        reopened.save(otherGeography)
+        reopened.completePresenceEnrichment(matching: otherGeography)
+        #expect(reopened.loadPendingEnrichment()?.grid.countyCode == "COC031")
+        reopened.completePresenceEnrichment(matching: latest)
+        let afterCompletion = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now })
+        #expect(afterCompletion.loadPendingEnrichment() == nil)
+        #expect(afterCompletion.load()?.snapshot == latest.snapshot)
     }
 
     @Test("persists no display labels or unrelated upload fields")
@@ -1835,6 +1865,7 @@ struct DurableLocationContextCacheTests {
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
 
         let cache = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now })
+        LocationSnapshotCache(suiteName: suiteName).save(makeContext().snapshot)
         cache.save(makeContext())
         let data = try #require(UserDefaults(suiteName: suiteName)?.data(forKey: "location.durableContext.v1"))
         let raw = try #require(String(data: data, encoding: .utf8))
@@ -1853,6 +1884,7 @@ struct DurableLocationContextCacheTests {
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         let cache = DurableLocationContextCache(suiteName: suiteName, nowProvider: { now })
 
+        LocationSnapshotCache(suiteName: suiteName).save(makeContext().snapshot)
         for raw in [
             "{not-json}",
             "{\"version\":1}",
@@ -1862,14 +1894,13 @@ struct DurableLocationContextCacheTests {
         ] {
             defaults.set(Data(raw.utf8), forKey: "location.durableContext.v1")
             #expect(cache.load() == nil)
-            #expect(defaults.data(forKey: "location.durableContext.v1") == nil)
         }
     }
 
-    private func makeContext() -> LocationContext {
+    private func makeContext(at timestamp: Date? = nil, countyCode: String = "COC031") -> LocationContext {
         LocationContext(
             snapshot: .init(
-                coordinates: .init(latitude: 39.7392, longitude: -104.9903), timestamp: now, accuracy: 20,
+                coordinates: .init(latitude: 39.7392, longitude: -104.9903), timestamp: timestamp ?? now, accuracy: 20,
                 placemarkSummary: "Denver, CO", h3Cell: 0x882681b485fffff
             ),
             h3Cell: 0x882681b485fffff,
@@ -1877,7 +1908,7 @@ struct DurableLocationContextCacheTests {
                 nwsId: "https://api.weather.gov/points/39.7392,-104.9903", latitude: 39.7392, longitude: -104.9903,
                 gridId: "BOU", gridX: 56, gridY: 66, forecastURL: nil, forecastHourlyURL: nil,
                 forecastGridDataURL: nil, observationStationsURL: nil, city: "Denver", state: "CO",
-                timeZoneId: "America/Denver", radarStationId: "KFTG", forecastZone: "COZ039", countyCode: "COC031",
+                timeZoneId: "America/Denver", radarStationId: "KFTG", forecastZone: "COZ039", countyCode: countyCode,
                 fireZone: "COZ246", countyLabel: "Denver County", fireZoneLabel: "East Central Colorado"
             )
         )
