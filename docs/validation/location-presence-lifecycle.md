@@ -4,7 +4,7 @@ The process owns one `LocationPresenceRuntime`, constructed before the weather `
 
 Durable admission and transport have separate boundaries. The background pusher seam returns after queue persistence; delivery/retries and local notification work then run concurrently under one execution grant. Expiration cancels the delivery task and its structured transport child; cancellation is forwarded to the weather handler's owned task. Sharing opt-out or failed outbox persistence does not turn a canonically accepted location into a rejected observation or disable existing local notification ownership. A failed persistence attempt is not proof of durable presence.
 
-Deterministic coverage includes real UserDefaults outbox reopen, a newer observation admitted while transport and discretionary weather are blocked, cancellation/expiration retaining the newest intent, grant cleanup, local notification suppression after cancellation, stale/duplicate/older observation rejection, and Always authorization downgrade/denial. These cases exercise source behavior without establishing OS wake behavior.
+Deterministic coverage includes outbox reopen and import of the shipped UserDefaults representation, a newer observation admitted while transport and discretionary weather are blocked, cancellation/expiration retaining the newest intent, grant cleanup, local notification suppression after cancellation, stale/duplicate/older observation rejection, and Always authorization downgrade/denial. These cases exercise source behavior without establishing OS wake behavior.
 
 ## Permission evidence policy — LOC-07 / #849
 

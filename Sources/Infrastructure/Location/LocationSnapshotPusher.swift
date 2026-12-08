@@ -196,7 +196,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     private var deferredEnrichment: [String: DeferredEnrichment] = [:]
     private var admissionRevision: UInt64 = 0
     private var successfulAdmissions: [String: (revision: UInt64, context: PersistedLocationContext)] = [:]
-    private var pendingLoad: Task<[PersistedLocationUploadRequest], Never>?
+    private var pendingLoad: Task<Bool, Never>?
     private var committedPending: [PendingCoalescingKey: PersistedLocationUploadRequest] = [:]
     private var pendingSaveCount = 0
     private var pendingSave: Task<Bool, Never>?
@@ -206,6 +206,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
 
     private enum TransferSuppressed: Error { case obsolete, persistencePending }
     private enum UploadOutcome { case uploaded, discarded, pending }
+    private enum PreferenceQueueAdmission { case finished, outboxUnavailable }
 
     init(
         locationUploader: any LocationSnapshotUploading,
@@ -251,9 +252,10 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         self.nowProvider = nowProvider
         self.retryDelaysSeconds = retryDelaysSeconds
         self.dedupeWindowSeconds = dedupeWindowSeconds
-        self.queueStore = queueStore ?? UserDefaultsLocationUploadQueueStore(
-            suiteName: Self.userDefaultsSuiteName,
-            key: Self.pendingRequestsKey
+        self.queueStore = queueStore ?? FileLocationUploadQueueStore(
+            fileURL: URL.applicationSupportDirectory.appending(path: "LocationPresence/pending-v1.json"),
+            legacySuite: Self.userDefaultsSuiteName,
+            legacyKey: Self.pendingRequestsKey
         )
     }
 
@@ -334,7 +336,6 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             return false
         }
 
-        await ensurePersistedPendingLoaded()
         let installationId = await installationIdProvider()
         func ownsDeferredRecovery() -> Bool {
             guard let deferredRecoveryRevision else { return true }
@@ -363,6 +364,11 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
                 deferredEnrichment[installationId] = .init(revision: revision, context: context, source: source,
                     reason: reason, forceUpload: forceUpload, isCurrent: isCurrent)
             }
+        }
+        guard await ensurePersistedPendingLoaded() else {
+            admissionResult = "persistence_unavailable"
+            admissionFailed = true
+            return false
         }
         do {
             try await preferenceUploader.reconcileConsent(installationId: installationId)
@@ -527,14 +533,14 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         detail: String,
         isSubscribedOverride: Bool?
     ) async {
-        await enqueuePreferenceSync(source: source, requestReason: requestReason, forceUpload: forceUpload,
+        _ = await enqueuePreferenceSync(source: source, requestReason: requestReason, forceUpload: forceUpload,
             detail: detail, isSubscribedOverride: isSubscribedOverride, processImmediately: true)
     }
 
     private func enqueuePreferenceSync(
         source: LocationUploadSource, requestReason: LocationUploadReason, forceUpload: Bool,
         detail: String, isSubscribedOverride: Bool?, processImmediately: Bool
-    ) async {
+    ) async -> PreferenceQueueAdmission {
         if isSubscribedOverride == false {
             subscriptionOverride = (false, subscriptionStatusProvider())
             await preferenceUploader.restrictSubscription()
@@ -543,13 +549,12 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             "Preference sync request accepted source=\(source.rawValue, privacy: .public) reason=\(requestReason.rawValue, privacy: .public) force=\(forceUpload, privacy: .public) detail=\(detail, privacy: .public)"
         )
 
-        await ensurePersistedPendingLoaded()
         let installationId = await installationIdProvider()
         do {
             try await preferenceUploader.reconcileConsent(installationId: installationId)
         } catch {
             logger.error("Consent persistence unavailable; device sync deferred")
-            return
+            return .finished
         }
         let apnsToken = apnsTokenProvider().trimmingCharacters(in: .whitespacesAndNewlines)
         let isSubscribed = currentSubscription()
@@ -580,11 +585,15 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             authorizationState: Self.authorizationName(for: authorizationStatus),
             forceUpload: forceUpload
         )
+        guard await ensurePersistedPendingLoaded() else {
+            if processImmediately { await retainAndSendPreferenceWithoutOutbox(persisted) }
+            return .outboxUnavailable
+        }
         if shouldDedupeRequest(for: dedupeKey, now: now) {
             logger.notice(
                 "Preference sync request deduped source=\(source.rawValue, privacy: .public) reason=\(requestReason.rawValue, privacy: .public) force=\(forceUpload, privacy: .public) detail=\(detail, privacy: .public)"
             )
-            return
+            return .finished
         }
 
         await waitForPendingSave()
@@ -593,10 +602,13 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             logger.debug(
                 "Preference sync request persisted persistReason=queued source=\(source.rawValue, privacy: .public) reason=\(requestReason.rawValue, privacy: .public) force=\(forceUpload, privacy: .public) detail=\(detail, privacy: .public)"
             )
-            guard await upsertPending(persisted) else { return }
+            guard await upsertPending(persisted) else {
+                if processImmediately { await retainAndSendPreferenceWithoutOutbox(persisted) }
+                return .outboxUnavailable
+            }
         }
         if let retained = pendingByCoalescingKey[coalescingKey] { persisted = retained }
-        guard processImmediately else { return }
+        guard processImmediately else { return .finished }
         guard enqueueIfNotQueuedOrActive(
             QueuedUpload(
                 request: persisted,
@@ -605,15 +617,15 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
                 reason: requestReason,
                 source: source.rawValue
             )
-        ) else { return }
+        ) else { return .finished }
 
-        guard !isProcessing else { return }
+        guard !isProcessing else { return .finished }
         await processQueue()
+        return .finished
     }
 
-    private func recoverPendingPreferenceIntent() async {
-        guard preferenceUploader.hasPendingPreferenceIntent else { return }
-        await ensurePersistedPendingLoaded()
+    private func recoverPendingPreferenceIntent() async -> PreferenceQueueAdmission {
+        guard preferenceUploader.hasPendingPreferenceIntent else { return .finished }
         // Saved preference requests already replay current consent. Preserve their identity/failure ordering.
         guard !pendingByCoalescingKey.values.contains(where: {
             if case .preferenceSync = $0.operation { return true }
@@ -621,14 +633,59 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         }) else {
             if pendingByCoalescingKey != committedPending {
                 await waitForPendingSave()
-                _ = await persistPendingState()
+                if !(await persistPendingState()) { return .outboxUnavailable }
             }
-            return
+            return .finished
         }
         let installationId = await installationIdProvider()
-        guard pendingByCoalescingKey.values.allSatisfy({ $0.installationId == installationId }) else { return }
-        await enqueuePreferenceSync(source: .unknown, requestReason: .preferenceChanged, forceUpload: true,
+        guard pendingByCoalescingKey.values.allSatisfy({ $0.installationId == installationId }) else { return .finished }
+        return await enqueuePreferenceSync(source: .unknown, requestReason: .preferenceChanged, forceUpload: true,
             detail: "durable-consent-recovery", isSubscribedOverride: nil, processImmediately: false)
+    }
+
+    private func retainAndSendPreferenceWithoutOutbox(_ request: PersistedLocationUploadRequest) async {
+        do {
+            try preferenceUploader.retainPreferenceRecoveryIntent()
+        } catch {
+            logger.error("Consent recovery intent could not be retained")
+            return
+        }
+        await sendPendingPreferenceWithoutOutbox(request, deadline: nil)
+    }
+
+    /// The consent store already owns this durable intent. A preference-only
+    /// attempt must not replace or dispatch any location outbox work.
+    private func sendPendingPreferenceWithoutOutbox(
+        _ request: PersistedLocationUploadRequest, deadline: ContinuousClock.Instant?
+    ) async {
+        guard !isProcessing, preferenceUploader.hasPendingPreferenceIntent else { return }
+        do { try await checkTransfer(deadline: deadline) } catch { return }
+        guard !isProcessing, preferenceUploader.hasPendingPreferenceIntent else { return }
+        if deadline != nil, BackgroundRefreshExecutionContext.current?.claimPresenceQuota() == false { return }
+        isProcessing = true
+        let key = coalescingKey(for: request)
+        defer {
+            preparedKeys.removeValue(forKey: key)
+            isProcessing = false
+            // Queued location work belongs to its next eligible drain, not this consent attempt.
+        }
+        let work = QueuedUpload(request: request, coalescingKey: key, semanticDedupeKey: nil,
+            reason: request.reason, source: request.source.rawValue)
+        if await uploadWithRetry(work, deadline: deadline) == .uploaded, let prepared = preparedKeys[key] {
+            recordAcknowledgment(prepared, request: request)
+        }
+    }
+
+    private func recoverPreferenceWithoutOutbox(deadline: ContinuousClock.Instant? = nil) async {
+        guard preferenceUploader.hasPendingPreferenceIntent else { return }
+        let request = PersistedLocationUploadRequest(
+            source: .unknown, reason: .preferenceChanged, forceUpload: true,
+            installationId: await installationIdProvider(), requestedAt: nowProvider(),
+            isSubscribed: currentSubscription(), authorizationState: Self.authorizationName(for: authorizationStatusProvider()),
+            apnsToken: apnsTokenProvider().trimmingCharacters(in: .whitespacesAndNewlines),
+            operation: .preferenceSync, mesoNotificationsEnabled: mesoNotificationEnabledProvider()
+        )
+        await sendPendingPreferenceWithoutOutbox(request, deadline: deadline)
     }
 
     private func recoverDeferredEnrichment() async {
@@ -655,14 +712,21 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
     }
 
     func hasRecoverableUploads() async -> Bool {
-        await ensurePersistedPendingLoaded()
+        // An unreadable queue may still hold recoverable work.
+        guard await ensurePersistedPendingLoaded() else { return true }
         return !pendingByCoalescingKey.isEmpty || !deferredEnrichment.isEmpty || preferenceUploader.hasPendingPreferenceIntent
     }
 
     func drainPendingUploads() async {
+        guard await ensurePersistedPendingLoaded() else {
+            await recoverPreferenceWithoutOutbox()
+            return
+        }
         await recoverDeferredEnrichment()
-        await recoverPendingPreferenceIntent()
-        await ensurePersistedPendingLoaded()
+        if await recoverPendingPreferenceIntent() == .outboxUnavailable {
+            await recoverPreferenceWithoutOutbox()
+            return
+        }
 
         guard pendingSaveCount == 0 else { return }
         guard !pendingByCoalescingKey.isEmpty else { return }
@@ -717,9 +781,15 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         using budget: PendingLocationUploadDrainBudget
     ) async -> PendingLocationUploadDrainOutcome {
         guard budget.uploadQuota > 0, shouldContinueDraining(before: budget.deadline) else { return .remaining }
+        guard await ensurePersistedPendingLoaded() else {
+            await recoverPreferenceWithoutOutbox(deadline: budget.deadline)
+            return .remaining
+        }
         await recoverDeferredEnrichment()
-        await recoverPendingPreferenceIntent()
-        await ensurePersistedPendingLoaded()
+        if await recoverPendingPreferenceIntent() == .outboxUnavailable {
+            await recoverPreferenceWithoutOutbox(deadline: budget.deadline)
+            return .remaining
+        }
 
         guard pendingSaveCount == 0 else { return .remaining }
         guard !pendingByCoalescingKey.isEmpty else {
@@ -1262,14 +1332,24 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         return nil
     }
 
-    private func ensurePersistedPendingLoaded() async {
-        guard !hasLoadedPersistedPending else { return }
+    private func ensurePersistedPendingLoaded() async -> Bool {
+        if hasLoadedPersistedPending { return true }
         if pendingLoad == nil {
-            pendingLoad = Task { await queueStore.loadPendingRequests() }
+            pendingLoad = Task {
+                defer { pendingLoad = nil }
+                do {
+                    applyPersistedPending(try await queueStore.loadPendingRequests())
+                    return true
+                } catch {
+                    logger.error("Location outbox unavailable; pending work was not replaced")
+                    return false
+                }
+            }
         }
-        guard let pendingLoad else { return }
-        let loaded = await pendingLoad.value
-        guard !hasLoadedPersistedPending else { return }
+        return await pendingLoad?.value ?? false
+    }
+
+    private func applyPersistedPending(_ loaded: [PersistedLocationUploadRequest]) {
         for request in loaded.sorted(by: { $0.requestedAt < $1.requestedAt }) {
             let key = coalescingKey(for: request)
             if case .locationSnapshot(let context) = request.operation {
@@ -1280,7 +1360,6 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         }
         committedPending = pendingByCoalescingKey
         hasLoadedPersistedPending = true
-        self.pendingLoad = nil
     }
 
     @discardableResult

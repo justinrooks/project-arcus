@@ -59,6 +59,10 @@ actor InstallationConsentStore {
 
     nonisolated var hasPendingPreferenceIntent: Bool { evidenceFence.hasPendingPreferenceIntent }
 
+    nonisolated func retainPreferenceRecoveryIntent() throws {
+        try evidenceFence.capturePreferenceIntent()
+    }
+
     nonisolated func savedLocationEvidenceCutoff() throws -> Date {
         try evidenceFence.read()
     }

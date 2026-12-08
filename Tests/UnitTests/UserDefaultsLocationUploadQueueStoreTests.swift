@@ -6,7 +6,7 @@ import ArcusCore
 
 @Suite("UserDefaultsLocationUploadQueueStore")
 struct UserDefaultsLocationUploadQueueStoreTests {
-    @Test("round-trips durable operations and clears an empty queue")
+    @Test("imports shipped requests, commits replacements and does not reimport after draining")
     func saveLoadAndClear_roundTripsDurableOperations() async throws {
         let suiteName = "UserDefaultsLocationUploadQueueStoreTests.\(UUID().uuidString)"
         let key = "pending-requests"
@@ -73,14 +73,65 @@ struct UserDefaultsLocationUploadQueueStoreTests {
             )
         ]
 
-        let store = UserDefaultsLocationUploadQueueStore(suiteName: suiteName, key: key)
-        try await store.savePendingRequests(requests)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let legacy = try encoder.encode(requests)
+        defaults.set(legacy, forKey: key)
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "pending.json")
+        func reopen() -> FileLocationUploadQueueStore {
+            .init(fileURL: file, legacySuite: suiteName, legacyKey: key)
+        }
 
-        let reinitializedStore = UserDefaultsLocationUploadQueueStore(suiteName: suiteName, key: key)
-        #expect(await reinitializedStore.loadPendingRequests() == requests)
+        #expect(try await reopen().loadPendingRequests() == requests)
+        #expect(defaults.data(forKey: key) == nil)
+        #expect(try JSONDecoder().decode([PersistedLocationUploadRequest].self, from: Data(contentsOf: file)) == requests)
 
-        try await reinitializedStore.savePendingRequests([])
-        let clearedStore = UserDefaultsLocationUploadQueueStore(suiteName: suiteName, key: key)
-        #expect(await clearedStore.loadPendingRequests().isEmpty)
+        try await reopen().savePendingRequests([requests[1]])
+        #expect(try await reopen().loadPendingRequests() == [requests[1]])
+        try await reopen().savePendingRequests([])
+        defaults.set(legacy, forKey: key) // Interrupted legacy retirement must not resurrect old intent.
+        #expect(try await reopen().loadPendingRequests().isEmpty)
+        #expect(defaults.data(forKey: key) == nil)
+    }
+
+    @Test("a corrupt authoritative file never falls back to legacy or clears it")
+    func corruptCommittedQueueDoesNotReimport() async throws {
+        let suite = "queue-corruption-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let legacy = Data("[]".utf8)
+        let corrupt = Data("{".utf8)
+        defaults.set(legacy, forKey: "queue")
+        try corrupt.write(to: file)
+        let store = FileLocationUploadQueueStore(fileURL: file, legacySuite: suite, legacyKey: "queue")
+        await #expect(throws: DecodingError.self) { try await store.loadPendingRequests() }
+        #expect(try Data(contentsOf: file) == corrupt)
+        #expect(defaults.data(forKey: "queue") == legacy)
+    }
+
+    @Test("a failed import leaves its source available for a later reopen")
+    func interruptedImportKeepsLegacy() async throws {
+        let suite = "queue-import-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let parent = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        try Data().write(to: parent) // Parent cannot be created as a directory.
+        let legacy = Data("[]".utf8)
+        defaults.set(legacy, forKey: "queue")
+        let file = parent.appending(path: "pending.json")
+        func reopen() -> FileLocationUploadQueueStore {
+            .init(fileURL: file, legacySuite: suite, legacyKey: "queue")
+        }
+        await #expect(throws: (any Error).self) { try await reopen().loadPendingRequests() }
+        #expect(defaults.data(forKey: "queue") == legacy)
+        try FileManager.default.removeItem(at: parent)
+        #expect(try await reopen().loadPendingRequests().isEmpty)
+        #expect(try Data(contentsOf: file) == legacy)
+        #expect(defaults.data(forKey: "queue") == nil)
     }
 }

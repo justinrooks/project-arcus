@@ -96,14 +96,16 @@ protocol DurableLocationContextCaching: Sendable {
     func save(_ context: LocationContext)
     func invalidate()
     var requiresPresenceEnrichment: Bool { get }
+    func loadPendingEnrichment() -> LocationContext?
     func saveForPresenceEnrichment(_ context: LocationContext)
-    func completePresenceEnrichment()
+    func completePresenceEnrichment(matching context: LocationContext?)
 }
 
 extension DurableLocationContextCaching {
     var requiresPresenceEnrichment: Bool { false }
+    func loadPendingEnrichment() -> LocationContext? { requiresPresenceEnrichment ? load() : nil }
     func saveForPresenceEnrichment(_ context: LocationContext) { save(context) }
-    func completePresenceEnrichment() {}
+    func completePresenceEnrichment(matching context: LocationContext?) {}
 }
 
 private struct PersistedDurableLocationContext: Codable, Sendable {
@@ -128,8 +130,10 @@ private struct PersistedDurableLocationContext: Codable, Sendable {
     let forecastZone: String?
     let countyCode: String
     let fireZone: String
+    // Optional for shipped v1 records, which used a separate pending flag.
+    var enrichmentPending: Bool?
 
-    init(context: LocationContext) {
+    init(context: LocationContext, enrichmentPending: Bool? = nil) {
         version = Self.currentVersion
         latitude = context.snapshot.coordinates.latitude
         longitude = context.snapshot.coordinates.longitude
@@ -149,6 +153,7 @@ private struct PersistedDurableLocationContext: Codable, Sendable {
         forecastZone = context.grid.forecastZone
         countyCode = context.grid.countyCode ?? ""
         fireZone = context.grid.fireZone ?? ""
+        self.enrichmentPending = enrichmentPending
     }
 
     var context: LocationContext? {
@@ -215,61 +220,88 @@ struct DurableLocationContextCache: DurableLocationContextCaching {
     }
 
     func load() -> LocationContext? {
-        guard let defaults = UserDefaults(suiteName: suiteName),
-              let data = defaults.data(forKey: key) else {
-            return nil
-        }
+        guard let defaults = UserDefaults(suiteName: suiteName) else { return nil }
+        return applicableRecord(in: defaults)?.context
+    }
 
-        let decoder = LocationPersistenceCoding.makeDecoder()
-        guard let persisted = try? decoder.decode(PersistedDurableLocationContext.self, from: data),
-              let context = persisted.context,
-              context.snapshot.timestamp <= nowProvider() else {
-            defaults.removeObject(forKey: key)
-            return nil
-        }
-        // The accepted snapshot already owns display metadata. Reuse it only for
-        // the identical location, without extending the durable context's age.
-        guard let accepted = LocationSnapshotCache(suiteName: suiteName).load(),
-              accepted.coordinates.latitude == context.snapshot.coordinates.latitude,
-              accepted.coordinates.longitude == context.snapshot.coordinates.longitude,
-              accepted.h3Cell == context.h3Cell,
-              accepted.timestamp >= context.snapshot.timestamp,
+    private func applicableRecord(in defaults: UserDefaults) -> (record: PersistedDurableLocationContext, context: LocationContext)? {
+        guard let record = read(in: defaults), let metadata = record.context,
+              let accepted = LocationSnapshotCache(suiteName: suiteName).load(),
+              accepted.hasSameObservation(as: metadata.snapshot),
               accepted.timestamp <= nowProvider(),
-              accepted.accuracy.isFinite,
-              accepted.accuracy > 0,
-              accepted.accuracy <= BackgroundLocationContextReusePolicy.maximumHorizontalAccuracy else {
-            return context
+              accepted.accuracy <= BackgroundLocationContextReusePolicy.maximumHorizontalAccuracy else { return nil }
+        return (record, LocationContext(snapshot: accepted, h3Cell: metadata.h3Cell, grid: metadata.grid))
+    }
+
+    private func read(in defaults: UserDefaults) -> PersistedDurableLocationContext? {
+        guard let data = defaults.data(forKey: key) else { return nil }
+        return try? LocationPersistenceCoding.makeDecoder().decode(PersistedDurableLocationContext.self, from: data)
+    }
+
+    private var legacyPendingKey: String { key + ".presenceEnrichmentPending" }
+
+    private func isPending(_ record: PersistedDurableLocationContext, in defaults: UserDefaults) -> Bool {
+        record.enrichmentPending ?? defaults.bool(forKey: legacyPendingKey)
+    }
+
+    private func write(_ record: PersistedDurableLocationContext, in defaults: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(record) else { return }
+        defaults.set(data, forKey: key)
+    }
+
+    private func save(_ context: LocationContext, pending: Bool) {
+        guard let accepted = LocationSnapshotCache(suiteName: suiteName).load(),
+              accepted.hasSameObservation(as: context.snapshot),
+              accepted.timestamp <= nowProvider(),
+              let defaults = UserDefaults(suiteName: suiteName) else { return }
+        var record = PersistedDurableLocationContext(context: context, enrichmentPending: pending)
+        guard let normalized = record.context else { return }
+        if !pending, let previous = applicableRecord(in: defaults),
+           isPending(previous.record, in: defaults) {
+            // A display/operational save must not replace unresolved delivery evidence.
+            guard previous.context.grid == normalized.grid else { return }
+            record.enrichmentPending = true
         }
-        var snapshot = context.snapshot
-        snapshot.placemarkSummary = accepted.placemarkSummary
-        return LocationContext(snapshot: snapshot, h3Cell: context.h3Cell, grid: context.grid)
+        write(record, in: defaults)
     }
 
     func save(_ context: LocationContext) {
-        guard let persisted = PersistedDurableLocationContext(context: context).context else { return }
-        let encoder = JSONEncoder()
-        guard let data = try? encoder.encode(PersistedDurableLocationContext(context: persisted)) else { return }
-        UserDefaults(suiteName: suiteName)?.set(data, forKey: key)
+        save(context, pending: false)
     }
 
     // One bounded obligation, independent of local weather-context usability.
     var requiresPresenceEnrichment: Bool {
-        UserDefaults(suiteName: suiteName)?.bool(forKey: key + ".presenceEnrichmentPending") ?? false
+        loadPendingEnrichment() != nil
+    }
+
+    func loadPendingEnrichment() -> LocationContext? {
+        guard let defaults = UserDefaults(suiteName: suiteName), let entry = applicableRecord(in: defaults),
+              isPending(entry.record, in: defaults) else { return nil }
+        return entry.context
     }
 
     func saveForPresenceEnrichment(_ context: LocationContext) {
-        // Mark first: interruption during cache save may cause a redundant lookup, never lost work.
-        UserDefaults(suiteName: suiteName)?.set(true, forKey: key + ".presenceEnrichmentPending")
-        save(context)
+        save(context, pending: true)
     }
 
-    func completePresenceEnrichment() {
-        UserDefaults(suiteName: suiteName)?.removeObject(forKey: key + ".presenceEnrichmentPending")
+    func completePresenceEnrichment(matching context: LocationContext?) {
+        guard let defaults = UserDefaults(suiteName: suiteName) else { return }
+        if var record = read(in: defaults), isPending(record, in: defaults) {
+            if let context {
+                guard let normalized = PersistedDurableLocationContext(context: context).context,
+                      let stored = record.context, stored.snapshot.hasSameObservation(as: normalized.snapshot),
+                      stored.grid == normalized.grid else { return }
+            }
+            record.enrichmentPending = false
+            write(record, in: defaults)
+        }
+        defaults.removeObject(forKey: legacyPendingKey)
     }
 
     func invalidate() {
-        UserDefaults(suiteName: suiteName)?.removeObject(forKey: key)
-        completePresenceEnrichment()
+        let defaults = UserDefaults(suiteName: suiteName)
+        defaults?.removeObject(forKey: key)
+        defaults?.removeObject(forKey: legacyPendingKey)
     }
 }
 
