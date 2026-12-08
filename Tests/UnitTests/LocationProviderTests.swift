@@ -1961,6 +1961,52 @@ struct LocationProviderTests {
         #expect(await provider.snapshot()?.coordinates.latitude == 41)
     }
 
+    @Test("ordinary admission of stale evidence leaves the foreground freshness opportunity available")
+    func send_staleAcceptanceDoesNotSatisfyForegroundActivation() async throws {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let clock = Mutex(now)
+        let activation = ForegroundLocationActivation(startedAt: now, evidenceNotBefore: nil)
+        let original = CLLocationCoordinate2D(latitude: 39.7392, longitude: -104.9903)
+        let nearby = CLLocationCoordinate2D(latitude: 39.73925, longitude: -104.9903)
+        let hasher = SwiftyH3Hasher()
+        let cell = try hasher.h3Cell(for: original)
+        #expect(try hasher.h3Cell(for: nearby) == cell)
+
+        let suite = "foreground-freshness-\(UUID())"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let cache = LocationSnapshotCache(suiteName: suite)
+        let restored = now.addingTimeInterval(-100)
+        cache.save(.init(coordinates: original, timestamp: restored, accuracy: 15, h3Cell: cell))
+        let provider = LocationProvider(geocoder: MockGeocoder(mode: .failure(GeocodeError.noResults)),
+                                        hasher: hasher, snapshotCache: cache,
+                                        nowProvider: { clock.withLock { $0 } })
+        #expect(await provider.snapshot()?.timestamp == restored)
+
+        func deliver(_ coordinates: CLLocationCoordinate2D, captured: TimeInterval,
+                     received: TimeInterval) async -> LocationAcceptance {
+            clock.withLock { $0 = now.addingTimeInterval(received) }
+            return await provider.send(update: .init(coordinates: coordinates,
+                timestamp: now.addingTimeInterval(captured), accuracy: 15, foregroundActivation: activation))
+        }
+
+        // Twenty seconds old at receipt, but the prior capture is ninety seconds older.
+        #expect(await deliver(original, captured: -10, received: 10) == .accepted)
+        #expect(cache.load()?.timestamp == now.addingTimeInterval(-10))
+
+        #expect(await deliver(nearby, captured: 11, received: 11) == .accepted)
+        #expect(await provider.snapshot()?.coordinates.latitude == nearby.latitude)
+        #expect(cache.load()?.timestamp == now.addingTimeInterval(11))
+        #expect(cache.load()?.coordinates.latitude == nearby.latitude)
+
+        #expect(await deliver(original, captured: 12, received: 12) == .redundant)
+
+        // A later stale fix admitted by the silence gate cannot reopen this activation.
+        #expect(await deliver(nearby, captured: 75, received: 100) == .accepted)
+        #expect(await deliver(original, captured: 101, received: 101) == .redundant)
+        #expect(await provider.snapshot()?.timestamp == now.addingTimeInterval(75))
+        #expect(cache.load()?.timestamp == now.addingTimeInterval(75))
+    }
+
     @Test("snapshot is nil before any updates")
     func snapshot_isNilInitially() async {
         let provider = LocationProvider()

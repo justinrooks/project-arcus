@@ -84,7 +84,8 @@ final class LocationPresenceRuntime: PendingLocationUploadDraining {
                     ? .backgroundLocationChange : .backgroundRefresh
                 return await admission.accept($0, source: source).acceptance
             },
-            foregroundUpdates: foregroundUpdates
+            foregroundUpdates: foregroundUpdates,
+            foregroundEvidenceNotBefore: { fence.localEvidenceNotBefore }
         )
         self.manager = manager
         enrichment.observeAuthorization(manager.authStatus, manager.accuracyAuthorization)

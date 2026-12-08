@@ -33,6 +33,9 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     private let logger = Logger.locationManager
     private var activationTask: Task<Void, Never>?
     private var activationID: UUID?
+    private var foregroundActivation: ForegroundLocationActivation?
+    private let foregroundActivationNow: @MainActor @Sendable () -> Date
+    private let foregroundEvidenceNotBefore: @Sendable () -> Date?
     private let onForegroundActivation: @MainActor @Sendable (
         @escaping @MainActor @Sendable () -> Bool
     ) async -> Void
@@ -88,9 +91,13 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         foregroundUpdates: @escaping ForegroundUpdates = LocationManager.liveForegroundUpdates,
         oneShotTimeoutSleep: @escaping @MainActor @Sendable (Duration) async throws -> Void = {
             try await Task.sleep(for: $0)
-        }
+        },
+        foregroundActivationNow: @escaping @MainActor @Sendable () -> Date = { .now },
+        foregroundEvidenceNotBefore: @escaping @Sendable () -> Date? = { nil }
     ) {
         self.foregroundUpdates = foregroundUpdates
+        self.foregroundActivationNow = foregroundActivationNow
+        self.foregroundEvidenceNotBefore = foregroundEvidenceNotBefore
         self.manager = manager
         self.authorizationOverride = Self.authorizationOverrideFromEnvironment()
         self.onForegroundActivation = onForegroundActivation
@@ -104,7 +111,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         manager.allowsBackgroundLocationUpdates = true
         manager.pausesLocationUpdatesAutomatically = false
         //        manager.showsBackgroundLocationIndicator = true
-        manager.distanceFilter = 1650 // causes the manager to not report location changes less than 1650m
+        manager.distanceFilter = 1650
         manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
         authStatus = currentAuthorizationStatus()
         accuracyAuthorization = currentAccuracyAuthorization()
@@ -112,10 +119,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     
     
     func checkLocationAuthorization(isActive: Bool) {
-        self.authStatus = currentAuthorizationStatus()
-        self.accuracyAuthorization = currentAccuracyAuthorization()
-        onOperationalAuthorizationChange?(authStatus, accuracyAuthorization)
-        onAuthorizationChange?(authStatus, accuracyAuthorization)
+        publishAuthorization(currentAuthorizationStatus(), accuracy: currentAccuracyAuthorization())
         guard isActive else { return } // never prompt in background
         
         switch authStatus {
@@ -144,10 +148,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     func requestAlwaysAuthorizationUpgradeIfNeeded() -> Bool {
         let status = currentAuthorizationStatus()
         let accuracy = currentAccuracyAuthorization()
-        authStatus = status
-        accuracyAuthorization = accuracy
-        onOperationalAuthorizationChange?(status, accuracy)
-        onAuthorizationChange?(status, accuracy)
+        publishAuthorization(status, accuracy: accuracy)
 
         guard authorizationOverride == nil else {
             logger.debug("Skipping always-authorization upgrade due to UI test authorization override")
@@ -202,11 +203,15 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
 
     // MARK: - Mode management
     func updateMode(for phase: ScenePhase) {
+        let status = currentAuthorizationStatus()
+        let accuracy = currentAccuracyAuthorization()
+        if status != authStatus || accuracy != accuracyAuthorization {
+            publishAuthorization(status, accuracy: accuracy)
+        }
         if phase != .active || !permitsPresenceRecovery(backgroundFix: false) {
             retireForegroundWork()
         }
         lastPhase = phase
-        let status = currentAuthorizationStatus()
         
         guard status == .authorizedAlways || status == .authorizedWhenInUse else {
             stopAll()
@@ -214,6 +219,11 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         }
         if phase == .active, permitsPresenceRecovery(backgroundFix: false),
            activationTask == nil || activationID == nil {
+            if foregroundActivation == nil {
+                foregroundActivation = ForegroundLocationActivation(
+                    startedAt: foregroundActivationNow(), evidenceNotBefore: foregroundEvidenceNotBefore()
+                )
+            }
             let id = UUID()
             activationID = id
             let previous = activationTask
@@ -271,6 +281,8 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     
     private func retireForegroundWork() {
         activationID = nil
+        foregroundActivation?.retire()
+        foregroundActivation = nil
         activationTask?.cancel()
         foregroundWorkRevision &+= 1
         onForegroundRetirement?()
@@ -289,18 +301,22 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         Task { @MainActor in
             let effectiveStatus = currentAuthorizationStatus()
             let effectiveAccuracy = currentAccuracyAuthorization()
-            authStatus = effectiveStatus
-            accuracyAuthorization = effectiveAccuracy
             logger.info(
                 "Location authorization changed status=\(effectiveStatus.logName, privacy: .public) accuracy=\(effectiveAccuracy.logName, privacy: .public)"
             )
-            onOperationalAuthorizationChange?(effectiveStatus, effectiveAccuracy)
-            onAuthorizationChange?(effectiveStatus, effectiveAccuracy)
+            publishAuthorization(effectiveStatus, accuracy: effectiveAccuracy)
             updateMode(for: lastPhase)
         }
     }
-    
-    
+
+    private func publishAuthorization(_ status: CLAuthorizationStatus, accuracy: CLAccuracyAuthorization?) {
+        if status != authStatus || accuracy != accuracyAuthorization { retireForegroundWork() }
+        authStatus = status
+        accuracyAuthorization = accuracy
+        onOperationalAuthorizationChange?(status, accuracy)
+        onAuthorizationChange?(status, accuracy)
+    }
+
     /// Delegate location change path. Only intended for Significant Location Change, or legacy live updates
     /// - Parameters:
     ///   - manager: self
@@ -414,14 +430,16 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
                           self.currentMode == .foreground,
                           self.currentAuthorizationStatus() == .authorizedAlways ||
                             self.currentAuthorizationStatus() == .authorizedWhenInUse,
-                          self.currentAccuracyAuthorization() != .reducedAccuracy else {
+                          self.currentAccuracyAuthorization() != .reducedAccuracy,
+                          let activation = self.foregroundActivation else {
                         self?.logger.debug("Presence stage=suppressed reason=retired_or_ineligible_stream")
                         return
                     }
                     _ = await self.onUpdate(.init(
                         coordinates: loc.coordinate,
                         timestamp: loc.timestamp,
-                        accuracy: loc.horizontalAccuracy
+                        accuracy: loc.horizontalAccuracy,
+                        foregroundActivation: activation
                     ))
                 }
             } catch {
