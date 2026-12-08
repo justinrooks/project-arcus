@@ -175,7 +175,7 @@ actor LocationProvider {
 
     nonisolated let observationAuthority: LocationObservationAuthority
     private var lastSnapshot: LocationSnapshot? { observationAuthority.withLatest { $0 } }
-    private var hasAcceptedLiveObservation = false
+    private var lastFreshLiveCaptureAt: Date?
     private var continuations: [UUID: AsyncStream<LocationSnapshot>.Continuation] = [:]
 
     private var placemarkWork: (id: UUID, observation: LocationSnapshot, task: Task<String, Error>)?
@@ -257,8 +257,8 @@ actor LocationProvider {
             return identical ? .redundant : .rejected
         }
 
-        // 2) Check accept & update snapshot and task the placemark update
-        if update.forceAcceptance || shouldAccept(update, receivedAt: receivedAt) {
+        let oldestFreshCapture = receivedAt.addingTimeInterval(-Self.foregroundActivationReuseAge)
+        if update.forceAcceptance || shouldAccept(update, oldestFreshCapture: oldestFreshCapture) {
             let previous = lastSnapshot
             var snap = LocationSnapshot(coordinates: update.coordinates,
                                         timestamp: update.timestamp,
@@ -289,7 +289,10 @@ actor LocationProvider {
             outcome = "accepted"
             reason = "canonical_observation"
             acceptedCount &+= 1
-            hasAcceptedLiveObservation = true
+            // Ordinary throttling can admit an older capture for continuity. Keep the fresh evidence separately.
+            if update.timestamp >= oldestFreshCapture {
+                lastFreshLiveCaptureAt = update.timestamp
+            }
             LocationEnrichmentDiagnostics.begin(snap)
             persistAndYieldSnapshot(snap, reason: "accepted-update")
             
@@ -398,16 +401,14 @@ actor LocationProvider {
     }
     
     // MARK: Snapshot Validation
-    private func shouldAccept(_ update: LocationUpdate, receivedAt: Date) -> Bool {
+    private func shouldAccept(_ update: LocationUpdate, oldestFreshCapture: Date) -> Bool {
         guard let last = lastSnapshot else { return true }
 
         if let activation = update.foregroundActivation {
             let oldestReusable = max(activation.evidenceNotBefore ?? .distantPast,
                                      activation.startedAt.addingTimeInterval(-Self.foregroundActivationReuseAge))
-            let oldestFresh = receivedAt.addingTimeInterval(-Self.foregroundActivationReuseAge)
-            // A recent live fix already satisfies this activation. Restored evidence only provides continuity.
-            if (!hasAcceptedLiveObservation || last.timestamp < oldestReusable),
-               update.timestamp >= max(oldestReusable, oldestFresh) {
+            let activationSatisfied = lastFreshLiveCaptureAt.map { $0 >= oldestReusable } ?? false
+            if !activationSatisfied, update.timestamp >= max(oldestReusable, oldestFreshCapture) {
                 return true
             }
         }
