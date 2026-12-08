@@ -236,10 +236,6 @@ struct SummaryView: View {
         self.onRecoverLocation = onRecoverLocation
     }
 
-    private var isWeatherLoading: Bool {
-        weather == nil
-    }
-
     private var statusText: String {
         Self.locationStatusText(snapshot: snap, readinessState: readinessState, displayName: locationDisplayName)
     }
@@ -500,14 +496,11 @@ struct SummaryView: View {
                     .todaySectionLabel()
                     .fixedSize(horizontal: false, vertical: true)
 
-                    AtmosphericConditionsCard(weather: weather, airQuality: airQuality, isOffline: showsOfflineToken)
-                        .allowsHitTesting(!isWeatherLoading)
-                        .placeholder(isWeatherLoading && showsOfflineToken == false, animated: true)
-                        .summaryResolving(
-                            resolutionState.isResolving(.atmosphere) && showsOfflineToken == false,
-                            todayContentState: todayContentState,
-                            style: .subtle
-                        )
+                    AtmosphericConditionsCard(
+                        weather: weather,
+                        airQuality: airQuality,
+                        isWeatherResolving: resolutionState.isResolving(.atmosphere)
+                    )
                 }
             }
 

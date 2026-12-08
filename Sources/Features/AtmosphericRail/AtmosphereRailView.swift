@@ -12,12 +12,13 @@ struct AtmosphericConditionsCard: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let weather: SummaryWeather?
     let airQuality: AirQualityCurrentResponse?
-    var isOffline: Bool = false
+    var isWeatherResolving = false
 
     private var model: AtmosphericConditionsDisplayModel {
         AtmosphericConditionsDisplayModel(
             weather: weather,
-            airQuality: airQuality
+            airQuality: airQuality,
+            isWeatherResolving: isWeatherResolving
         )
     }
 
@@ -26,48 +27,56 @@ struct AtmosphericConditionsCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if isOffline, weather != nil {
-                Text("Offline. Showing saved local data.")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+        let model = model
+        VStack(alignment: .leading, spacing: SkyAwareSpacing.standard) {
+            metricsStrip(model.secondaryMetrics)
+
+            if let message = model.weatherAvailability.message {
+                Text(message)
+                    .font(.caption)
+                    .todaySupportingText()
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            contentSurface
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier("summary-atmospheric-conditions")
-    }
-
-    private var contentSurface: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            metricsStrip
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .todayCardBackground(cornerRadius: SkyAwareRadius.card)
+        .accessibilityIdentifier("summary-atmospheric-conditions")
     }
 
     @ViewBuilder
-    private var metricsStrip: some View {
+    private func metricsStrip(_ metrics: [AtmosphericConditionsDisplayModel.Metric]) -> some View {
         if adaptiveLayout.usesVerticalMetricRows {
             VStack(alignment: .leading, spacing: SkyAwareSpacing.standard) {
-                ForEach(model.secondaryMetrics) { metric in
+                ForEach(metrics) { metric in
                     AtmosphericMetricColumn(metric: metric, layout: .stacked)
                 }
             }
         } else {
             ViewThatFits(in: .horizontal) {
-                AtmosphericMetricsGrid(metrics: model.secondaryMetrics)
-                AtmosphericMetricsStack(metrics: model.secondaryMetrics)
+                AtmosphericMetricsGrid(metrics: metrics)
+                AtmosphericMetricsStack(metrics: metrics)
             }
         }
     }
 }
 
 struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
+    enum WeatherAvailability: Sendable {
+        case available
+        case pending
+        case unavailable
+
+        var message: LocalizedStringResource? {
+            switch self {
+            case .available: nil
+            case .pending: "Waiting for local weather readings."
+            case .unavailable: "Local weather readings unavailable."
+            }
+        }
+    }
+
     struct Metric: Identifiable, Sendable, Equatable {
         enum Kind: String, Identifiable, Sendable {
             case aqi
@@ -111,12 +120,16 @@ struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
         var id: String { kind.id }
     }
 
+    let weatherAvailability: WeatherAvailability
     let secondaryMetrics: [Metric]
 
     init(
         weather: SummaryWeather?,
-        airQuality: AirQualityCurrentResponse? = nil
+        airQuality: AirQualityCurrentResponse? = nil,
+        isWeatherResolving: Bool = false
     ) {
+        weatherAvailability = weather != nil ? .available : (isWeatherResolving ? .pending : .unavailable)
+        let missingWeatherValue = weatherAvailability == .pending ? String(localized: "Pending") : "Unavailable"
         let visibility = weather.flatMap { Self.visibilityMetric($0.visibility) }
         let pressureTrend = weather.map { Self.pressureTrendMetric($0.pressureTrend) }
         let humidity = weather.map { Self.formatHumidity($0.humidity) }
@@ -143,7 +156,7 @@ struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
                 detail: visibility,
                 accessibilityValue: visibility.map {
                     "\(weather?.visibility.map(Self.formatVisibility) ?? "—"), \($0)"
-                } ?? "Unavailable",
+                } ?? missingWeatherValue,
                 rollValue: weather?.visibility?.converted(to: .miles).value
             ),
             .init(
@@ -154,7 +167,7 @@ struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
                 detail: pressureTrend?.label,
                 accessibilityValue: weather.map {
                     "\(Self.formatPressure($0.pressure)), \(pressureTrend?.label ?? "trend unavailable")"
-                } ?? "Unavailable",
+                } ?? missingWeatherValue,
                 rollValue: weather?.pressure.converted(to: .inchesOfMercury).value
             ),
             .init(
@@ -162,7 +175,7 @@ struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
                 title: "Humidity",
                 value: humidity ?? "—",
                 iconName: "humidity.fill",
-                accessibilityValue: humidity ?? "Unavailable",
+                accessibilityValue: humidity ?? missingWeatherValue,
                 rollValue: weather.map { $0.humidity * 100 }
             ),
             .init(
@@ -171,7 +184,7 @@ struct AtmosphericConditionsDisplayModel: Sendable, Equatable {
                 value: wind?.value ?? "—",
                 iconName: "wind",
                 detail: wind?.gust,
-                accessibilityValue: wind?.accessibilityValue ?? "Unavailable"
+                accessibilityValue: wind?.accessibilityValue ?? missingWeatherValue
             )
         ]
         secondaryMetrics = metrics
@@ -486,19 +499,12 @@ private struct AtmosphericMetricColumn: View {
     AtmosphericConditionsCard(weather: nil, airQuality: nil)
 }
 
-#Preview("Atmospheric Conditions - Cached Offline") {
-    AtmosphericConditionsCard(
-        weather: AtmosphericConditionsPreviewData.stormSupportive,
-        airQuality: nil,
-        isOffline: true
-    )
-}
-
 #Preview("Atmospheric Conditions - Resolving") {
-    AtmosphericConditionsCard(weather: nil, airQuality: nil)
-        .placeholder(true, animated: false)
-        .summaryResolving(true, todayContentState: .noCacheResolving, style: .subtle)
-        .allowsHitTesting(false)
+    AtmosphericConditionsCard(
+        weather: nil,
+        airQuality: AtmosphericConditionsPreviewData.hazardousAirQuality,
+        isWeatherResolving: true
+    )
 }
 
 #Preview("Atmospheric Conditions - Light Mode") {
