@@ -235,12 +235,12 @@ struct SummaryStatus: View {
             Label(statusText, systemImage: "location.fill")
                 .font(locationFont)
                 .foregroundStyle(.primary)
-                .contentTransition(.opacity)
+                // Keep one readable place name even during animated header updates.
+                .contentTransition(.identity)
                 .lineLimit(usesStackedConditionsLayout ? nil : 1)
                 .truncationMode(.tail)
 
         }
-        .animation(SkyAwareMotion.message(reduceMotion), value: statusText)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
