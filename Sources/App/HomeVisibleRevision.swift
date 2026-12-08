@@ -24,15 +24,22 @@ struct HomeVisibleRevision: Sendable, Equatable {
         struct Accepted: Sendable, Equatable {
             let observation: LocationSnapshot
             let risk: SPCDay1LocalRisk
+
+            func applicable(to source: SPCAcceptedDay1Convective?, at now: Date) -> Self? {
+                guard let source, source.id == risk.revision, source.source == risk.source,
+                      source.isEffective(at: now, newlyAcceptedSource: risk.source) else { return nil }
+                return self
+            }
         }
 
         static func select(
             request: Request?, evaluation: Evaluation?, canAssess: Bool, foreground: Bool,
             stationaryEvidenceStart: Date? = nil,
-            immediateAcceptance: Accepted? = nil
+            coreAcceptance: Accepted? = nil
         ) -> Self {
             guard let request else { return .unavailable }
-            if let accepted = immediateAcceptance,
+            // A committed assessment can replace a failed retained read, but only for its exact observation.
+            if let accepted = coreAcceptance,
                accepted.observation.hasSameObservation(as: request.observation),
                matches(accepted.risk, request: request) {
                 return .current(accepted.risk)

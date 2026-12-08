@@ -148,6 +148,48 @@ struct HomeViewRefreshTriggerTests {
 struct HomeVisibleRevisionTests {
     private let key = "h3:1|county:COC001|forecast:COZ001|fire:COZ201"
 
+    @Test("a matching successful Day 1 core acknowledgment recovers a failed retained assessment", arguments: [false, true])
+    @MainActor
+    func day1CoreAcknowledgmentRecoversRetainedFailure(undated: Bool) throws {
+        typealias Day1 = HomeVisibleRevision.Day1
+        let now = Date(timeIntervalSince1970: 1_000)
+        let source = SPCAcceptedDay1Convective(
+            issued: undated ? nil : now - 100, valid: undated ? nil : now - 50, expires: undated ? nil : now + 50,
+            acceptedAt: now - 10, stormCount: undated ? 0 : 1, severeCount: 0
+        )
+        let identity = try #require(source.source)
+        let point = LocationSnapshot(
+            coordinates: .init(latitude: 39, longitude: -104), timestamp: now - 5, accuracy: 5, h3Cell: 1
+        )
+        let request = Day1.Request(observation: point, revision: source.id)
+        let failure = Day1.Evaluation(request: request, risk: nil)
+        let risk = SPCDay1LocalRisk(
+            revision: source.id, source: identity, acceptedAt: source.acceptedAt,
+            storm: undated ? .allClear : .slight, severe: .allClear, latitude: 39, longitude: -104
+        )
+        let accepted = Day1.Accepted(observation: point, risk: risk)
+        func select(
+            _ request: Day1.Request?, _ evidence: Day1.Accepted?, at time: Date = now
+        ) -> Day1 {
+            .select(
+                request: request, evaluation: failure,
+                canAssess: source.isEffective(at: time, newlyAcceptedSource: nil), foreground: false,
+                coreAcceptance: evidence?.applicable(to: source, at: time)
+            )
+        }
+
+        #expect(select(request, nil) == .unavailable)
+        #expect(select(request, accepted) == .current(risk))
+        #expect(select(nil, accepted) == .unavailable)
+        #expect(select(.init(observation: point, revision: UUID()), accepted) == .unavailable)
+        let recapture = LocationSnapshot(
+            coordinates: point.coordinates, timestamp: point.timestamp + 1, accuracy: point.accuracy, h3Cell: point.h3Cell
+        )
+        #expect(select(.init(observation: recapture, revision: source.id), accepted) == .unavailable)
+        #expect(select(request, accepted, at: now - 11) == .unavailable)
+        if !undated { #expect(select(request, accepted, at: now + 50) == .unavailable) }
+    }
+
     @Test("Today uses one exact-point Day 1 readiness for both rows and the hero", arguments: [false, true], [false, true])
     @MainActor
     func day1Handoff(crossesCell: Bool, offline: Bool) throws {
@@ -218,7 +260,7 @@ struct HomeVisibleRevisionTests {
             storm: .allClear, severe: .allClear, latitude: destination.coordinates.latitude, longitude: -104
         )
         let accepted = Day1.Accepted(observation: destination, risk: undatedRisk)
-        #expect(Day1.select(request: next, evaluation: nil, canAssess: false, foreground: true, immediateAcceptance: accepted)
+        #expect(Day1.select(request: next, evaluation: nil, canAssess: false, foreground: true, coreAcceptance: accepted)
                 == .current(undatedRisk))
         let recapture = LocationSnapshot(
             coordinates: destination.coordinates, timestamp: destination.timestamp + 1,
@@ -234,7 +276,7 @@ struct HomeVisibleRevisionTests {
             stationaryEvidenceStart: recapture.timestamp
         ) == .pending)
         #expect(Day1.select(
-            request: stationary, evaluation: nil, canAssess: false, foreground: true, immediateAcceptance: accepted
+            request: stationary, evaluation: nil, canAssess: false, foreground: true, coreAcceptance: accepted
         ) == .unavailable)
 
         if crossesCell && !offline {

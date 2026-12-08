@@ -97,11 +97,8 @@ struct HomeView: View {
             day1Source.map { HomeVisibleRevision.Day1.Request(observation: point.withoutPlacemark, revision: $0.id) }
         }
         let canAssessDay1 = day1Source?.isEffective(at: now, newlyAcceptedSource: nil) == true
-        let immediateDay1 = refreshPipeline.acceptedDay1.flatMap { accepted in
-            // Undated empty evidence may display only for the run's exact accepted observation.
-            day1Source?.expires == nil
-                && day1Source?.isEffective(at: now, newlyAcceptedSource: accepted.risk.source) == true
-                ? accepted : nil
+        let acceptedDay1 = refreshPipeline.acceptedDay1.flatMap { accepted in
+            accepted.applicable(to: day1Source, at: now)
         }
         let isForeground = scenePhase == .active
         let priorDay1ObservationExpiry = day1Evaluation?.request.observation.timestamp
@@ -111,7 +108,7 @@ struct HomeView: View {
             foreground: isForeground,
             stationaryEvidenceStart: now < (priorDay1ObservationExpiry ?? .distantPast)
                 ? locationSession.stationaryEvidenceStart(for: point) : nil,
-            immediateAcceptance: immediateDay1
+            coreAcceptance: acceptedDay1
         )
         let loadDay1 = isForeground && canAssessDay1 ? day1Request : nil
         let placemarkDeadline = acceptedLocation?.previousPlacemarkWhileResolving?.observedAt

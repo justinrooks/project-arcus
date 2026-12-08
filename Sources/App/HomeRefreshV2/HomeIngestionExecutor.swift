@@ -590,14 +590,16 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                     environment.logger.error("Unable to check the committed Fire assessment")
                 }
             }
-            if slowFeedAdmission.maps || slowFeedAdmission.outlooks || revalidatingFire {
-                let scope: HomeIngestionProgressScope = slowFeedAdmission.maps || revalidatingFire
+            // Fire revalidation uses the same map batch and can also attempt Day 1 acquisition.
+            let syncMaps = slowFeedAdmission.maps || revalidatingFire
+            if syncMaps || slowFeedAdmission.outlooks {
+                let scope: HomeIngestionProgressScope = syncMaps
                     ? .lane(.slowProducts, refreshKey: context?.refreshKey)
                     : .outlook(refreshKey: context?.refreshKey)
                 await progress.report(.started(scope))
                 environment.logger.info("Running home ingestion slow-product sync mode=\(executionMode.logName, privacy: .public)")
                 slowFeedSyncOutcome = await syncSlowFeeds(
-                    maps: slowFeedAdmission.maps,
+                    maps: syncMaps,
                     outlooks: slowFeedAdmission.outlooks,
                     revalidatingFire: revalidatingFire,
                     includingFire: includingFire,
@@ -605,7 +607,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                     progress: progress,
                     executionMode: executionMode
                 )
-                awaitsImmediateDay1Commit = executionMode == .foreground && slowFeedAdmission.maps
+                awaitsImmediateDay1Commit = executionMode == .foreground && syncMaps
                     && Self.awaitsDay1Commit(slowFeedSyncOutcome?.map)
                 try await throwIfBackgroundDeadlineExceeded()
                 if environment.feedStateStore != nil {
