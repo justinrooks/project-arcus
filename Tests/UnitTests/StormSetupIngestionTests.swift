@@ -1009,7 +1009,7 @@ struct StormSetupIngestionTests {
             for: context,
             loadedAt: fixedNow.addingTimeInterval(-600)
         )
-        let executionContext = makeBackgroundExecutionContext(remainingWork: .seconds(10))
+        let executionContext = makeBackgroundExecutionContext(remainingWork: .seconds(3600))
         let task = Task { @MainActor in
             try await BackgroundRefreshExecutionContext.$current.withValue(executionContext) {
                 try await harness.executor.run(
@@ -1025,13 +1025,15 @@ struct StormSetupIngestionTests {
             }
         }
 
-        #expect(await waitUntil(timeout: 5) { await harness.query.requestCount() == 1 })
+        defer { task.cancel() }
+        try #require(await waitUntil(timeout: 30) { await gate.startedCount() == 1 })
         task.cancel()
         await #expect(throws: CancellationError.self) {
             try await task.value
         }
 
-        #expect(await gate.cancelledWaitCount() == 1)
+        // Returning the cancelled caller does not join the shared query worker.
+        try #require(await waitUntil(timeout: 30) { await gate.cancelledWaitCount() == 1 })
         #expect(await publications.values().count == 1)
         let persisted = try #require(await harness.projectionStore.projection(for: context))
         #expect(persisted.stormSetup == normalizedStormSetupDTO(cached))

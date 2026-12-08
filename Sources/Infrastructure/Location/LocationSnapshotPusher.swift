@@ -903,7 +903,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         guard let last = latestCompleteAcknowledgment[key.installationId],
               last.key == key, capturedAt > last.capturedAt else { return false }
         let age = now.timeIntervalSince(last.capturedAt)
-        // A clock rollback cannot establish that a retained renewal is still within cadence.
+        // A time before the acknowledged capture does not establish cadence.
         return age >= 0 && age < Self.unchangedCompleteRenewalAge
     }
 
@@ -1215,8 +1215,12 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         let now = nowProvider()
         if let key = preparedKeys[coalescingKey(for: request)] {
             let previous = latestCompleteAcknowledgment[request.installationId]
-            // ACK time protects work retained before the ACK. Only capture time governs renewal.
-            if let previous, request.requestedAt > previous.acknowledgedAt,
+            // A renewal that was due at admission must not become redundant on clock rollback.
+            let reachedRenewalAge = previous.map {
+                max(request.requestedAt, now).timeIntervalSince($0.capturedAt) >= Self.unchangedCompleteRenewalAge
+            } ?? false
+            // Also protect work retained before the current ACK.
+            if let previous, request.requestedAt > previous.acknowledgedAt, !reachedRenewalAge,
                suppressUnchangedComplete(key, capturedAt: context.capturedAt, now: now) {
                 logger.debug("Presence stage=suppressed reason=unchanged_signature_cadence")
                 throw TransferSuppressed.obsolete
@@ -1224,8 +1228,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
             let reason: String
             if let previous, previous.key.operation != key.operation {
                 reason = "geography_change"
-            } else if let previous, previous.key == key, context.capturedAt > previous.capturedAt,
-                      now.timeIntervalSince(previous.capturedAt) >= Self.unchangedCompleteRenewalAge {
+            } else if let previous, previous.key == key, context.capturedAt > previous.capturedAt, reachedRenewalAge {
                 reason = "scheduled_freshness"
             } else {
                 reason = "retry_recovery"

@@ -80,20 +80,36 @@ struct LocationManagerTests {
     func scheduledOneShotOwnsCallback(cancelled: Bool) async throws {
         let core = StubAuthorizationManager(status: .authorizedAlways)
         let accepted = Mutex(0)
+        let timeouts = ManualTimeouts()
         var assertions = 0
         let manager = LocationManager(manager: core, onUpdate: { _ in .rejected }, onBackgroundUpdate: { _ in
             accepted.withLock { $0 += 1 }
             return .accepted
-        })
+        }, oneShotTimeoutSleep: timeouts.sleep)
         manager.runBackgroundPresence = { _ in assertions += 1; return .rejected }
         manager.updateMode(for: .background)
         let task = Task {
-            await BackgroundRefreshExecutionContext.$current.withValue(.init(budget: .standard(start: .now))) {
+            let start = ContinuousClock.now
+            let grant = BackgroundRefreshBudget(start: start, completionDeadline: start + .seconds(3600),
+                                                finalizationReserve: .zero)
+            return await BackgroundRefreshExecutionContext.$current.withValue(.init(budget: grant)) {
                 await manager.refreshCurrentLocation(timeout: 3)
             }
         }
         defer { task.cancel() }
-        try #require(await waitUntil { core.requestLocationCount == 1 })
+        let registrations = timeouts.started
+        let timeoutID = try #require(try await withTimeout(timeout: 30) {
+            var starts = registrations.makeAsyncIterator()
+            return await starts.next()
+        })
+        // This watchdog only unwinds a broken waiter, including during callback acceptance.
+        let watchdog = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            Issue.record("Scheduled waiter did not finish after explicit callback delivery or cancellation")
+            timeouts.expire(timeoutID)
+        }
+        defer { watchdog.cancel() }
+        #expect(core.requestLocationCount == 1)
         if cancelled {
             task.cancel()
             #expect(await task.value == false)
@@ -2996,7 +3012,8 @@ struct LocationSessionTests {
         #expect(await pusher.enqueueEnrichment(older, source: .foregroundLocationChange, reason: .locationResolved) == false)
         #expect(await pusher.enqueueEnrichment(latest, source: .foregroundLocationChange, reason: .locationResolved) == false)
         #expect(await transport.recordedPayloads().isEmpty)
-        let budget = PendingLocationUploadDrainBudget(uploadQuota: 1, deadline: .now + .seconds(10))
+        // The storage failure and recovery, not grant expiration, drive this scenario.
+        let budget = PendingLocationUploadDrainBudget(uploadQuota: 1, deadline: .now + .seconds(3600))
         #expect(await pusher.drainPendingUploads(using: budget) == .remaining)
         #expect(await transport.recordedPayloads().isEmpty)
 
@@ -3130,10 +3147,11 @@ struct LocationSessionTests {
 
     @Test("complete cadence follows latest acknowledgment and preserves recovery",
           arguments: ["stationary", "county", "forecast", "fire", "h3", "freshness", "clock_rollback",
-                      "partial", "lost_ack", "restart"])
+                      "partial_clock_rollback", "partial", "lost_ack", "restart"])
     func completePresenceCadence(scenario: String) async throws {
         let suite = "complete-cadence-\(UUID())"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let queueStore = UserDefaultsLocationUploadQueueStore(suiteName: suite, key: "queue")
         let start = Date.now.addingTimeInterval(-3600)
         let hasher = SwiftyH3Hasher()
         let cell = try hasher.h3Cell(for: .init(latitude: 39.7392, longitude: -104.9903))
@@ -3147,7 +3165,7 @@ struct LocationSessionTests {
                 installationIdProvider: { "cadence" }, locationUploadEnabledProvider: { true },
                 authorizationStatusProvider: { .authorizedAlways }, accuracyAuthorizationProvider: { .fullAccuracy },
                 nowProvider: { clock.withLock { $0 } }, retryDelaysSeconds: [0],
-                queueStore: UserDefaultsLocationUploadQueueStore(suiteName: suite, key: "queue"))
+                queueStore: queueStore)
         }
         var pusher = makePusher()
         let original = durableContext(timestamp: start, h3Cell: cell, forecastZone: "COZ040")
@@ -3167,7 +3185,12 @@ struct LocationSessionTests {
                 reason: .locationResolved) == false)
             #expect(await transport.recordedPayloads().count == 1)
         }
-        let elapsed = ["freshness", "clock_rollback"].contains(scenario) ? 3600.0 : 40
+        let rollbackAge: TimeInterval? = switch scenario {
+        case "clock_rollback": -1
+        case "partial_clock_rollback": 3599
+        default: nil
+        }
+        let elapsed = scenario == "freshness" || rollbackAge != nil ? 3600.0 : 40
         clock.withLock { $0 = start.addingTimeInterval(elapsed) }
         let capture = start.addingTimeInterval(elapsed - (scenario == "freshness" ? 0.5 : 0))
         let current = durableContext(timestamp: capture,
@@ -3181,16 +3204,19 @@ struct LocationSessionTests {
             await pusher.enqueuePresence(current.snapshot, source: .foregroundLocationChange, reason: .locationChanged)
             await transport.restoreConnectivity()
         }
-        if scenario == "clock_rollback" {
+        if let rollbackAge {
             let retained = await LocationSnapshotPusher.$callerOwnsDrain.withValue(true) {
                 await pusher.enqueueEnrichment(current, source: .foregroundLocationChange, reason: .locationResolved,
                     waitForDelivery: false, isCurrent: { true })
             }
-            #expect(retained)
-            #expect(await pusher.hasRecoverableUploads())
+            try #require(retained)
+            let pending = try #require(await queueStore.loadPendingRequests().first)
+            #expect(pending.requestedAt == start + 3600)
+            #expect(pending.operation == .locationSnapshot(context: PersistedLocationContext(current)))
             #expect(await transport.recordedCaptures() == [start])
-            clock.withLock { $0 = start - 1 }
+            clock.withLock { $0 = start + rollbackAge }
             await pusher.drainPendingUploads()
+            #expect(await queueStore.loadPendingRequests().isEmpty)
         } else {
             await pusher.enqueue(current, source: .foregroundLocationChange, reason: .locationResolved)
         }
