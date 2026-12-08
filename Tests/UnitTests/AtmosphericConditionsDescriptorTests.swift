@@ -125,6 +125,45 @@ struct AtmosphericConditionsDescriptorTests {
         #expect(model.secondaryMetrics[2].value == "—")
     }
 
+    @Test("weather resolution preserves accepted readings and retires them without hiding AQI")
+    func weatherAvailabilityTracksApplicableEvidence() {
+        let airQuality = AirQualityCurrentResponse(
+            aqi: 42, category: .init(identifier: 1, name: "Good"),
+            primaryPollutant: nil, observedAt: .now, sourceIdentifier: "fixture"
+        )
+        let weather = sampleWeather()
+        let current = AtmosphericConditionsDisplayModel(weather: weather, airQuality: airQuality)
+        let refreshing = AtmosphericConditionsDisplayModel(
+            weather: weather, airQuality: airQuality, isWeatherResolving: true
+        )
+        #expect(current.weatherAvailability == .available)
+        #expect(refreshing == current)
+
+        let pending = AtmosphericConditionsDisplayModel(
+            weather: nil, airQuality: airQuality, isWeatherResolving: true
+        )
+        #expect(pending.weatherAvailability == .pending)
+        #expect(pending.secondaryMetrics.map(\.id) == current.secondaryMetrics.map(\.id))
+        #expect(pending.secondaryMetrics.first == current.secondaryMetrics.first)
+        #expect(pending.secondaryMetrics.dropFirst().allSatisfy {
+            $0.value == "—" && $0.accessibilityValue == "Pending" && $0.rollValue == nil
+        })
+
+        let accepted = AtmosphericConditionsDisplayModel(
+            weather: sampleWeather(humidity: 0.6), airQuality: airQuality
+        )
+        #expect(accepted.weatherAvailability == .available)
+        #expect(accepted.secondaryMetrics.map(\.id) == pending.secondaryMetrics.map(\.id))
+        #expect(accepted.secondaryMetrics.first { $0.kind == .humidity }?.value == "60%")
+
+        let unavailable = AtmosphericConditionsDisplayModel(weather: nil)
+        #expect(unavailable.weatherAvailability == .unavailable)
+        #expect(unavailable.secondaryMetrics.map(\.id) == pending.secondaryMetrics.map(\.id))
+        #expect(unavailable.secondaryMetrics.allSatisfy {
+            $0.value == "—" && $0.accessibilityValue == "Unavailable" && $0.rollValue == nil
+        })
+    }
+
     @Test("visibility and pressure trends map independently")
     func visibilityAndPressureTrendsAreMappedIndependently() {
         let reduced = AtmosphericConditionsDisplayModel(weather: sampleWeather(), airQuality: nil)
