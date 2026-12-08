@@ -4503,9 +4503,9 @@ private func waitUntilLocationSnapshot(
 }
 
 extension LocationProviderTests {
-    @Test("nonaccepted v3 presence clears pending work without successful-transfer deduplication",
-          arguments: ["accepted", "ignored", "stale"])
-    func v3PresenceAcknowledgment(status: String) async throws {
+    @Test("only accepted V3/V4 presence establishes exact-capture and complete cadence baselines",
+          arguments: ["accepted", "ignored", "stale"], [false, true])
+    func presenceAcknowledgment(status: String, v4: Bool) async throws {
         let http = ConsentHTTP()
         await http.presenceResponse(status)
         let consent = isolatedConsentStore()
@@ -4513,19 +4513,23 @@ extension LocationProviderTests {
         let base = URL(string: "https://arcus.example.com")!
         let pending = InMemoryUploadQueueStore()
         let pusher = LocationSnapshotPusher(
-            locationUploader: HTTPLocationSnapshotUploader(baseURL: base, http: http, enrollment: enrollment, consent: consent),
+            locationUploader: HTTPLocationSnapshotUploader(baseURL: base, http: http, enrollment: enrollment,
+                consent: consent, protocolVersion: v4 ? .geographyInvalidatingV4 : .legacyV3),
             preferenceUploader: HTTPDevicePreferenceSyncUploader(baseURL: base, http: http, enrollment: enrollment, consent: consent),
             apnsTokenProvider: { "" }, installationIdProvider: { "f0465f55-f0a2-48a0-aac0-6a5c48a95891" },
             subscriptionStatusProvider: { true }, mesoNotificationEnabledProvider: { true },
             locationUploadEnabledProvider: { true }, authorizationStatusProvider: { .authorizedWhenInUse }, accuracyAuthorizationProvider: { .fullAccuracy },
             retryDelaysSeconds: [0], dedupeWindowSeconds: 60, queueStore: pending
         )
-        let context = makeContext()
+        let capturedAt = Date.now.addingTimeInterval(-10)
+        let context = makeContext(timestamp: capturedAt)
         await pusher.enqueue(context, source: .manualRefresh, reason: .locationResolved)
         #expect(await pending.current().isEmpty)
         await pusher.enqueue(context, source: .manualRefresh, reason: .locationResolved)
-        let presence = await http.recorded().filter { $0.path == "/v3/devices/location-snapshots" }
-        #expect(presence.count == (status == "accepted" ? 1 : 2))
+        #expect(await pending.current().isEmpty)
+        await pusher.enqueue(makeContext(timestamp: capturedAt + 1), source: .manualRefresh, reason: .locationResolved)
+        let presence = await http.recorded().filter { $0.path == (v4 ? "/v4" : "/v3") + "/devices/location-snapshots" }
+        #expect(presence.count == (status == "accepted" ? 1 : 3))
         #expect(await pending.current().isEmpty)
     }
 }
