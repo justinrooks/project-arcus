@@ -13,6 +13,7 @@ import ArcusCore
 enum HomeIngestionProgressScope: Sendable, Hashable {
     case location(HomeIngestionLane)
     case lane(HomeIngestionLane, refreshKey: LocationContext.RefreshKey? = nil)
+    case day1Products
     case fireProducts(refreshKey: LocationContext.RefreshKey?)
     case outlook(refreshKey: LocationContext.RefreshKey?)
 }
@@ -63,6 +64,7 @@ struct HomeIngestionProgress: Sendable {
 typealias HomeIngestionProgressHandler = @Sendable (HomeIngestionProgress) async -> Void
 
 struct HomeIngestionCorePublication: Sendable, Equatable {
+    var acceptedDay1: HomeVisibleRevision.Day1.Accepted? = nil
     let locationSnapshot: LocationSnapshot?
     let refreshKey: LocationContext.RefreshKey?
     let hasAcceptedCoreSnapshot: Bool
@@ -575,6 +577,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
 
         var slowFeedSyncOutcome: SlowFeedSyncOutcome?
         var revalidatingFire = false
+        var awaitsImmediateDay1Commit = false
         if plan.lanes.contains(.slowProducts) {
             await loadSlowFeedFreshness(now: now)
             let includingFire = !isMovementOnly || retainedFire == nil
@@ -602,6 +605,8 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                     progress: progress,
                     executionMode: executionMode
                 )
+                awaitsImmediateDay1Commit = executionMode == .foreground && slowFeedAdmission.maps
+                    && Self.awaitsDay1Commit(slowFeedSyncOutcome?.map)
                 try await throwIfBackgroundDeadlineExceeded()
                 if environment.feedStateStore != nil {
                     await loadSlowFeedFreshness(now: Date())
@@ -826,20 +831,16 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
                 } else {
                     acceptedWeather = false
                 }
-                await progress.publish(
-                    HomeIngestionPublication(
-                        runID: progress.runID,
-                        stage: .core(
-                            .init(
-                                snapshot: snapshot,
-                                acknowledgedProjection: acknowledgement.record,
-                                hasAcceptedCoreSnapshot: acceptedWeather || (readsConvectiveRisk
-                                    ? slowProductDecision.advancesCoreAcceptance
-                                    : acknowledgement.acceptedDay1Risk != nil)
-                            )
-                        )
-                    )
+                var publication = HomeIngestionCorePublication(
+                    snapshot: snapshot,
+                    acknowledgedProjection: acknowledgement.record,
+                    hasAcceptedCoreSnapshot: acceptedWeather || (readsConvectiveRisk
+                        ? slowProductDecision.advancesCoreAcceptance : acknowledgement.acceptedDay1Risk != nil)
                 )
+                if let risk = acknowledgement.acceptedDay1Risk {
+                    publication.acceptedDay1 = .init(observation: context.snapshot, risk: risk)
+                }
+                await progress.publish(.init(runID: progress.runID, stage: .core(publication)))
             }
         } else {
             await progress.publish(
@@ -850,6 +851,7 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             )
         }
 
+        if awaitsImmediateDay1Commit { await progress.report(.completed(.day1Products)) }
         freshness.lastResolvedRefreshKey = snapshot.refreshKey
 
         let coreSnapshot = snapshot
@@ -1345,23 +1347,35 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
     ) async -> SlowFeedSyncOutcome {
         await HTTPExecutionMode.$current.withValue(executionMode) {
             async let mapOutcome: SpcMapSyncOutcome? = {
+                let tracksDay1 = maps && executionMode == .foreground
+                if tracksDay1 { await progress.report(.started(.day1Products)) }
+                let outcome: SpcMapSyncOutcome?
                 if revalidatingFire || (maps && includingFire) {
                     let scope = HomeIngestionProgressScope.fireProducts(refreshKey: refreshKey)
                     await progress.report(.started(scope))
-                    let outcome = if revalidatingFire {
+                    outcome = if revalidatingFire {
                         await environment.spcSync.revalidateMapProductsForFireProjection()
                     } else {
                         await environment.spcSync.syncMapProductsOutcome()
                     }
                     await progress.report(.completed(scope))
-                    return outcome
+                } else {
+                    outcome = maps ? await environment.spcSync.syncMapProductsWithoutFire() : nil
                 }
-                if maps { return await environment.spcSync.syncMapProductsWithoutFire() }
-                return nil
+                if tracksDay1 && !Self.awaitsDay1Commit(outcome) {
+                    await progress.report(.completed(.day1Products))
+                }
+                return outcome
             }()
             async let outlookOutcome = outlooks ? environment.spcSync.syncConvectiveOutlooks() : nil
             return await .init(map: mapOutcome, outlook: outlookOutcome)
         }
+    }
+
+    /// Empty revisions that cannot seed a retained lookup can still publish at the accepting run's core commit.
+    private static func awaitsDay1Commit(_ outcome: SpcMapSyncOutcome?) -> Bool {
+        guard outcome?.convective == .accepted, case .acceptedAllClear = outcome?.convectiveSource else { return false }
+        return true
     }
 
     private func refreshWeatherIfNeeded(

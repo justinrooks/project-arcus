@@ -6136,6 +6136,15 @@ struct HomeRefreshPipelineTests {
         try #require(source.generation == 1)
         try #require(await store.projection(for: destination) == nil)
 
+        // The foreground display can assess the new point without a regional row or a transport request.
+        let retained = try #require(await store.retainedDay1Risk(for: destination.snapshot))
+        let storedRevision = try SpcMapBatchPersistenceRepo.acceptedDay1Revision(in: ModelContext(container))
+        let acceptedRevision = try #require(storedRevision)
+        #expect(retained.storm == .marginal)
+        #expect(retained.severe == .tornado(probability: 0.02))
+        #expect(retained.revision == acceptedRevision.id && retained.acceptedAt == acceptedRevision.acceptedAt)
+        #expect(try await store.projection(for: destination) == nil)
+
         let publications = PipelinePublicationRecorder()
         let snapshot = try await refresh(
             .foregroundLocationChange, at: destination, with: providers.futureOnly,
@@ -6165,6 +6174,7 @@ struct HomeRefreshPipelineTests {
         #expect(core.stormRisk == projected.stormRisk)
         #expect(core.severeRisk == projected.severeRisk)
         #expect(core.fireRisk == projected.fireRisk)
+        #expect(core.acceptedDay1 == .init(observation: destination.snapshot, risk: retained))
         let widget = try #require(widgets.lastInput())
         #expect(widget.publication?.projection == projected)
         #expect(widget.riskSnapshotTimestamp == priorWidgetTime)

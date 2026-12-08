@@ -12,6 +12,8 @@ extension HomeView {
         let locationDisplayName: String?
         let stormRisk: StormRiskLevel?
         let severeRisk: SevereWeatherThreat?
+        let day1: SummaryResolutionState.Day1Readiness
+        let intensityProjection: HomeProjectionRecord?
         let fireRisk: FireRiskLevel?
         let previousFireRisk: FireRiskLevel?
         let localFireAssessment: SummaryResolutionState.LocalFireAssessment
@@ -27,7 +29,10 @@ extension HomeView {
         let isCurrentContextResolvedInPipeline: Bool
         let isCurrentContextCommittedAlertSnapshot: Bool
 
-        var hasCachedContent: Bool { projection != nil || fireRisk != nil || previousFireRisk != nil }
+        var hasCachedContent: Bool {
+            projection != nil || fireRisk != nil || previousFireRisk != nil
+                || (day1 == .settled && (stormRisk != nil || severeRisk != nil))
+        }
 
         init(
             visibleRevision: HomeVisibleRevision?,
@@ -50,7 +55,8 @@ extension HomeView {
             now: Date,
             acceptedLocation: LocationSnapshot? = nil,
             fire: HomeVisibleRevision.Fire = .legacy,
-            historicalCutoff: Date? = nil
+            historicalCutoff: Date? = nil,
+            day1: HomeVisibleRevision.Day1 = .regional
         ) {
             func appliesToAcceptedLocation(_ h3Cell: Int64) -> Bool {
                 acceptedLocation?.h3Cell.map { $0 == h3Cell } ?? true
@@ -118,8 +124,23 @@ extension HomeView {
             } else {
                 locationDisplayName = acceptedName
             }
-            self.stormRisk = visibleRevision?.stormRisk ?? (isUITestStaticMode ? pipelineStormRisk : nil)
-            self.severeRisk = visibleRevision?.severeRisk ?? (isUITestStaticMode ? pipelineSevereRisk : nil)
+            switch day1 {
+            case .regional:
+                self.day1 = .untracked
+                self.stormRisk = visibleRevision?.stormRisk ?? (isUITestStaticMode ? pipelineStormRisk : nil)
+                self.severeRisk = visibleRevision?.severeRisk ?? (isUITestStaticMode ? pipelineSevereRisk : nil)
+                self.intensityProjection = projection
+            case .pending, .unavailable:
+                self.day1 = day1 == .pending ? .pending : .settled
+                self.stormRisk = nil
+                self.severeRisk = nil
+                self.intensityProjection = nil
+            case .current(let risk):
+                self.day1 = .settled
+                self.stormRisk = risk.storm
+                self.severeRisk = risk.severe
+                self.intensityProjection = projection?.convectiveSourceToken == risk.source.persistenceToken ? projection : nil
+            }
             switch fire {
             case .legacy:
                 self.localFireAssessment = .untracked

@@ -32,13 +32,14 @@ struct PrimaryAwarenessPanel: View {
             fireRisk: fireRisk,
             alerts: alerts,
             todayContentState: todayContentState,
-            isStormRiskResolving: resolutionState.isResolving(.stormRisk),
-            isSevereRiskResolving: resolutionState.isResolving(.severeRisk),
+            isStormRiskResolving: stormResolving,
+            isSevereRiskResolving: severeResolving,
             isFireRiskResolving: resolutionState.isFireRiskResolving,
             isOffline: showsOfflineToken,
             winter: winter?.projection,
             hasHistoricalFire: previousFireRisk != nil,
-            isLocalFireAssessmentResolving: resolutionState.localFireAssessment == .pending
+            isLocalFireAssessmentResolving: resolutionState.localFireAssessment == .pending,
+            isLocalDay1AssessmentResolving: resolutionState.day1 == .pending
         )
     }
 
@@ -199,19 +200,11 @@ struct PrimaryAwarenessPanel: View {
     }
 
     private var stormResolving: Bool {
-        SummaryView.showsRiskResolvingPlaceholder(
-            hasRiskValue: stormRisk != nil,
-            todayContentState: todayContentState,
-            showsOfflineToken: showsOfflineToken
-        )
+        stormRisk == nil && resolutionState.isDay1Resolving(.stormRisk, offline: showsOfflineToken)
     }
 
     private var severeResolving: Bool {
-        SummaryView.showsRiskResolvingPlaceholder(
-            hasRiskValue: severeRisk != nil,
-            todayContentState: todayContentState,
-            showsOfflineToken: showsOfflineToken
-        )
+        severeRisk == nil && resolutionState.isDay1Resolving(.severeRisk, offline: showsOfflineToken)
     }
 
     private var fireResolving: Bool {

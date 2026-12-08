@@ -31,6 +31,12 @@ extension SummarySection {
 }
 
 struct SummaryResolutionState: Equatable {
+    enum Day1Readiness {
+        case untracked
+        case pending
+        case settled
+    }
+
     enum LocalFireAssessment {
         case untracked
         case pending
@@ -40,6 +46,8 @@ struct SummaryResolutionState: Equatable {
     var resolvingSections: Set<SummarySection> = []
     var activeSections: Set<SummarySection> = []
     var localFireAssessment: LocalFireAssessment = .untracked
+    var day1: Day1Readiness = .untracked
+    var isDay1ProductResolving = false
     var isFireProductResolving = false
 
     var isFireRiskResolving: Bool {
@@ -50,6 +58,14 @@ struct SummaryResolutionState: Equatable {
 
     func isResolving(_ section: SummarySection) -> Bool {
         resolvingSections.contains(section)
+    }
+
+    func isDay1Resolving(_ section: SummarySection, offline: Bool) -> Bool {
+        switch day1 {
+        case .pending: true
+        case .settled: !offline && isDay1ProductResolving
+        case .untracked: !offline && isResolving(section)
+        }
     }
 
     func showsActivity(_ section: SummarySection) -> Bool {

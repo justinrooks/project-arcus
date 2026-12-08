@@ -1010,17 +1010,33 @@ actor HomeProjectionStore {
     }
 
     func day1Risk(for context: LocationContext, newlyAcceptedSource: SpcMapSourceIdentity?) async -> HomeDay1RiskQuery {
+        day1Risk(for: context.snapshot, newlyAcceptedSource: newlyAcceptedSource)
+    }
+
+    /// Retained geometry does not require a regional context, nor may it reuse an undated empty.
+    func retainedDay1Risk(for observation: LocationSnapshot) -> SPCDay1LocalRisk? {
+        guard case .available(let risk) = day1Risk(for: observation, newlyAcceptedSource: nil) else { return nil }
+        return risk
+    }
+
+    private func day1Risk(
+        for observation: LocationSnapshot, newlyAcceptedSource: SpcMapSourceIdentity?
+    ) -> HomeDay1RiskQuery {
+        guard !Task.isCancelled else { return .unavailable }
         guard modelContainer.schema.entities.contains(where: { $0.name == "SPCAcceptedDay1Convective" }) else {
             return .unsupported
         }
         do {
             let risk = try SpcMapBatchPersistenceRepo.day1CommitLock.withLock {
-                try SpcMapBatchPersistenceRepo.acceptedDay1Risk(
-                    in: ModelContext(modelContainer), for: context.snapshot.coordinates, at: .now,
+                try Task.checkCancellation()
+                return try SpcMapBatchPersistenceRepo.acceptedDay1Risk(
+                    in: ModelContext(modelContainer), for: observation.coordinates, at: .now,
                     newlyAcceptedSource: newlyAcceptedSource
                 )
             }
             return risk.map(HomeDay1RiskQuery.available) ?? .unavailable
+        } catch is CancellationError {
+            return .unavailable
         } catch {
             Logger.appHomeRefresh.error("Unable to assess accepted Day 1 convective geometry")
             return .unavailable
