@@ -1612,6 +1612,91 @@ struct LocationProviderTests {
         #expect(await queue.loadPendingRequests().isEmpty)
     }
 
+    private actor PreferenceWriteFailingOutbox: LocationUploadQueueStoring {
+        let backing: FileLocationUploadQueueStore
+        private(set) var writeAttempts = 0
+
+        init(backing: FileLocationUploadQueueStore) { self.backing = backing }
+
+        func loadPendingRequests() async throws -> [PersistedLocationUploadRequest] {
+            try await backing.loadPendingRequests()
+        }
+
+        func savePendingRequests(_ requests: [PersistedLocationUploadRequest]) async throws {
+            writeAttempts += 1
+            if requests.contains(where: { if case .preferenceSync = $0.operation { true } else { false } }) {
+                throw URLError(.cannotWriteToFile)
+            }
+            try await backing.savePendingRequests(requests)
+        }
+    }
+
+    private final class FallbackExecutionLifetime: Sendable {
+        let completion: AsyncStream<Void>.Continuation
+
+        init(_ completion: AsyncStream<Void>.Continuation) { self.completion = completion }
+        func isEligible() -> Bool { true }
+        deinit { completion.finish() }
+    }
+
+    @Test("consent-only recovery leaves a committed and queued location for its normal drain")
+    func preferenceFallbackDoesNotStartQueuedLocation() async throws {
+        let suite = "consent-only-isolation-\(UUID())"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "pending.json")
+        let id = "f0465f55-f0a2-48a0-aac0-6a5c48a95891"
+        let disk = FileLocationUploadQueueStore(fileURL: file, legacySuite: suite, legacyKey: "pending")
+        let queue = PreferenceWriteFailingOutbox(backing: disk)
+        let consent = InstallationConsentStore(suiteName: suite, settings: {
+            .init(isSubscribed: true, mesoNotificationsEnabled: false,
+                  locationSharingEnabled: true, locationAuthorization: .always)
+        }, markerExists: { false }, createMarker: {}, accuracy: { .fullAccuracy }, now: { .distantPast })
+        let http = ConsentHTTP()
+        let locations = MockSnapshotUploader()
+        let pusher = LocationSnapshotPusher(locationUploader: locations,
+            preferenceUploader: HTTPDevicePreferenceSyncUploader(baseURL: URL(string: "https://arcus.example.com")!,
+                http: http, enrollment: enrolledTestCoordinator(), consent: consent),
+            apnsTokenProvider: { "eligible-token" }, installationIdProvider: { id },
+            locationUploadEnabledProvider: { true }, authorizationStatusProvider: { .authorizedAlways },
+            accuracyAuthorizationProvider: { .fullAccuracy }, retryDelaysSeconds: [0], queueStore: queue)
+        let coordinates = CLLocationCoordinate2D(latitude: 35.4676, longitude: -97.5164)
+        let snapshot = LocationSnapshot(coordinates: coordinates, timestamp: .now - 1, accuracy: 20,
+                                        h3Cell: try SwiftyH3Hasher().h3Cell(for: coordinates))
+        try #require(await pusher.retainPresence(snapshot, source: .foregroundLocationChange))
+        let retained = try await disk.loadPendingRequests()
+        try #require(retained.count == 1)
+        let retainedBytes = try Data(contentsOf: file)
+        #expect(await locations.uploadedPayloads().isEmpty)
+
+        let executionFinished = AsyncStream<Void>.makeStream()
+        func syncPreference() async {
+            let lifetime = FallbackExecutionLifetime(executionFinished.continuation)
+            await LocationSnapshotPusher.$executionIsEligible.withValue({ lifetime.isEligible() }) {
+                await pusher.enqueuePreferenceSync(source: .settingsPreference, requestReason: .preferenceChanged,
+                                                   forceUpload: true, detail: "consent-only-isolation")
+            }
+        }
+        await syncPreference()
+        // An unstructured drain inherits the eligibility closure. Wait until that execution
+        // and any inherited work have released it, rather than racing a negative assertion.
+        _ = try await withTimeout(timeout: 5) {
+            var iterator = executionFinished.stream.makeAsyncIterator()
+            return await iterator.next()
+        }
+        #expect(await http.recorded().map(\.path) == ["/v3/devices/preferences"])
+        #expect(!consent.hasPendingPreferenceIntent)
+        #expect(await locations.uploadedPayloads().isEmpty)
+        #expect(await queue.writeAttempts == 2)
+        #expect(try Data(contentsOf: file) == retainedBytes)
+        #expect(try await disk.loadPendingRequests() == retained)
+
+        await pusher.drainPendingUploads()
+        #expect(await locations.uploadedPayloads().map(\.capturedAt) == [snapshot.timestamp])
+        #expect(try await disk.loadPendingRequests().isEmpty)
+    }
+
     private actor CancellableLocationTransport: LocationSnapshotUploading {
         private(set) var started = false
         private(set) var cancelled = false

@@ -667,7 +667,7 @@ actor LocationSnapshotPusher: LocationUploadCoordinating, LocationPresenceEnqueu
         defer {
             preparedKeys.removeValue(forKey: key)
             isProcessing = false
-            if !Self.callerOwnsDrain { scheduleQueuedProcessingIfNeeded() }
+            // Queued location work belongs to its next eligible drain, not this consent attempt.
         }
         let work = QueuedUpload(request: request, coalescingKey: key, semanticDedupeKey: nil,
             reason: request.reason, source: request.source.rawValue)
