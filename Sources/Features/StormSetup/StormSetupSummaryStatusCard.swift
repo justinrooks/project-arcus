@@ -6,57 +6,49 @@
 import SwiftUI
 
 struct StormSetupSummaryStatusCard: View {
+    @State private var showsAnalysisActivity = false
+
     let presentation: StormSetupSummaryStatusPresentation
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Storm Setup", systemImage: "cloud.bolt.fill")
-                .symbolVariant(.fill)
-                .todaySectionLabel()
+            StormSetupSummaryHeader(isActive: presentation.showsProgress) {
+                showsAnalysisActivity = $0
+            }
 
             HStack(alignment: .top, spacing: 10) {
-                statusSymbol
+                if !presentation.showsProgress {
+                    Image(systemName: presentation.symbolName)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .accessibilityHidden(true)
+                }
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(presentation.title)
-                        .font(.headline)
+                        .font(.headline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
 
                     Text(presentation.message)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .todaySupportingText()
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .todayCardBackground(
-            cornerRadius: SkyAwareRadius.card,
-            darkShadowOpacity: 0.03,
-            darkShadowRadius: 4,
-            darkShadowY: 1
-        )
+        .padding(16)
+        .todayCardBackground(cornerRadius: SkyAwareRadius.card)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Storm Setup")
-        .accessibilityValue(presentation.accessibilityValue)
+        .accessibilityValue(
+            showsAnalysisActivity && presentation.showsProgress
+                ? String(localized: "\(presentation.accessibilityValue). Refreshing Storm Setup")
+                : presentation.accessibilityValue
+        )
         .accessibilityIdentifier("summary-storm-setup-status-card")
-    }
-
-    @ViewBuilder
-    private var statusSymbol: some View {
-        if presentation.showsProgress {
-            TodayActivityDot(isActive: true, accessibilityLabel: "Refreshing Storm Setup")
-                .frame(width: 20, height: 20)
-                .accessibilityHidden(true)
-        } else {
-            Image(systemName: presentation.symbolName)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 20, height: 20)
-                .accessibilityHidden(true)
-        }
     }
 }
 

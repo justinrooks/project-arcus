@@ -38,6 +38,7 @@
         "SkyAwareUITests\/testSettingsShowsNotificationAvailabilityCopyWhenAuthorizationAuthorized()",
         "SkyAwareUITests\/testSettingsShowsNotificationPendingCopyWhenAuthorizationNotDetermined()",
         "SkyAwareUITests\/testSettingsShowsNotificationRecoveryCopyWhenAuthorizationDenied()",
+        "SkyAwareUITests\/testStormSetupActivityTransitionsToResolvedGuidance()",
         "SkyAwareUITests\/testStormSetupCompactStatesExposeNoninteractiveSemantics()",
         "SkyAwareUITests\/testStormSetupDiagnosticsForceDisplayOverridesDisabledFeature()",
         "SkyAwareUITests\/testStormSetupRemainsUsableAtAccessibilityTextSize()",

@@ -1339,53 +1339,11 @@ final class SkyAwareUITests: XCTestCase {
 
     @MainActor
     func testTodayAcceptedMotionPreservesReadingsAndWarningSemantics() throws {
-        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
-        settings.launch()
-        let motionSetting = settings.switches["Reduce Motion"]
-        if !motionSetting.exists {
-            let motion = settings.staticTexts["Motion"]
-            if !motion.exists {
-                let accessibility = settings.staticTexts["Accessibility"]
-                for _ in 0..<4 where !accessibility.isHittable {
-                    settings.swipeUp()
-                }
-                XCTAssertTrue(accessibility.isHittable)
-                accessibility.tap()
-            }
-            XCTAssertTrue(motion.waitForExistence(timeout: 10))
-            motion.tap()
-        }
-        XCTAssertTrue(motionSetting.waitForExistence(timeout: 10))
-        let originalMotionValue = try XCTUnwrap(motionSetting.value as? String)
-        let restingFrame = motionSetting.frame
-        func setReduceMotion(_ value: String) {
-            settings.activate()
-            guard motionSetting.value as? String != value else { return }
-            // Settings can report the row while its outgoing app-switch animation still offsets it.
-            let settled = XCTNSPredicateExpectation(
-                predicate: NSPredicate { element, _ in (element as? XCUIElement)?.frame == restingFrame },
-                object: motionSetting
-            )
-            guard XCTWaiter.wait(for: [settled], timeout: 5) == .completed else {
-                XCTFail("Expected the Reduce Motion row to settle after switching to Settings.")
-                return
-            }
-            // Settings exposes the full row as a switch. The control itself is at the trailing edge.
-            motionSetting.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-            let changed = XCTNSPredicateExpectation(
-                predicate: NSPredicate(format: "value == %@", value),
-                object: motionSetting
-            )
-            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed,
-                           "Expected Settings to report Reduce Motion value \(value).")
-        }
-        defer {
-            setReduceMotion(originalMotionValue)
-            settings.terminate()
-        }
+        let motion = try simulatorReduceMotionControl()
+        defer { motion.restore() }
 
         for reduceMotion in [false, true] {
-            setReduceMotion(reduceMotion ? "1" : "0")
+            motion.set(reduceMotion ? "1" : "0")
             let app = XCUIApplication()
             app.launchEnvironment["UI_TESTS_TODAY_MOTION"] = "1"
             app.launchEnvironment["UI_TESTS_STATIC_HOME"] = "1"
@@ -1606,11 +1564,88 @@ final class SkyAwareUITests: XCTestCase {
                 String(describing: statusCard.value).contains(testCase.title),
                 "Expected the status value to name \(testCase.title)."
             )
+            let activityVisible = NSPredicate(format: "value CONTAINS %@", "Refreshing Storm Setup")
+            if testCase.fixture == "analyzing" {
+                XCTAssertTrue(
+                    XCTWaiter.wait(
+                        for: [XCTNSPredicateExpectation(predicate: activityVisible, object: statusCard)], timeout: 3
+                    ) == .completed,
+                    "Expected visible analysis activity to be included in the accessible card value."
+                )
+            } else {
+                XCTAssertFalse(activityVisible.evaluate(with: statusCard), "Terminal status must not expose activity.")
+            }
             XCTAssertFalse(app.buttons["summary-storm-setup-card"].exists, "Status cards must not expose a navigation control.")
 
             statusCard.tap()
             XCTAssertFalse(app.navigationBars["Storm Setup"].exists, "Status cards must not navigate to Storm Setup detail.")
             app.terminate()
+        }
+    }
+
+    @MainActor
+    func testStormSetupActivityTransitionsToResolvedGuidance() throws {
+        let motion = try simulatorReduceMotionControl()
+        defer { motion.restore() }
+
+        for appearance in ["light", "dark"] {
+            let reduceMotion = appearance == "dark"
+            motion.set(reduceMotion ? "1" : "0")
+            let app = XCUIApplication()
+            app.launchEnvironment["UI_TESTS_FORCE_ONBOARDING_COMPLETE"] = "1"
+            app.launchEnvironment["UI_TESTS_LOCATION_AUTH_MODE"] = "authorized"
+            app.launchEnvironment["UI_TESTS_STATIC_HOME"] = "1"
+            app.launchEnvironment["UI_TESTS_STORM_SETUP_TRANSITION"] = "1"
+            app.launchEnvironment["UI_TESTS_COLOR_SCHEME"] = appearance
+            if reduceMotion {
+                app.launchArguments += [
+                    "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"
+                ]
+            }
+            app.launch()
+            defer { app.terminate() }
+
+            let advance = app.buttons["storm-setup-fixture-advance"]
+            XCTAssertTrue(advance.waitForExistence(timeout: 10))
+            XCTAssertEqual(advance.value as? String, reduceMotion ? "Reduce Motion on" : "Reduce Motion off")
+
+            let scroll = app.scrollViews["summary-scroll"]
+            let status = app.descendants(matching: .any)["summary-storm-setup-status-card"]
+            let guidance = app.buttons["summary-storm-setup-card"]
+            let activity = NSPredicate(format: "value CONTAINS %@", "Refreshing Storm Setup")
+
+            func revealCard(_ card: XCUIElement) {
+                scrollUntilHittable(card, in: scroll)
+                // At accessibility sizes the header alone may be hittable while the body is below the fold.
+                scroll.swipeUp()
+                XCTAssertLessThanOrEqual(card.frame.maxY, scroll.frame.maxY - 24)
+            }
+
+            scroll.swipeUp()
+            revealCard(status)
+            let analyzing = XCTNSPredicateExpectation(predicate: activity, object: status)
+            XCTAssertEqual(XCTWaiter.wait(for: [analyzing], timeout: 4), .completed)
+            XCTAssertTrue((status.value as? String ?? "").contains("Analyzing your storm setup"))
+            XCTAssertFalse(guidance.exists)
+            attachScreenshot(app, named: "storm-setup-\(appearance)-analyzing")
+
+            XCTAssertTrue(advance.isHittable, "The fixture control must be tappable while the card is visible.")
+            advance.tap()
+            XCTAssertTrue(guidance.waitForExistence(timeout: 5))
+            XCTAssertFalse(status.exists)
+            revealCard(guidance)
+            let refreshing = XCTNSPredicateExpectation(predicate: activity, object: guidance)
+            XCTAssertEqual(XCTWaiter.wait(for: [refreshing], timeout: 4), .completed)
+            XCTAssertTrue((guidance.value as? String ?? "").contains("Supportive"))
+            attachScreenshot(app, named: "storm-setup-\(appearance)-refreshing-guidance")
+
+            advance.tap()
+            let idle = XCTNSPredicateExpectation(
+                predicate: NSCompoundPredicate(notPredicateWithSubpredicate: activity), object: guidance
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [idle], timeout: 4), .completed)
+            XCTAssertTrue((guidance.value as? String ?? "").contains("Supportive"))
+            attachScreenshot(app, named: "storm-setup-\(appearance)-settled-guidance")
         }
     }
 
@@ -2092,6 +2127,54 @@ final class SkyAwareUITests: XCTestCase {
         app.launchEnvironment["UI_TESTS_LOCATION_AUTH_MODE"] = mode
         app.launch()
         return app
+    }
+
+    @MainActor
+    private func simulatorReduceMotionControl() throws -> (set: (String) -> Void, restore: () -> Void) {
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        settings.launch()
+        let motionSetting = settings.switches["Reduce Motion"]
+        if !motionSetting.exists {
+            let motion = settings.staticTexts["Motion"]
+            if !motion.exists {
+                let accessibility = settings.staticTexts["Accessibility"]
+                for _ in 0..<4 where !accessibility.isHittable {
+                    settings.swipeUp()
+                }
+                XCTAssertTrue(accessibility.isHittable)
+                accessibility.tap()
+            }
+            XCTAssertTrue(motion.waitForExistence(timeout: 10))
+            motion.tap()
+        }
+        XCTAssertTrue(motionSetting.waitForExistence(timeout: 10))
+        let originalMotionValue = try XCTUnwrap(motionSetting.value as? String)
+        let restingFrame = motionSetting.frame
+        func setReduceMotion(_ value: String) {
+            settings.activate()
+            guard motionSetting.value as? String != value else { return }
+            // Settings can report the row while its outgoing app-switch animation still offsets it.
+            let settled = XCTNSPredicateExpectation(
+                predicate: NSPredicate { element, _ in (element as? XCUIElement)?.frame == restingFrame },
+                object: motionSetting
+            )
+            guard XCTWaiter.wait(for: [settled], timeout: 5) == .completed else {
+                XCTFail("Expected the Reduce Motion row to settle after switching to Settings.")
+                return
+            }
+            // Settings exposes the full row as a switch. The control itself is at the trailing edge.
+            motionSetting.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+            let changed = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "value == %@", value),
+                object: motionSetting
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed,
+                           "Expected Settings to report Reduce Motion value \(value).")
+        }
+        return (setReduceMotion, {
+            setReduceMotion(originalMotionValue)
+            settings.terminate()
+        })
     }
 
     @MainActor
