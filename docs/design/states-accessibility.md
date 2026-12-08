@@ -184,7 +184,7 @@ These responsibilities need not advance at the same cadence. A new observation o
 
 Keep applicable accepted information visible. During bounded reassessment, clearly identified last-resolved context may remain visible when appropriate, without representing an unverified previous point as current. Historical context must not authorize current risk classification, confirmed quiet, or notification decisions. Retire it when retention is no longer appropriate, including loss of permission, incompatible movement, or source expiry. Preserve the [point-assessment contract](../architecture/location-and-lifecycle.md#point-assessment-contract); proximity or a shared H3 cell alone does not establish applicability.
 
-Do not expose incidental unknown or undetermined processing states as resolved outcomes. Communicate genuinely unknown, unavailable, expired, or failed-without-usable-cache outcomes honestly. Activity feedback remains separate. Current conditions and atmospheric readings may advance responsively; slower forecast domains may reconcile deliberately. Authoritative alerts and meaningful urgent changes take precedence without waiting for unrelated work.
+Do not expose incidental unknown or undetermined processing states as resolved outcomes. Derive pending versus unavailable from the affected section's actual assessment readiness, not from an unrelated section or an aggregate screen-loading state. During location reassessment, the hero and supporting risk rows must communicate consistent readiness without implying that old-location assessments apply. Communicate genuinely unknown, unavailable, expired, or failed-without-usable-cache outcomes honestly. Activity feedback remains separate. Current conditions and atmospheric readings may advance responsively; slower forecast domains may reconcile deliberately. Authoritative alerts and meaningful urgent changes take precedence without waiting for unrelated work.
 
 Use existing state ownership. Flow does not prescribe a universal debounce, a global presentation transaction, or a new coordinator. Validate retention and publication policies within the owning domain before implementation.
 
@@ -671,6 +671,8 @@ Use restrained status treatment.
 The established Today experience includes an Offline indicator and supporting explanation.
 
 Its purpose is to explain the data limitation, not to compete with weather information.
+
+Transitions into and out of offline or degraded presentation follow the same Flow rules as other state changes. Preserve applicable accepted readings and recognizable layout; add or remove status context without unnecessarily rebuilding content, replaying measurement animations, or replacing usable content with placeholders. A connectivity transition alone does not establish a new domain assessment. When prior readings no longer apply, preserve structure rather than implying that old-location data is current. Keep genuine unavailable states truthful.
 
 ## Status Explanation
 
