@@ -8,6 +8,7 @@
 import Foundation
 import CoreLocation
 import OSLog
+import Synchronization
 
 // MARK: Supporting Structs
 struct LocationUpdate: Sendable {
@@ -15,17 +16,48 @@ struct LocationUpdate: Sendable {
     let timestamp: Date
     let accuracy: CLLocationAccuracy
     let forceAcceptance: Bool
+    let foregroundActivation: ForegroundLocationActivation?
 
     init(
         coordinates: CLLocationCoordinate2D,
         timestamp: Date,
         accuracy: CLLocationAccuracy,
-        forceAcceptance: Bool = false
+        forceAcceptance: Bool = false,
+        foregroundActivation: ForegroundLocationActivation? = nil
     ) {
         self.coordinates = coordinates
         self.timestamp = timestamp
         self.accuracy = accuracy
         self.forceAcceptance = forceAcceptance
+        self.foregroundActivation = foregroundActivation
+    }
+}
+
+/// Serializes retirement of a foreground activation with acceptance of an already queued fix.
+final class ForegroundLocationActivation: Sendable {
+    let startedAt: Date
+    let evidenceNotBefore: Date?
+    private let active = Mutex(true)
+
+    init(startedAt: Date, evidenceNotBefore: Date?) {
+        self.startedAt = startedAt
+        self.evidenceNotBefore = evidenceNotBefore
+    }
+
+    func retire() {
+        active.withLock { $0 = false }
+    }
+
+    fileprivate func admits(capturedAt: Date) -> Bool {
+        active.withLock { $0 && (evidenceNotBefore.map { capturedAt >= $0 } ?? true) }
+    }
+
+    fileprivate func commitIfActive(_ commit: () -> Void) -> Bool {
+        active.withLock { active in
+            guard active else { return false }
+            commit()
+            return true
+        }
     }
 }
 
@@ -110,8 +142,16 @@ final class LocationObservationAuthority: @unchecked Sendable {
         self.latest = latest
     }
 
-    fileprivate func accept(_ snapshot: LocationSnapshot) {
-        lock.withLock { latest = snapshot }
+    @discardableResult
+    fileprivate func accept(_ snapshot: LocationSnapshot, during activation: ForegroundLocationActivation? = nil) -> Bool {
+        lock.withLock {
+            if let activation {
+                // Take the observation lock first so retiring foreground work never waits for a dependent commit.
+                return activation.commitIfActive { latest = snapshot }
+            }
+            latest = snapshot
+            return true
+        }
     }
 
     func withLatest<T>(_ body: (LocationSnapshot?) throws -> T) rethrows -> T {
@@ -131,9 +171,11 @@ func makeLocationClient(provider: LocationProvider) -> LocationClient {
 
 actor LocationProvider {
     private static let cachedSnapshotMaxAge: TimeInterval = 60 * 60
+    private static let foregroundActivationReuseAge: TimeInterval = 15
 
     nonisolated let observationAuthority: LocationObservationAuthority
     private var lastSnapshot: LocationSnapshot? { observationAuthority.withLatest { $0 } }
+    private var hasAcceptedLiveObservation = false
     private var continuations: [UUID: AsyncStream<LocationSnapshot>.Continuation] = [:]
 
     private var placemarkWork: (id: UUID, observation: LocationSnapshot, task: Task<String, Error>)?
@@ -192,12 +234,14 @@ actor LocationProvider {
             logger.debug("Presence stage=\(outcome, privacy: .public) reason=\(reason, privacy: .public)")
         }
         totalStreamEvents &+= 1
+        let receivedAt = nowProvider()
         // Force bypasses throttling only; it never bypasses observation validity or ordering.
-        guard CLLocationCoordinate2DIsValid(update.coordinates),
+        guard !Task.isCancelled, CLLocationCoordinate2DIsValid(update.coordinates),
               update.accuracy.isFinite, update.accuracy > 0,
               update.accuracy <= throttle.minAccuracy,
               update.timestamp.timeIntervalSince1970.isFinite,
-              update.timestamp <= nowProvider(),
+              update.timestamp <= receivedAt,
+              update.foregroundActivation?.admits(capturedAt: update.timestamp) ?? true,
               lastSnapshot.map({ update.timestamp >= $0.timestamp }) ?? true,
               let resolvedH3Cell = resolveH3Cell(for: update.coordinates) else {
             suppressedCount &+= 1
@@ -214,11 +258,7 @@ actor LocationProvider {
         }
 
         // 2) Check accept & update snapshot and task the placemark update
-        let now = update.timestamp
-        if update.forceAcceptance || shouldAccept(update, now: now) {
-            outcome = "accepted"
-            reason = "canonical_observation"
-            acceptedCount &+= 1
+        if update.forceAcceptance || shouldAccept(update, receivedAt: receivedAt) {
             let previous = lastSnapshot
             var snap = LocationSnapshot(coordinates: update.coordinates,
                                         timestamp: update.timestamp,
@@ -241,8 +281,17 @@ actor LocationProvider {
             } else {
                 snap.reassessmentCellSince = snap.timestamp
             }
+            guard observationAuthority.accept(snap, during: update.foregroundActivation) else {
+                reason = "retired_foreground_activation"
+                suppressedCount &+= 1
+                return .rejected
+            }
+            outcome = "accepted"
+            reason = "canonical_observation"
+            acceptedCount &+= 1
+            hasAcceptedLiveObservation = true
             LocationEnrichmentDiagnostics.begin(snap)
-            saveAndYieldSnapshot(snap, reason: "accepted-update")
+            persistAndYieldSnapshot(snap, reason: "accepted-update")
             
             // 3) Reverse geocode – fire-and-forget
             Task { _ = await ensurePlacemark(for: snap) }
@@ -302,7 +351,8 @@ actor LocationProvider {
         if current.placemarkSummary != summary {
             current.placemarkSummary = summary
             current.previousPlacemarkWhileResolving = nil
-            saveAndYieldSnapshot(current, reason: "placemark-enriched")
+            observationAuthority.accept(current)
+            persistAndYieldSnapshot(current, reason: "placemark-enriched")
         }
     }
 
@@ -348,29 +398,28 @@ actor LocationProvider {
     }
     
     // MARK: Snapshot Validation
-    private func shouldAccept(_ u: LocationUpdate, now: Date) -> Bool {
-        // If we don't have a previous snapshot, just take the first
-        guard let last = lastSnapshot, let lastAt = lastSnapshot?.timestamp else { return true }
-        
-        let dt = now.timeIntervalSince(lastAt)
-        if dt < throttle.minSeconds {
-            // Too soon, drop it. But not forever
-            return dt >= throttle.maxSilenceSeconds
+    private func shouldAccept(_ update: LocationUpdate, receivedAt: Date) -> Bool {
+        guard let last = lastSnapshot else { return true }
+
+        if let activation = update.foregroundActivation {
+            let oldestReusable = max(activation.evidenceNotBefore ?? .distantPast,
+                                     activation.startedAt.addingTimeInterval(-Self.foregroundActivationReuseAge))
+            let oldestFresh = receivedAt.addingTimeInterval(-Self.foregroundActivationReuseAge)
+            // A recent live fix already satisfies this activation. Restored evidence only provides continuity.
+            if (!hasAcceptedLiveObservation || last.timestamp < oldestReusable),
+               update.timestamp >= max(oldestReusable, oldestFresh) {
+                return true
+            }
         }
-        
-        let dMeters = haversine(last.coordinates, u.coordinates)
-        
-        let estSpeed = dt > 0 ? dMeters / dt : nil
-        var threshold = distancePolicy.thresholdMeters(speedMps: estSpeed)
-        
-        threshold = min(max(threshold, throttle.clampForeground.lowerBound),
-                        throttle.clampForeground.upperBound)
-        
-        // Accept the update if we've moved far enough or its been too long
-        if dMeters >= threshold { return true }
-        if dt >= throttle.maxSilenceSeconds { return true }
-        
-        return false
+
+        let interval = update.timestamp.timeIntervalSince(last.timestamp)
+        guard interval >= throttle.minSeconds else { return false }
+        if interval >= throttle.maxSilenceSeconds { return true }
+
+        let distance = haversine(last.coordinates, update.coordinates)
+        let threshold = distancePolicy.thresholdMeters(speedMps: distance / interval)
+        let range = throttle.clampForeground
+        return distance >= min(max(threshold, range.lowerBound), range.upperBound)
     }
 
     // Simple haversine (meters)
@@ -386,8 +435,7 @@ actor LocationProvider {
     }
     
     // MARK: Helpers
-    private func saveAndYieldSnapshot(_ snap: LocationSnapshot, reason: String) {
-        observationAuthority.accept(snap)
+    private func persistAndYieldSnapshot(_ snap: LocationSnapshot, reason: String) {
         snapshotCache.save(snap)
         logger.debug(
             "Saved location snapshot reason=\(reason, privacy: .public) hasPlacemark=\((snap.placemarkSummary != nil), privacy: .public) hasH3=\((snap.h3Cell != nil), privacy: .public)"

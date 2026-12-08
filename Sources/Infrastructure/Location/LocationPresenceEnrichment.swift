@@ -17,6 +17,7 @@ final class LocationEnrichmentFence: Sendable {
 
     private let state = Mutex(State())
     var current: Revision { state.withLock { $0.revision } }
+    var localEvidenceNotBefore: Date? { state.withLock { $0.precisionNotBefore } }
 
     func permitsTransport(revision: Revision, capturedAt: Date?) -> Bool {
         state.withLock { state in

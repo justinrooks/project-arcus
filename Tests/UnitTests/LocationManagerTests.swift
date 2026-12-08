@@ -250,6 +250,168 @@ struct LocationManagerTests {
         manager.stopAll()
     }
 
+    @Test("foreground acquisition refreshes stale or restored evidence within the same H3 cell",
+          arguments: ["restored", "stale live", "recent live"])
+    @MainActor
+    func foregroundActivationRefreshesEvidence(previous: String) async throws {
+        let core = StubAuthorizationManager(status: .authorizedWhenInUse)
+        let streams = ControlledStreams()
+        let suite = "foreground-fix-\(UUID())"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let cache = LocationSnapshotCache(suiteName: suite)
+        let now = Date(timeIntervalSince1970: 10_000)
+        let clock = Mutex(now)
+        let original = CLLocationCoordinate2D(latitude: 39.7392, longitude: -104.9903)
+        let moved = CLLocationCoordinate2D(latitude: 39.73925, longitude: -104.9903)
+        let h3 = try SwiftyH3Hasher().h3Cell(for: original)
+        #expect(try SwiftyH3Hasher().h3Cell(for: moved) == h3)
+        let capturedAt = now.addingTimeInterval(previous == "stale live" ? -30 : -5)
+        if previous == "restored" {
+            cache.save(.init(coordinates: original, timestamp: capturedAt, accuracy: 15, h3Cell: h3))
+        }
+        let provider = LocationProvider(geocoder: OfflineGeocoder(), snapshotCache: cache,
+                                        nowProvider: { clock.withLock { $0 } })
+        if previous != "restored" {
+            #expect(await provider.send(update: .init(coordinates: original, timestamp: capturedAt, accuracy: 15))
+                == .accepted)
+        }
+        #expect(await provider.snapshot()?.timestamp == capturedAt)
+
+        let manager = LocationManager(
+            manager: core, onUpdate: { await provider.send(update: $0) },
+            foregroundUpdates: { try await streams.run($0) },
+            foregroundActivationNow: { clock.withLock { $0 } }
+        )
+        manager.updateMode(for: .active)
+        defer {
+            manager.stopAll()
+            for index in streams.receivers.indices { streams.finish(index) }
+        }
+        try #require(await waitUntil { streams.receivers.count == 1 })
+        let deliver = streams.receivers[0]
+        func fix(_ timestamp: Date, at point: CLLocationCoordinate2D = moved, accuracy: Double = 15) -> CLLocation {
+            CLLocation(coordinate: point, altitude: 0, horizontalAccuracy: accuracy,
+                       verticalAccuracy: 0, timestamp: timestamp)
+        }
+
+        clock.withLock { $0 = now.addingTimeInterval(4) }
+        if previous == "stale live" {
+            // Newer than the last fix and within 15 seconds before activation, but 17 seconds old at receipt.
+            await deliver(fix(now.addingTimeInterval(-13)))
+        }
+        await deliver(fix(capturedAt))
+        await deliver(fix(now, accuracy: 101))
+        await deliver(fix(now.addingTimeInterval(3600)))
+        #expect(await provider.snapshot()?.timestamp == capturedAt)
+        await deliver(fix(now))
+        let expected = previous == "recent live" ? capturedAt : now
+        #expect(await provider.snapshot()?.timestamp == expected)
+        #expect(await provider.snapshot()?.coordinates.latitude ==
+            (previous == "recent live" ? original.latitude : moved.latitude))
+        #expect(await provider.snapshot()?.h3Cell == h3)
+        for seconds in [4.0, 8, 20] {
+            let next = now.addingTimeInterval(seconds)
+            clock.withLock { $0 = next }
+            await deliver(fix(next))
+        }
+        #expect(await provider.snapshot()?.timestamp == expected)
+        #expect(cache.load()?.timestamp == expected)
+
+        let silence = now.addingTimeInterval(60)
+        clock.withLock { $0 = silence }
+        await deliver(fix(silence))
+        #expect(await provider.snapshot()?.timestamp == silence)
+
+        manager.updateMode(for: .inactive)
+        let returnTime = now.addingTimeInterval(80)
+        clock.withLock { $0 = returnTime }
+        manager.updateMode(for: .active)
+        try #require(await waitUntil { streams.receivers.count == 2 })
+        await streams.receivers[1](fix(returnTime, at: original))
+        #expect(await provider.snapshot()?.timestamp == returnTime)
+        #expect(await provider.snapshot()?.coordinates.latitude == original.latitude)
+        #expect(cache.load()?.timestamp == returnTime)
+        #expect(core.requestLocationCount == 0)
+    }
+
+    @Test("precision loss retires a queued fix and restoration requires new capture evidence", arguments: [5.0, 30.0])
+    @MainActor
+    func foregroundActivationFencesPrecisionTransition(previousAge: TimeInterval) async throws {
+        let core = StubAuthorizationManager(status: .authorizedWhenInUse)
+        let streams = ControlledStreams()
+        let suite = "foreground-precision-\(UUID())"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let cache = LocationSnapshotCache(suiteName: suite)
+        let now = Date(timeIntervalSince1970: 10_000)
+        let clock = Mutex(now)
+        let fence = LocationEnrichmentFence()
+        let provider = LocationProvider(
+            geocoder: OfflineGeocoder(), snapshotCache: cache, nowProvider: { clock.withLock { $0 } }
+        )
+        let previous = now.addingTimeInterval(-previousAge)
+        let original = CLLocationCoordinate2D(latitude: 39.7392, longitude: -104.9903)
+        let moved = CLLocationCoordinate2D(latitude: 39.73925, longitude: -104.9903)
+        #expect(await provider.send(update: .init(coordinates: original, timestamp: previous, accuracy: 15))
+            == .accepted)
+
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let manager = LocationManager(
+            manager: core,
+            onUpdate: {
+                if $0.timestamp == now {
+                    entered.continuation.yield(())
+                    for await _ in release.stream { break }
+                }
+                return await provider.send(update: $0)
+            },
+            foregroundUpdates: { try await streams.run($0) },
+            foregroundActivationNow: { clock.withLock { $0 } },
+            foregroundEvidenceNotBefore: { fence.localEvidenceNotBefore }
+        )
+        manager.onOperationalAuthorizationChange = { _, _ in
+            fence.advance(at: clock.withLock { $0 }, invalidatingPrecision: true)
+        }
+        manager.updateMode(for: .active)
+        defer {
+            release.continuation.finish()
+            manager.stopAll()
+            for index in streams.receivers.indices { streams.finish(index) }
+        }
+        try #require(await waitUntil { streams.receivers.count == 1 })
+
+        let deliver = streams.receivers[0]
+        func fix(_ timestamp: Date) -> CLLocation {
+            CLLocation(coordinate: moved, altitude: 0, horizontalAccuracy: 15,
+                       verticalAccuracy: 0, timestamp: timestamp)
+        }
+        let held = Task { await deliver(fix(now)) }
+        let callbackEntered = try await withTimeout(timeout: 5) {
+            var iterator = entered.stream.makeAsyncIterator()
+            return await iterator.next() != nil
+        }
+        try #require(callbackEntered)
+        clock.withLock { $0 = now.addingTimeInterval(1) }
+        core.stubAccuracy = .reducedAccuracy
+        manager.updateMode(for: .active)
+        release.continuation.yield(())
+        await held.value
+        #expect(await provider.snapshot()?.timestamp == previous)
+        #expect(cache.load()?.timestamp == previous)
+
+        let restored = now.addingTimeInterval(2)
+        clock.withLock { $0 = restored }
+        core.stubAccuracy = .fullAccuracy
+        manager.updateMode(for: .active)
+        await deliver(fix(now.addingTimeInterval(1.5)))
+        #expect(await provider.snapshot()?.timestamp == previous)
+        await deliver(fix(restored))
+        #expect(await provider.snapshot()?.timestamp == restored)
+        #expect(await provider.snapshot()?.coordinates.latitude == moved.latitude)
+        #expect(cache.load()?.timestamp == restored)
+        #expect(core.requestLocationCount == 0)
+    }
+
     @Test(arguments: [false, true]) @MainActor
     func unexpectedTerminationWaitsForEligibleModeUpdate(failing: Bool) async throws {
         let core = StubAuthorizationManager(status: .authorizedWhenInUse)
