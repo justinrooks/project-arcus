@@ -364,8 +364,18 @@ struct WinterImpactsPresentation: Sendable {
         location = applicable?.location
         refreshStatus = applicable?.refreshStatus
         isHistorical = historical
-        let assessments = applicable?.periods ?? []
-        days = (1...3).map { day in
+        days = Self.projectDays(applicable?.periods ?? [], missing: missing, at: time)
+    }
+
+    /// Qualifies only a neutral rail during reassessment. It does not establish point applicability.
+    static func hasRelevantSource(in assessment: WSSIAcceptedAssessment, at time: Date) -> Bool {
+        projectDays(assessment.periods, missing: .unavailable, at: time).contains { $0.railProduct != nil }
+    }
+
+    private static func projectDays(
+        _ assessments: [WSSIAcceptedAssessment.Period], missing: Impact, at time: Date
+    ) -> [Day] {
+        (1...3).map { day in
             func project(_ product: WSSIProduct) -> Product {
                 let period = assessments.first {
                     $0.assessment.day == day && $0.assessment.product == product

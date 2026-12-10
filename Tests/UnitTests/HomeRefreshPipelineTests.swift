@@ -194,7 +194,7 @@ struct HomeRefreshPipelineTests {
     }
 
     enum OvernightRestoration: String, CaseIterable {
-        case fireFirst, day1First, acquisitionFailed
+        case fireFirst, day1First, acquisitionFailed, winterReadFailed
     }
 
     @Test("Today restores an expired assessment through independent foreground results",
@@ -206,6 +206,8 @@ struct HomeRefreshPipelineTests {
         let old = makeContext(timestamp: (morning - 8 * 3_600).timeIntervalSince1970)
         let fresh = makeContext(timestamp: morning.timeIntervalSince1970)
         let succeeds = order != .acquisitionFailed
+        let fireSettlesFirst = order != .day1First
+        enum ReadError: Error { case unavailable }
         let acquisition = SyncGate()
         var providerObservation = old.snapshot
         let session = LocationSession(
@@ -256,18 +258,25 @@ struct HomeRefreshPipelineTests {
         var fireReassessment = HomeVisibleRevision.Fire.ForegroundReassessment()
         var acceptedWinter: WSSIAcceptedAssessment? = winter(oldWinterPoint)
         var winterRead: TodayWinterImpactsInputs.AssessmentRead?
+        var failedWinterPoint: WSSIAcceptedAssessment.Location?
+        var foreground = true
         let winterInputs = TodayWinterImpactsInputs(
             accepted: .init(get: { acceptedWinter }, set: { acceptedWinter = $0 }),
             refreshActive: .constant(true), locationAt: {
                 session.acceptedCurrentPoint(at: $0).flatMap(WSSIAcceptedAssessment.Location.init)
             }, locationExpiry: { session.acceptedPointExpiresAt }, isEnabled: { true },
-            assessmentRead: .init(get: { winterRead }, set: { winterRead = $0 })
+            stationarySinceAt: { _ in old.snapshot.timestamp },
+            restoringPointAt: {
+                TodayWinterImpactsInputs.restoringLocation(in: session, at: $0, foreground: foreground)
+                    .flatMap(WSSIAcceptedAssessment.Location.init)
+            },
+            assessmentRead: .init(get: { winterRead }, set: { winterRead = $0 }),
+            failedAssessmentPoint: .init(get: { failedWinterPoint }, set: { failedWinterPoint = $0 })
         )
         let pipeline = HomeRefreshPipeline()
         let store = HomeProjectionStore(modelContainer: try TestStore.container(for: [HomeProjection.self]))
         let cached = try await store.commitCore(.init(weather: .some(sampleWeather())), for: old, loadedAt: old.snapshot.timestamp)
         var visible = HomeVisibleRevision(core: cached.record, alerts: nil, enrichment: nil)
-        var foreground = true
         func panel() -> PrimaryAwarenessPanel {
             let now = clock.now
             let point = session.acceptedCurrentPoint(at: now)
@@ -281,18 +290,20 @@ struct HomeRefreshPipelineTests {
                               evaluation: day1Evaluation, canAssess: true, foreground: foreground),
                 expiredPoint: session.expiredAssessmentPoint(at: now, foreground: foreground)
             )
-            let projection = winterInputs.projection(at: now)
             return .init(
                 stormRisk: presentation.stormRisk, severeRisk: presentation.severeRisk, fireRisk: presentation.fireRisk,
                 alerts: presentation.alerts, todayContentState: .cachedRefreshing,
                 resolutionState: .init(localFireAssessment: presentation.localFireAssessment, day1: presentation.day1),
                 showsOfflineToken: false, onOpenMapLayer: { _ in }, onOpenAlerts: {},
-                winter: .init(projection: projection, refreshActive: true, time: now, timeZone: nil,
-                              openDetail: { _ in }, isAssessmentPending: winterInputs.isAssessmentPending(projection, at: now))
+                winter: winterInputs.display(at: now, timeZone: nil, openDetail: { _ in })
             )
         }
-        func record(_ step: String) {
-            let renderer = ImageRenderer(content: panel().frame(width: 360).padding().environment(\.colorScheme, .light))
+        func outlookTitle() -> String {
+            String(localized: winterInputs.emptyOutlookTitle(winterInputs.projection(at: clock.now), at: clock.now))
+        }
+        func record(_ step: String, scheme: ColorScheme = .light) {
+            let renderer = ImageRenderer(content: panel().frame(width: 360).padding()
+                .background(.skyAwareBackground).environment(\.colorScheme, scheme))
             renderer.scale = 2
             if let png = renderer.uiImage?.pngData() {
                 Attachment.record(png, named: "overnight-\(order.rawValue)-\(step).png")
@@ -302,12 +313,19 @@ struct HomeRefreshPipelineTests {
         }
 
         clock.now = old.snapshot.timestamp
+        #expect(winterInputs.beginReading(winterInputs.readTarget(at: clock.now, session: session)) == oldWinterPoint)
         #expect(panel().primaryState == .quietWithWinterForecast, "Routine activity does not displace applicable meaning")
+        #expect(panel().winter?.showsResolvingRail == false)
         clock.now = morning
         session.handleScenePhaseChange(.active)
         defer { session.handleScenePhaseChange(.inactive) }
         #expect(session.acceptedCurrentPoint(at: clock.now) == nil)
+        let waiting = winterInputs.readTarget(at: clock.now, session: session)
+        #expect(waiting == .awaitingPoint)
+        #expect(winterInputs.beginReading(waiting) == nil)
+        #expect(acceptedWinter?.location == oldWinterPoint, "A nil point must not clear the accepted rail's structure")
         #expect(panel().primaryState == .unavailable, "Expiry alone does not admit work")
+        #expect(panel().winter?.showsResolvingRail == false)
 
         let prepare = Task {
             await session.prepareCurrentLocationContext(requiresFreshLocation: true, showsAuthorizationPrompt: false)
@@ -316,10 +334,15 @@ struct HomeRefreshPipelineTests {
         #expect(session.acceptedCurrentPoint(at: clock.now) == nil)
         #expect(panel().primaryState.title == "Local Assessment")
         #expect(panel().stormCardValue == "Getting risk…" && panel().fireValue == "Getting risk…")
+        #expect(outlookTitle() == "Assessing winter impacts…")
+        #expect(panel().winter?.showsResolvingRail == true)
+        #expect(panel().winter?.projection.morningDay == nil)
+        #expect(panel().winter?.projection.railDay(winterOwnsHero: false) == nil)
         record("awaiting-fix")
         session.handleScenePhaseChange(.inactive)
         foreground = false
         #expect(panel().primaryState == .unavailable)
+        #expect(panel().winter?.showsResolvingRail == false)
         session.handleScenePhaseChange(.active)
         foreground = true
         #expect(panel().primaryState.title == "Local Assessment", "Returning can join the still-admitted preparation")
@@ -330,28 +353,40 @@ struct HomeRefreshPipelineTests {
         #expect((context != nil) == succeeds)
         if !succeeds {
             #expect(session.acceptedCurrentPoint(at: clock.now) == nil)
+            let terminal = winterInputs.readTarget(at: clock.now, session: session)
+            #expect(terminal == .unavailable)
+            #expect(winterInputs.beginReading(terminal) == nil)
+            #expect(acceptedWinter == nil)
             #expect(panel().primaryState == .unavailable)
+            #expect(panel().winter?.showsResolvingRail == false)
+            #expect(outlookTitle() != "Assessing winter impacts…")
             record("unavailable")
             return
         }
 
         let newPoint = try #require(session.acceptedCurrentPoint(at: morning))
         let winterPoint = try #require(WSSIAcceptedAssessment.Location(newPoint))
+        #expect(winterInputs.beginReading(winterInputs.readTarget(at: clock.now, session: session)) == winterPoint)
         let pendingFireOffer = fireReassessment.begin(newPoint)
         let offer = try #require(pendingFireOffer)
         #expect(panel().primaryState.title == "Local Assessment")
         #expect(panel().winter?.projection.railDay(winterOwnsHero: false) == nil)
+        #expect(panel().winter?.showsResolvingRail == true, "The new exact capture does not drop the admitted neutral rail")
+        #expect(outlookTitle() == "Assessing winter impacts…")
+        await winterInputs.readAssessment(for: winterPoint, now: { clock.now }, reduceMotion: true) { nil }
+        #expect(panel().winter?.showsResolvingRail == true, "A held read is not terminal")
 
         let winterGate = SyncGate()
         let read = Task {
-            await winterInputs.whileAssessing(winterPoint) {
+            await winterInputs.readAssessment(for: winterPoint, now: { clock.now }, reduceMotion: true) {
                 await winterGate.suspend()
+                if order == .winterReadFailed { throw ReadError.unavailable }
                 return winter(winterPoint)
             }
         }
         await winterGate.waitUntilSuspended()
 
-        if order == .fireFirst {
+        if fireSettlesFirst {
             fireRecord = fire(newPoint, .critical)
             fireReassessment.finish(offer, projection: fireRecord)
             #expect(panel().primaryState == .fire(.critical))
@@ -367,13 +402,24 @@ struct HomeRefreshPipelineTests {
         record("urgent")
         visible.presentedAlerts = []
 
-        if order == .fireFirst {
+        if fireSettlesFirst {
             day1Evaluation = day1(newPoint)
             #expect(panel().primaryState.title == "Local Assessment", "A missing winter rail is not a settled assessment")
-            record("awaiting-winter")
+            #expect(panel().winter?.showsResolvingRail == true)
+            if order == .fireFirst {
+                record("awaiting-winter")
+                record("awaiting-winter-dark", scheme: .dark)
+            }
         }
         await winterGate.release()
-        acceptedWinter = await read.value
+        await read.value
+        if order == .winterReadFailed {
+            #expect(acceptedWinter == nil && failedWinterPoint == winterPoint)
+            #expect(panel().winter?.showsResolvingRail == false && panel().winter?.isAssessmentPending == false)
+            #expect(outlookTitle() == "Forecast unavailable")
+            record("winter-unavailable")
+            return
+        }
         if order == .day1First {
             #expect(panel().winter?.projection.railDay(winterOwnsHero: false) != nil)
             #expect(panel().primaryState.title == "Local Assessment", "Fire is still pending")
@@ -381,6 +427,7 @@ struct HomeRefreshPipelineTests {
             fireReassessment.finish(offer, projection: fireRecord)
         }
         #expect(panel().primaryState == .quietWithWinterForecast)
+        #expect(panel().winter?.showsResolvingRail == false)
         record("restored")
     }
 
