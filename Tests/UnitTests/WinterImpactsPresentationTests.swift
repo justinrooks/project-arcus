@@ -673,6 +673,78 @@ struct WinterImpactsPresentationTests {
         #expect(project(current, since: start, at: start + 20, enabled: false) == .disabled)
     }
 
+    @Test @MainActor
+    func resolvingRailRetiresWithValidityEligibilityOrTerminalRead() {
+        let old = WSSIAcceptedAssessment.Location(point: location.point, h3Cell: 1, observedAt: start)
+        let later = start + LocationSession.foregroundMaximumAcceptedLocationAge + 1
+        let moved = WSSIAcceptedAssessment.Location(
+            point: .init(latitude: 39.00001, longitude: -105), h3Cell: 1, observedAt: later
+        )
+        let sourceDuration: TimeInterval = 600
+        func assessment(
+            _ point: WSSIAcceptedAssessment.Location, _ impact: WSSIPointAssessment.Impact, replacement: Bool = false
+        ) -> WSSIAcceptedAssessment {
+            .init(location: point, periods: [period(
+                1, .overallImpact, impact, startsAfter: replacement ? later.timeIntervalSince(start) : 0,
+                duration: sourceDuration, revisionNumber: replacement ? 2 : 1
+            )], refreshStatus: .notAttempted)
+        }
+        var current: WSSIAcceptedAssessment.Location? = old
+        var accepted: WSSIAcceptedAssessment? = assessment(old, .match(.major))
+        var restoring: WSSIAcceptedAssessment.Location?
+        var cutoff = start
+        var enabled = true
+        var revisionIsAllowed = true
+        var failed: WSSIAcceptedAssessment.Location?
+        let inputs = TodayWinterImpactsInputs(
+            accepted: .init(get: { accepted }, set: { accepted = $0 }),
+            refreshActive: .constant(true), locationAt: { _ in current }, locationExpiry: { nil },
+            isEnabled: { enabled }, allowsAssessment: { _ in revisionIsAllowed }, historicalCutoffAt: { _ in cutoff },
+            restoringPointAt: { _ in restoring }, failedAssessmentPoint: .init(get: { failed }, set: { failed = $0 })
+        )
+        func display(_ time: Date = later) -> TodayWinterImpactsDisplay {
+            inputs.display(at: time, timeZone: nil, openDetail: { _ in })
+        }
+
+        let refreshing = display(start)
+        #expect(refreshing.refreshActive && !refreshing.showsResolvingRail)
+        #expect(refreshing.projection.railDay(winterOwnsHero: true)?.overall.severity == .major)
+        current = nil
+        restoring = old
+        #expect(display().showsResolvingRail)
+        #expect(!display(start + sourceDuration).showsResolvingRail, "Source end is exclusive even during restoration")
+
+        restoring = nil
+        current = moved
+        #expect(display().showsResolvingRail, "An uninterrupted display cell qualifies structure, not current weather")
+        #expect(display().projection.location == nil && display().projection.heroDay == nil)
+        cutoff = later
+        #expect(!display().showsResolvingRail, "Leaving and returning or resetting authority retires continuity")
+        cutoff = start
+        current = .init(point: moved.point, h3Cell: 2, observedAt: later)
+        #expect(!display().showsResolvingRail)
+        current = moved
+        enabled = false
+        #expect(!display().showsResolvingRail)
+        enabled = true
+        revisionIsAllowed = false
+        #expect(!display().showsResolvingRail)
+        revisionIsAllowed = true
+        failed = moved
+        #expect(!display().showsResolvingRail && !display().isAssessmentPending)
+        failed = nil
+        #expect(display().showsResolvingRail)
+
+        accepted = assessment(moved, .noImpact, replacement: true)
+        let noImpact = display()
+        #expect(noImpact.projection.days[0].overall.impact == .noImpact)
+        #expect(noImpact.projection.railDay(winterOwnsHero: false) == nil && !noImpact.showsResolvingRail)
+        accepted = assessment(moved, .match(.minor), replacement: true)
+        let newImpact = display()
+        #expect(newImpact.projection.railDay(winterOwnsHero: false)?.overall.severity == .minor)
+        #expect(newImpact.projection.days[0].overall.revision?.validFrom == later && !newImpact.showsResolvingRail)
+    }
+
     private func project(
         _ periods: [WSSIAcceptedAssessment.Period], at time: Date,
         refreshStatus: WSSIAcceptedAssessment.RefreshStatus = .notAttempted

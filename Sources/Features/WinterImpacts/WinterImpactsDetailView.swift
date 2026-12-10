@@ -432,6 +432,12 @@ extension Color {
 }
 
 struct TodayWinterImpactsInputs {
+    enum ReadTarget: Equatable {
+        case point(WSSIAcceptedAssessment.Location)
+        case awaitingPoint
+        case unavailable
+    }
+
     struct AssessmentRead {
         fileprivate let id = UUID()
         let point: WSSIAcceptedAssessment.Location
@@ -445,10 +451,56 @@ struct TodayWinterImpactsInputs {
     var stationarySinceAt: (Date) -> Date? = { _ in nil }
     var allowsAssessment: (WSSIAcceptedAssessment) -> Bool = { _ in true }
     var historicalCutoffAt: (Date) -> Date? = { _ in nil }
+    var restoringPointAt: (Date) -> WSSIAcceptedAssessment.Location? = { _ in nil }
 
     var assessmentRead: Binding<AssessmentRead?> = .constant(nil)
     var failedAssessmentPoint: Binding<WSSIAcceptedAssessment.Location?> = .constant(nil)
     var canReadAssessment = true
+
+    @MainActor
+    func readTarget(at time: Date, session: LocationSession?) -> ReadTarget {
+        guard isEnabled(), canReadAssessment, let session else { return .unavailable }
+        if let point = locationAt(time) { return .point(point) }
+        if case .failed = session.startupState { return .unavailable }
+        // Keep the accepted value dormant until an admitted restoration can use its structure.
+        return session.acceptedLocationForPresentation == nil ? .unavailable : .awaitingPoint
+    }
+
+    @MainActor
+    static func restoringLocation(in session: LocationSession?, at time: Date, foreground: Bool) -> LocationSnapshot? {
+        guard let session, session.expiredAssessmentPoint(at: time, foreground: foreground) == .restoring
+        else { return nil }
+        return session.acceptedLocationForPresentation
+    }
+
+    @MainActor
+    func beginReading(_ target: ReadTarget) -> WSSIAcceptedAssessment.Location? {
+        if case .point(let point) = target { return point }
+        if target == .unavailable { accepted.wrappedValue = nil }
+        failedAssessmentPoint.wrappedValue = nil
+        return nil
+    }
+
+    @MainActor
+    func readAssessment(
+        for point: WSSIAcceptedAssessment.Location, now: () -> Date = { .now }, reduceMotion: Bool,
+        read: () async throws -> WSSIAcceptedAssessment?
+    ) async {
+        guard !Task.isCancelled, locationAt(now()) == point else { return }
+        do {
+            let update = try await whileAssessing(point, read: read)
+            let settledAt = now()
+            guard !Task.isCancelled, locationAt(settledAt) == point else { return }
+            // A held or invalidated read leaves the current presentation in place.
+            guard let update, update.location == point, allowsAssessment(update) else { return }
+            failedAssessmentPoint.wrappedValue = nil
+            presentAccepted(update, at: settledAt, reduceMotion: reduceMotion)
+        } catch {
+            guard !Task.isCancelled, locationAt(now()) == point else { return }
+            failedAssessmentPoint.wrappedValue = point
+            if accepted.wrappedValue?.location != point { accepted.wrappedValue = nil }
+        }
+    }
 
     @MainActor
     func whileAssessing(
@@ -466,8 +518,9 @@ struct TodayWinterImpactsInputs {
     }
 
     func emptyOutlookTitle(_ projection: WinterImpactsPresentation, at time: Date) -> LocalizedStringResource {
-        if isEnabled(), let pending = assessmentRead.wrappedValue?.point, locationAt(time) == pending,
-           projection.location == nil {
+        if showsResolvingRail(projection, at: time) ||
+            (isEnabled() && projection.location == nil &&
+             assessmentRead.wrappedValue.map { $0.point == locationAt(time) } == true) {
             return "Assessing winter impacts…"
         }
         return projection.outlookUnavailableTitle
@@ -479,6 +532,28 @@ struct TodayWinterImpactsInputs {
         guard isEnabled(), canReadAssessment, let point = locationAt(time),
               projection.location == nil || projection.isHistorical else { return false }
         return assessmentRead.wrappedValue?.point == point || failedAssessmentPoint.wrappedValue != point
+    }
+
+    /// Keep the section recognizable without publishing weather from an inapplicable observation.
+    func showsResolvingRail(_ projection: WinterImpactsPresentation, at time: Date) -> Bool {
+        guard isEnabled(), canReadAssessment, projection.location == nil,
+              let retained = applicableAssessment else { return false }
+        let assessed = retained.location
+        func sameStationaryPoint(_ point: WSSIAcceptedAssessment.Location) -> Bool {
+            point.point == assessed.point && point.h3Cell == assessed.h3Cell &&
+                stationarySinceAt(time).map { $0 <= assessed.observedAt } == true
+        }
+        if let point = locationAt(time) {
+            guard isAssessmentPending(projection, at: time), assessed.observedAt < point.observedAt,
+                  point.h3Cell == assessed.h3Cell,
+                  sameStationaryPoint(point) || historicalCutoffAt(time).map({ $0 <= assessed.observedAt }) == true
+            else { return false }
+        } else {
+            guard let previous = restoringPointAt(time),
+                  previous == assessed || (assessed.observedAt < previous.observedAt && sameStationaryPoint(previous))
+            else { return false }
+        }
+        return WinterImpactsPresentation.hasRelevantSource(in: retained, at: time)
     }
 
     private var applicableAssessment: WSSIAcceptedAssessment? {
@@ -502,8 +577,16 @@ struct TodayWinterImpactsInputs {
         )
     }
 
-    func presentAccepted(_ update: WSSIAcceptedAssessment, reduceMotion: Bool) {
-        let now = Date.now
+    func display(at time: Date, timeZone: TimeZone?, openDetail: @escaping (Int) -> Void) -> TodayWinterImpactsDisplay {
+        let projection = projection(at: time)
+        return .init(
+            projection: projection, refreshActive: refreshActive.wrappedValue, time: time, timeZone: timeZone,
+            openDetail: openDetail, isAssessmentPending: isAssessmentPending(projection, at: time),
+            showsResolvingRail: showsResolvingRail(projection, at: time)
+        )
+    }
+
+    func presentAccepted(_ update: WSSIAcceptedAssessment, at now: Date = .now, reduceMotion: Bool) {
         let previous = projection(at: now)
         let updated = WinterImpactsPresentation(
             accepted: update, currentLocation: locationAt(now), enabled: isEnabled(), at: now
@@ -528,6 +611,7 @@ struct TodayWinterImpactsScope: ViewModifier {
     @Environment(\.dependencies) private var dependencies
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(LocationSession.self) private var locationSession: LocationSession?
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(WinterImpactsPreference.enabledKey, store: UserDefaults.shared) private var choice: Bool?
     @State private var accepted: WSSIAcceptedAssessment?
     @State private var refreshActive = false
@@ -535,19 +619,22 @@ struct TodayWinterImpactsScope: ViewModifier {
     @State private var failedAssessmentPoint: WSSIAcceptedAssessment.Location?
 
     func body(content: Content) -> some View {
-        let point = currentLocation(at: .now)
         let inputs = TodayWinterImpactsInputs(
             accepted: $accepted, refreshActive: $refreshActive, locationAt: currentLocation(at:),
             locationExpiry: { locationSession?.acceptedPointExpiresAt }, isEnabled: { choice == true },
             stationarySinceAt: { time in
                 guard let locationSession else { return nil }
-                return locationSession.stationaryEvidenceStart(for: locationSession.acceptedCurrentPoint(at: time))
+                return locationSession.stationaryEvidenceStart(
+                    for: locationSession.acceptedCurrentPoint(at: time) ?? restoringLocation(at: time)
+                )
             },
             allowsAssessment: { dependencies.wssi?.allowsPresentation(of: $0) == true },
             historicalCutoffAt: { locationSession?.historicalContextCutoff(at: $0) },
+            restoringPointAt: { restoringLocation(at: $0).flatMap(WSSIAcceptedAssessment.Location.init) },
             assessmentRead: $assessmentRead, failedAssessmentPoint: $failedAssessmentPoint,
             canReadAssessment: dependencies.wssi != nil
         )
+        let target = inputs.readTarget(at: .now, session: locationSession)
         content
             .environment(\.todayWinterImpacts, inputs)
             .task {
@@ -558,28 +645,13 @@ struct TodayWinterImpactsScope: ViewModifier {
                     refreshActive = active
                 }
             }
-            .task(id: point) {
+            .task(id: target) {
                 guard !Task.isCancelled else { return }
-                guard let point, let service = dependencies.wssi else {
-                    accepted = nil
-                    failedAssessmentPoint = nil
-                    return
-                }
+                guard let point = inputs.beginReading(target), let service = dependencies.wssi else { return }
                 for await _ in await service.assessmentUpdates() {
                     guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
-                    do {
-                        let update = try await inputs.whileAssessing(point) {
-                            try await service.presentationAssessment(at: .now, replacing: accepted)
-                        }
-                        guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
-                        // A held or invalidated read leaves the current presentation in place.
-                        guard let update, update.location == point, service.allowsPresentation(of: update) else { continue }
-                        failedAssessmentPoint = nil
-                        inputs.presentAccepted(update, reduceMotion: reduceMotion)
-                    } catch {
-                        guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
-                        failedAssessmentPoint = point
-                        if accepted?.location != point { accepted = nil }
+                    await inputs.readAssessment(for: point, reduceMotion: reduceMotion) {
+                        try await service.presentationAssessment(at: .now, replacing: accepted)
                     }
                 }
             }
@@ -588,6 +660,10 @@ struct TodayWinterImpactsScope: ViewModifier {
     private func currentLocation(at time: Date) -> WSSIAcceptedAssessment.Location? {
         guard choice == true else { return nil }
         return locationSession?.acceptedCurrentPoint(at: time).flatMap(WSSIAcceptedAssessment.Location.init)
+    }
+
+    private func restoringLocation(at time: Date) -> LocationSnapshot? {
+        TodayWinterImpactsInputs.restoringLocation(in: locationSession, at: time, foreground: scenePhase == .active)
     }
 }
 
@@ -598,6 +674,7 @@ struct TodayWinterImpactsDisplay {
     let timeZone: TimeZone?
     let openDetail: (Int) -> Void
     var isAssessmentPending = false
+    var showsResolvingRail = false
 
     func timing(for interval: DateInterval?) -> String? {
         interval.flatMap {
@@ -626,13 +703,7 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
             } ?? []
 
             TimelineView(.explicit([now] + Set((dates + midnights).filter { $0 > now }).sorted())) { context in
-                let time = max(context.date, .now)
-                let projection = inputs.projection(at: time)
-                awareness(.init(
-                    projection: projection, refreshActive: inputs.refreshActive.wrappedValue,
-                    time: time, timeZone: timeZone, openDetail: { selectedDay = $0 },
-                    isAssessmentPending: inputs.isAssessmentPending(projection, at: time)
-                ))
+                awareness(inputs.display(at: max(context.date, .now), timeZone: timeZone) { selectedDay = $0 })
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
                 clockChange = .now
@@ -668,7 +739,7 @@ struct WinterImpactsRailButton: View {
         let day = winter.projection.railDay(winterOwnsHero: winterOwnsHero)
         let railProduct = day?.railProduct
         let animatesRail = !reduceMotion && winter.projection.location != nil
-        KeyframeAnimator(initialValue: CGFloat(1), trigger: railProduct != nil) { progress in
+        KeyframeAnimator(initialValue: CGFloat(1), trigger: railProduct != nil || winter.showsResolvingRail) { progress in
             if let day, let railProduct {
                 let remaining = animatesRail ? 1 - progress : 0
                 let verticalPadding = restingVerticalPadding - 11 * remaining
@@ -682,6 +753,10 @@ struct WinterImpactsRailButton: View {
                         lastRailLayout = layout
                     }
                     .padding(.top, topSpacing)
+                    .transition(.identity)
+            } else if winter.showsResolvingRail {
+                resolvingRail
+                    .padding(.top, 16)
                     .transition(.identity)
             } else if animatesRail, let lastRailLayout, progress < 1 {
                 // Retain only the measured space for the decorative exit. Weather and its tap target leave immediately.
@@ -708,6 +783,41 @@ struct WinterImpactsRailButton: View {
             .accessibilityHidden(true)
     }
 
+    private var resolvingRail: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            heading(accent: .secondary, isHistorical: false)
+            Text("Assessing winter impacts…")
+                .font(.subheadline)
+                .todaySupportingText()
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 32)
+        .padding(.trailing, 16)
+        .padding(.vertical, restingVerticalPadding)
+        .background { railSurface }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("summary-winter-impacts-resolving")
+    }
+
+    private func heading(accent: Color, isHistorical: Bool) -> some View {
+        HStack(alignment: .lastTextBaseline, spacing: 8) {
+            Label {
+                Text(isHistorical ? "Winter Impacts · Previous location" : "Winter Impacts")
+                    .todaySupportingText()
+            } icon: {
+                Image(systemName: "snowflake")
+                    .foregroundStyle(accent)
+                    .accessibilityHidden(true)
+            }
+            .font(.footnote.weight(.medium))
+            TodayActivityDot(
+                isActive: winter.refreshActive,
+                accessibilityLabel: "Refreshing Winter Impacts"
+            )
+        }
+    }
+
     private func button(
         for day: WinterImpactsPresentation.Day, timing: String?, verticalPadding: CGFloat, accentOpacity: Double
     ) -> some View {
@@ -729,21 +839,7 @@ struct WinterImpactsRailButton: View {
         } label: {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .lastTextBaseline, spacing: 8) {
-                        Label {
-                            Text(winter.projection.isHistorical ? "Winter Impacts · Previous location" : "Winter Impacts")
-                                .todaySupportingText()
-                        } icon: {
-                            Image(systemName: "snowflake")
-                                .foregroundStyle(accent)
-                                .accessibilityHidden(true)
-                        }
-                        .font(.footnote.weight(.medium))
-                        TodayActivityDot(
-                            isActive: winter.refreshActive,
-                            accessibilityLabel: "Refreshing Winter Impacts"
-                        )
-                    }
+                    heading(accent: accent, isHistorical: winter.projection.isHistorical)
                     if let headline { Text(headline).font(.headline) }
                     if !hazards.isEmpty {
                         Text(hazards.joined(separator: " · "))
