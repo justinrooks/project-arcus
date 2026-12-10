@@ -22,17 +22,21 @@ struct WinterImpactsPresentationTests {
         var accepted: WSSIAcceptedAssessment?
         var read: TodayWinterImpactsInputs.AssessmentRead?
         var enabled = true
+        var failedPoint: WSSIAcceptedAssessment.Location?
         let inputs = TodayWinterImpactsInputs(
             accepted: .init(get: { accepted }, set: { accepted = $0 }),
             refreshActive: .constant(false), locationAt: { _ in current },
             locationExpiry: { nil }, isEnabled: { enabled },
-            assessmentRead: .init(get: { read }, set: { read = $0 })
+            assessmentRead: .init(get: { read }, set: { read = $0 }),
+            failedAssessmentPoint: .init(get: { failedPoint }, set: { failedPoint = $0 })
         )
         let now = start + 1
         func title() -> String {
             String(localized: inputs.emptyOutlookTitle(inputs.projection(at: now), at: now))
         }
+        func isPending() -> Bool { inputs.isAssessmentPending(inputs.projection(at: now), at: now) }
         #expect(title() == "Forecast unavailable")
+        #expect(isPending())
         let firstGate = SyncGate()
         let first = Task {
             await inputs.whileAssessing(point) {
@@ -46,6 +50,7 @@ struct WinterImpactsPresentationTests {
         #expect(inputs.projection(at: now).heroDay == nil)
         current = nil
         #expect(title() == "Unavailable for this location")
+        #expect(!isPending())
         current = moved
         #expect(title() == "Forecast unavailable")
 
@@ -62,14 +67,79 @@ struct WinterImpactsPresentationTests {
         #expect(title() == "Assessing winter impacts…")
         enabled = false
         #expect(title() == "Winter Impacts is off")
+        #expect(!isPending())
         enabled = true
         await nextGate.release()
         accepted = await replacement.value
         #expect(inputs.projection(at: now).railDay(winterOwnsHero: false) != nil)
         #expect(title() != "Assessing winter impacts…")
+        #expect(!isPending())
         accepted = nil
         _ = await inputs.whileAssessing(moved) { nil }
         #expect(title() == "Forecast unavailable")
+        #expect(isPending(), "A held read is not a terminal result or a forecast of no impact.")
+        failedPoint = moved
+        #expect(!isPending())
+        current = point
+        #expect(isPending(), "A different observation does not inherit the old read failure.")
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true]) @MainActor
+    func heldRetryRetiresFailureForTheSameObservation(succeeds: Bool) async {
+        enum ReadError: Error { case unavailable }
+
+        let point = WSSIAcceptedAssessment.Location(point: location.point, h3Cell: location.h3Cell, observedAt: start)
+        let matching = WSSIAcceptedAssessment(
+            location: point, periods: [period(1, .overallImpact, .match(.moderate))], refreshStatus: .notAttempted
+        )
+        var accepted: WSSIAcceptedAssessment?
+        var read: TodayWinterImpactsInputs.AssessmentRead?
+        var failedPoint: WSSIAcceptedAssessment.Location?
+        let inputs = TodayWinterImpactsInputs(
+            accepted: .init(get: { accepted }, set: { accepted = $0 }),
+            refreshActive: .constant(false), locationAt: { _ in point }, locationExpiry: { nil },
+            isEnabled: { true }, assessmentRead: .init(get: { read }, set: { read = $0 }),
+            failedAssessmentPoint: .init(get: { failedPoint }, set: { failedPoint = $0 })
+        )
+        func assess(_ result: () async throws -> WSSIAcceptedAssessment?) async {
+            do {
+                if let update = try await inputs.whileAssessing(point, read: result) { accepted = update }
+            } catch {
+                failedPoint = point
+            }
+        }
+        func primary() -> SummaryAwarenessPrimaryState {
+            let winter = inputs.projection(at: start)
+            return PrimaryAwarenessPanel(
+                stormRisk: .allClear, severeRisk: .allClear, fireRisk: .clear, alerts: [],
+                todayContentState: .current, resolutionState: .init(), showsOfflineToken: false,
+                onOpenMapLayer: { _ in }, onOpenAlerts: {},
+                winter: .init(projection: winter, refreshActive: false, time: start, timeZone: nil,
+                              openDetail: { _ in }, isAssessmentPending: inputs.isAssessmentPending(winter, at: start))
+            ).primaryState
+        }
+
+        await assess { throw ReadError.unavailable }
+        #expect(primary() == .quiet)
+
+        let gate = SyncGate()
+        let heldRetry = Task {
+            await assess {
+                await gate.suspend()
+                return nil
+            }
+        }
+        await gate.waitUntilSuspended()
+        #expect(primary().title == "Local Assessment")
+        await gate.release()
+        await heldRetry.value
+        #expect(primary().title == "Local Assessment", "A held retry cannot reinstate the prior terminal failure.")
+
+        await assess {
+            if succeeds { return matching }
+            throw ReadError.unavailable
+        }
+        #expect(primary() == (succeeds ? .winter(day: 1, severity: .moderate) : .quiet))
     }
 
     @Test(arguments: [1, 2, 3], WSSISeverity.allCases)

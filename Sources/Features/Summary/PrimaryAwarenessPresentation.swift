@@ -62,7 +62,8 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
         winter: WinterImpactsPresentation? = nil,
         hasHistoricalFire: Bool = false,
         isLocalFireAssessmentResolving: Bool = false,
-        isLocalDay1AssessmentResolving: Bool = false
+        isLocalDay1AssessmentResolving: Bool = false,
+        isLocalWinterAssessmentResolving: Bool = false
     ) -> SummaryAwarenessPrimaryState {
         if let alert = Self.activeAlert(from: alerts) {
             return .alert(title: alert.title, detail: alert.detail, timing: alert.timing, instruction: alert.instruction)
@@ -84,17 +85,14 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
             return .fire(fireRisk)
         }
 
-        if hasHistoricalFire || winter?.isHistorical == true {
-            return .loading(
-                title: "Local Assessment",
-                detail: "Updating for your location…",
-                symbolName: "clock.arrow.trianglehead.2.counterclockwise.rotate.90"
-            )
+        if hasHistoricalFire || winter?.isHistorical == true
+            || (isLocalDay1AssessmentResolving && (stormRisk == nil || severeRisk == nil))
+            || (isLocalFireAssessmentResolving && fireRisk == nil) {
+            return .localAssessment
         }
 
         if stormRisk == nil || severeRisk == nil || fireRisk == nil {
-            let showsDay1Resolution = isLocalDay1AssessmentResolving || !isOffline
-            if showsDay1Resolution, isSevereRiskResolving, severeRisk == nil {
+            if !isOffline, isSevereRiskResolving, severeRisk == nil {
                 return .loading(
                     title: "Severe Risk",
                     detail: "Getting severe risk…",
@@ -102,7 +100,7 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
                 )
             }
 
-            if showsDay1Resolution, isStormRiskResolving, stormRisk == nil {
+            if !isOffline, isStormRiskResolving, stormRisk == nil {
                 return .loading(
                     title: "Storm Risk",
                     detail: "Getting storm risk…",
@@ -110,8 +108,7 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
                 )
             }
 
-            if fireRisk == nil, isLocalFireAssessmentResolving
-                || (!isOffline && todayContentState != .unavailable && isFireRiskResolving) {
+            if fireRisk == nil, !isOffline, todayContentState != .unavailable, isFireRiskResolving {
                 return .loading(
                     title: "Fire Risk",
                     detail: "Getting fire risk…",
@@ -122,7 +119,16 @@ enum SummaryAwarenessPrimaryState: Equatable, Sendable {
             return .unavailable
         }
 
+        if isLocalWinterAssessmentResolving { return .localAssessment }
         return winter?.railDay(winterOwnsHero: false) == nil ? .quiet : .quietWithWinterForecast
+    }
+
+    private static var localAssessment: Self {
+        .loading(
+            title: "Local Assessment",
+            detail: "Updating for your location…",
+            symbolName: "clock.arrow.trianglehead.2.counterclockwise.rotate.90"
+        )
     }
 
     var source: SummaryAwarenessSource {

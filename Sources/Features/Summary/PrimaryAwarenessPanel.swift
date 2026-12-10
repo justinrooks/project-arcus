@@ -39,7 +39,8 @@ struct PrimaryAwarenessPanel: View {
             winter: winter?.projection,
             hasHistoricalFire: previousFireRisk != nil,
             isLocalFireAssessmentResolving: resolutionState.localFireAssessment == .pending,
-            isLocalDay1AssessmentResolving: resolutionState.day1 == .pending
+            isLocalDay1AssessmentResolving: resolutionState.day1 == .pending,
+            isLocalWinterAssessmentResolving: winter?.isAssessmentPending == true
         )
     }
 

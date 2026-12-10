@@ -1018,6 +1018,58 @@ struct WSSISyncTests {
         #expect(recovered.periods.first?.assessment.revision?.revision == fixture.revisions[0])
     }
 
+    @Test @MainActor func foregroundDoesNotSettleSupersededReadFailure() async throws {
+        let fixture = SyncFixture()
+        let body = try fixture.manifest(advertised: 1)
+        let manifest = try WSSISourceDecoder.manifest(from: body)
+        let entry = try #require(manifest.datasets.first)
+        let revision = try #require(entry.accepted)
+        let store = try container(nil)
+        let context = ModelContext(store)
+        context.insert(WSSIAcceptedSlot(key: "\(entry.product.rawValue):\(entry.day)", entry: entry,
+                                       accepted: revision, geometry: Data("corrupt".utf8), eTag: nil))
+        try context.save()
+        let time = revision.validFrom
+        let location = WSSIAcceptedAssessment.Location(
+            point: .init(latitude: 0.25, longitude: 0.75), h3Cell: 1, observedAt: time
+        )
+        let hold = SyncGate()
+        let reached = AsyncStream<Void>.makeStream()
+        var checksUntilHolding: Int?
+        let foreground = WSSIForeground(
+            client: ForgeWSSIClient(origin: URL(string: "https://wssi.example.test")!,
+                                    http: SyncHTTP { _, _ in .init(status: 503, headers: [:], data: nil) }),
+            container: store, enabled: true, currentLocation: {
+                if let checks = checksUntilHolding {
+                    checksUntilHolding = checks > 1 ? checks - 1 : nil
+                    if checks == 1 {
+                        reached.continuation.yield(())
+                        await hold.suspend()
+                    }
+                }
+                return location
+            }
+        )
+        await #expect(throws: DecodingError.self) {
+            _ = try await foreground.presentationAssessment(at: time, replacing: nil)
+        }
+        checksUntilHolding = 2
+        let read = Task {
+            defer { reached.continuation.finish() }
+            return try await foreground.presentationAssessment(at: time, replacing: nil)
+        }
+        var readiness = reached.stream.makeAsyncIterator()
+        try #require(await readiness.next() != nil, "A thrown read must still recheck its admission")
+        await hold.waitUntilSuspended()
+        await foreground.offerRefresh()
+        await foreground.waitForRefresh()
+        await hold.release()
+        #expect(try await read.value == nil)
+        await #expect(throws: DecodingError.self) {
+            _ = try await foreground.presentationAssessment(at: time, replacing: nil)
+        }
+    }
+
     @Test(arguments: [false, true])
     @MainActor func foregroundDropsAssessmentWhenLocationOrGateChangesDuringRead(toggleGate: Bool) async throws {
         let hold = SyncGate()

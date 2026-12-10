@@ -476,10 +476,17 @@ actor WSSIForeground: WSSIAssessmentReading, WSSIGeometryReading {
         let generation = assessmentGeneration
         // Use a fresh context against the committed store. A suspended writer may hold uncommitted models.
         let reader = WSSIAcceptedStore(modelContainer: container)
-        let periods = try await reader.assess(location.point, at: time)
+        let result: Result<[WSSIAcceptedAssessment.Period], any Error>
+        do {
+            result = .success(try await reader.assess(location.point, at: time))
+        } catch {
+            result = .failure(error)
+        }
+        // An obsolete read error must not settle the replacement point's presentation either.
         let latest = await currentLocation()
         guard admitted == admission, preferenceRevision == preferenceAdmission?.snapshot().revision, latest == location, generation == assessmentGeneration else { return nil }
         try Task.checkCancellation()
+        let periods = try result.get()
         let update = WSSIAcceptedAssessment(location: location, periods: periods, refreshStatus: status,
                                             preferenceRevision: preferenceRevision, generation: generation)
         if case .presentation = purpose, task != nil {

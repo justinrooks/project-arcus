@@ -85,12 +85,14 @@ struct HomeView: View {
         let acceptedLocation = usesRiskFixtures ? nil : locationSession.acceptedLocationForPresentation
         let historicalCutoff = selectedTab == .today && scenePhase == .active
             ? locationSession.historicalContextCutoff(at: now) : nil
+        let isForeground = scenePhase == .active
+        let expiredPoint = usesRiskFixtures ? nil : locationSession.expiredAssessmentPoint(at: now, foreground: isForeground)
         let fire = usesRiskFixtures ? .legacy : HomeVisibleRevision.Fire.current(
             fireProjections.count == 1 ? fireProjections.first?.record : nil,
             point: point, source: fireSource, at: now,
             stationarySince: selectedTab == .today ? locationSession.stationaryEvidenceStart(for: point) : nil,
             historicalCutoff: historicalCutoff, completed: fireReassessment.completed,
-            isForegroundResolving: scenePhase == .active && point.map(fireReassessment.isResolving) == true
+            isForegroundResolving: isForeground && point.map(fireReassessment.isResolving) == true
         )
         let day1Source = !usesRiskFixtures && acceptedDay1Sources.count == 1 ? acceptedDay1Sources.first : nil
         let day1Request = point.flatMap { point in
@@ -100,7 +102,6 @@ struct HomeView: View {
         let acceptedDay1 = refreshPipeline.acceptedDay1.flatMap { accepted in
             accepted.applicable(to: day1Source, at: now)
         }
-        let isForeground = scenePhase == .active
         let priorDay1ObservationExpiry = day1Evaluation?.request.observation.timestamp
             .addingTimeInterval(LocationSession.foregroundMaximumAcceptedLocationAge)
         let day1 = usesRiskFixtures ? .regional : HomeVisibleRevision.Day1.select(
@@ -131,7 +132,7 @@ struct HomeView: View {
                 pipeline: refreshPipeline,
                 isUITestStaticMode: isUITestStaticMode,
                 acceptedLocation: acceptedLocation,
-                fire: fire, historicalCutoff: historicalCutoff, day1: day1
+                fire: fire, historicalCutoff: historicalCutoff, day1: day1, expiredPoint: expiredPoint
             )
             let readinessState = readinessState(presentation: presentation)
             let todayContentState = todayContentState(
@@ -202,10 +203,16 @@ struct HomeView: View {
         acceptedLocation: LocationSnapshot? = nil,
         fire: HomeVisibleRevision.Fire = .legacy,
         historicalCutoff: Date? = nil,
-        day1: HomeVisibleRevision.Day1 = .regional
+        day1: HomeVisibleRevision.Day1 = .regional,
+        expiredPoint: LocationSession.ExpiredPoint? = nil
     ) -> HomePresentationSnapshot {
+        let localReadiness: (day1: HomeVisibleRevision.Day1, fire: HomeVisibleRevision.Fire) = switch expiredPoint {
+        case .restoring: (.pending, .resolving)
+        case .unavailable: (.unavailable, .terminalUnavailable)
+        case nil: (day1, fire)
+        }
         // Production presents accepted revisions; avoid observing discarded static-test payloads.
-        HomePresentationSnapshot(
+        return HomePresentationSnapshot(
             visibleRevision: visibleRevision,
             newestStartupProjection: startupProjection,
             currentContext: currentContext,
@@ -225,9 +232,9 @@ struct HomeView: View {
             isUITestStaticMode: isUITestStaticMode,
             now: now,
             acceptedLocation: acceptedLocation,
-            fire: fire,
+            fire: localReadiness.fire,
             historicalCutoff: historicalCutoff,
-            day1: day1
+            day1: localReadiness.day1
         )
     }
 
@@ -545,6 +552,7 @@ struct HomeView: View {
         state.day1 = presentation.day1
         if scenePhase != .active || locationSession.acceptedCurrentPoint(at: .now) == nil {
             state.isDay1ProductResolving = false
+            state.isFireProductResolving = false
         }
         return state
     }
