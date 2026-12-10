@@ -102,6 +102,8 @@ final class HomeRefreshPipeline {
         let locationSession: any HomeLocationContextPreparing
     }
 
+    static let foregroundRefreshCadence: TimeInterval = 120
+
     private let foregroundTimerInterval: Duration
     private let foregroundTimerSleep: @Sendable (Duration) async throws -> Void
     private let performanceSignposter = OSSignposter(logger: Logger.appHomeRefresh)
@@ -220,7 +222,7 @@ final class HomeRefreshPipeline {
         initialRefreshInFlight: Bool = false,
         initialStormSetupRefreshInFlight: Bool = false,
         initialStormSetupAttemptResult: HomeStormSetupRefreshResult? = nil,
-        foregroundTimerInterval: Duration = .seconds(120),
+        foregroundTimerInterval: Duration = .seconds(HomeRefreshPipeline.foregroundRefreshCadence),
         foregroundTimerSleep: @escaping @Sendable (Duration) async throws -> Void = {
             try await Task.sleep(for: $0)
         }

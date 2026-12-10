@@ -35,6 +35,30 @@ extension SpcProvider: SpcSyncing {
         await syncMapProductsOutcome(now: Date.init, revalidatingFire: true)
     }
 
+    func revalidateFireForRollover() async -> SpcMapSyncOutcome {
+        guard !Task.isCancelled else { return .failed }
+        // A normal map run already owns its Fire fetch. Never hold the map's unrelated products
+        // behind a Today request. If a map run begins during this fetch, let it own acceptance.
+        guard mapSyncTask == nil || !mapSyncIncludesFire,
+              let predecessor = try? await spcMapBatchPersistenceRepo.expiredFireRevision(at: .now),
+              !Task.isCancelled else { return .skipped }
+        let staged = await fetchStagedMapProduct(product: .fireRH, client: client, requiresRevalidation: true)
+        guard !Task.isCancelled else { return .failed }
+        guard mapSyncTask == nil || !mapSyncIncludesFire else { return .skipped }
+        let (outcome, accepted) = await persistFire(
+            staged, now: Date.init, revalidatingFire: true, replacingExpiredRevision: predecessor
+        )
+        // Once persistence has committed, an accepted-generation signal belongs to Map too,
+        // even if Today no longer owns the subsequent point assessment.
+        if Task.isCancelled && outcome != .accepted { return .failed }
+        await recordMapDomain(outcome: outcome, source: staged.transportSource, feedID: "spc.map.fire")
+        return SpcMapSyncOutcome(
+            convective: .skipped, fire: outcome, fireSource: accepted?.source,
+            fireTransportSource: staged.transportSource.map(Self.mapTransportSource(for:)),
+            fireAcceptingRevision: accepted?.acceptingRevision
+        )
+    }
+
     func syncMapProductsWithoutFire() async -> SpcMapSyncOutcome {
         await syncMapProductsOutcome(now: Date.init, includingFire: false)
     }
@@ -716,7 +740,8 @@ extension SpcProvider: SpcSyncing {
     }
 
     private func persistFire(
-        _ staged: StagedSpcMapProduct?, now: @Sendable () -> Date, revalidatingFire: Bool
+        _ staged: StagedSpcMapProduct?, now: @Sendable () -> Date, revalidatingFire: Bool,
+        replacingExpiredRevision: UUID? = nil
     ) async -> (SpcMapSyncDomainOutcome, SpcFireAcceptance?) {
         guard let staged, let data = staged.data, case .accepted = staged.status,
               let transport = staged.transportSource, !revalidatingFire || transport.isNetworkBacked else {
@@ -724,7 +749,8 @@ extension SpcProvider: SpcSyncing {
         }
         do {
             let acceptance = try await spcMapBatchPersistenceRepo.commitAcceptedFireBatch(
-                data: data, transport: transport, now: now, failureInjection: mapBatchPersistenceFailureInjection
+                data: data, transport: transport, now: now, replacingExpiredRevision: replacingExpiredRevision,
+                failureInjection: mapBatchPersistenceFailureInjection
             )
             if acceptance.replacedPreviousRevision {
                 await onFireRevisionReplaced()
@@ -732,6 +758,8 @@ extension SpcProvider: SpcSyncing {
             return (.accepted, acceptance)
         } catch SpcFireSourceRejection.futureValidity(let valid) {
             return (.deferred(until: valid), nil)
+        } catch SpcFireSourceRejection.supersededRollover {
+            return (.skipped, nil)
         } catch let rejection as SpcFireSourceRejection {
             logger.notice("SPC Fire acceptance rejected reason=\(String(describing: rejection), privacy: .public)")
             return (.rejected, nil)

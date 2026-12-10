@@ -131,12 +131,14 @@ protocol SpcSyncing: Sendable {//where Self: Actor {
     func syncMapProducts() async -> Void
     func syncMapProductsOutcome() async -> SpcMapSyncOutcome
     func revalidateMapProductsForFireProjection() async -> SpcMapSyncOutcome
+    func revalidateFireForRollover() async -> SpcMapSyncOutcome
     func syncMapProductsWithoutFire() async -> SpcMapSyncOutcome
     func syncTextProducts() async -> Void
     func syncConvectiveOutlooks() async -> SpcOutlookSyncOutcome
 }
 
 extension SpcSyncing {
+    func revalidateFireForRollover() async -> SpcMapSyncOutcome { .skipped }
     func syncMapProductsWithoutFire() async -> SpcMapSyncOutcome { .skipped }
 
     func revalidateMapProductsForFireProjection() async -> SpcMapSyncOutcome {

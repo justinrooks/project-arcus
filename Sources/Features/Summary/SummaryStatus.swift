@@ -82,6 +82,7 @@ struct SummaryStatus: View {
     let statusText: String
     let weather: SummaryWeather?
     var isWeatherActive = false
+    var isLocationNameUpdating = false
     let todayContentState: TodayContentState
     let showsOfflineToken: Bool
     let isLocationUnavailable: Bool
@@ -231,7 +232,7 @@ struct SummaryStatus: View {
     }
 
     private var statusContent: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 8) {
             Label(statusText, systemImage: "location.fill")
                 .font(locationFont)
                 .foregroundStyle(.primary)
@@ -239,7 +240,11 @@ struct SummaryStatus: View {
                 .contentTransition(.identity)
                 .lineLimit(usesStackedConditionsLayout ? nil : 1)
                 .truncationMode(.tail)
-
+                .accessibilityLabel(isLocationNameUpdating
+                    ? Text("Last resolved: \(statusText), updating place name")
+                    : Text(statusText))
+            TodayActivityDot(isActive: isLocationNameUpdating, accessibilityLabel: "Updating place name")
+                .accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

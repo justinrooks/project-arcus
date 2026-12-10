@@ -15,6 +15,7 @@ enum HomeRefreshTrigger: String, Sendable, Equatable {
     case sessionTick
     case foregroundLocationChange
     case foregroundFireObservation
+    case foregroundFireRollover
     case backgroundFireObservation
     case backgroundRefresh
     case backgroundLocationChange
@@ -160,7 +161,7 @@ struct HomeIngestionPlan: Sendable, Equatable {
     init(request: HomeIngestionRequest) {
         fireObservation = request.fireObservation
         independentlyOffersFireAcquisition = switch request.trigger {
-        case .bootstrap, .foregroundActivate, .manualRefresh, .backgroundRefresh: true
+        case .bootstrap, .foregroundActivate, .manualRefresh, .backgroundRefresh, .foregroundFireRollover: true
         default: false
         }
         isScheduledBackgroundRefresh = request.trigger == .backgroundRefresh
@@ -201,7 +202,7 @@ struct HomeIngestionPlan: Sendable, Equatable {
             locationRequest = .currentPrepared
             provenance = .sessionTick
             isLocationBearing = false
-        case .foregroundFireObservation, .backgroundFireObservation:
+        case .foregroundFireObservation, .foregroundFireRollover, .backgroundFireObservation:
             lanes = []
             forcedLanes = []
             locationRequest = .currentPrepared
@@ -262,6 +263,9 @@ struct HomeIngestionPlan: Sendable, Equatable {
             fireObservation = observation
         }
         if newer.lanes.isEmpty {
+            if lanes.isEmpty && newer.isForegroundFireObservationOnly {
+                independentlyOffersFireAcquisition = independentlyOffersFireAcquisition || newer.independentlyOffersFireAcquisition
+            }
             if lanes.isEmpty { executionClass = executionClass.merged(with: newer.executionClass) }
             return
         }

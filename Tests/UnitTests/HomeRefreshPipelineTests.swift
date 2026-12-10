@@ -6021,8 +6021,13 @@ struct HomeRefreshPipelineTests {
         #expect(restored.acceptingProcess == HomeFireProjection.processID)
     }
 
-    @Test("background rollover publishes the new Fire point and compares it with the consumed forecast")
-    func fireRolloverPublishesAndComparesReplacement() async throws {
+    enum FireRolloverScenario: CaseIterable {
+        case background, foreground, interrupted, deferred
+    }
+
+    @Test("Fire rollover publishes a new point and only background consumes the comparison",
+          arguments: FireRolloverScenario.allCases)
+    func fireRolloverPublishesAndComparesReplacement(scenario: FireRolloverScenario) async throws {
         let directory = try makeFeedStateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let schema = Schema(versionedSchema: SkyAwarePersistenceSchema.self)
@@ -6064,13 +6069,11 @@ struct HomeRefreshPipelineTests {
         )
         #expect(try await repo.assessDay1WindRH(context.snapshot, at: now) == nil)
 
-        let spc = makeSpcProviderForMapSyncTests(
-            container: container,
-            client: FireMockClient(fireData: makeNoAreaData(
-                issue: rolloverTime, valid: rolloverTime, expire: spcTimestamp(now + 3600)
-            )),
-            feedStateStore: feed
-        )
+        let successorStart = scenario == .deferred ? spcTimestamp(now + 1800) : rolloverTime
+        let client = FireRolloverClient(data: makeNoAreaData(
+            issue: rolloverTime, valid: successorStart, expire: spcTimestamp(now + 3600)
+        ))
+        let spc = makeSpcProviderForMapSyncTests(container: container, client: client, feedStateStore: feed)
         let location = FakeLocationSession(currentContext: context, preparedContext: context)
         let alerts = FakeAlertProvider(activeAlerts: [])
         let awareness = WeatherAwarenessSnapshotStore(directoryURL: directory)
@@ -6083,7 +6086,93 @@ struct HomeRefreshPipelineTests {
                                              arcusMesos: StubHomeMesoQuery()),
             widgetSnapshotRefresher: widget, projectionStore: store
         )
-        let snapshot = try await coordinator.enqueueAndWait(.backgroundRefresh, locationContext: context)
+        let expired = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container)))
+        let expiry = try #require(expired.expires)
+        let oldProjection = try #require(try await store.currentFireProjection(
+            for: priorContext.snapshot, observationAuthority: nil, now: { previousTime }
+        ))
+        let priorCompletion = HomeVisibleRevision.Fire.Reassessment(
+            observation: priorContext.snapshot, projection: oldProjection
+        )
+        #expect(HomeVisibleRevision.Fire.current(
+            oldProjection, point: priorContext.snapshot, source: expired, at: expiry - 1, completed: priorCompletion
+        ) == .point(oldProjection))
+        #expect(HomeVisibleRevision.Fire.current(
+            oldProjection, point: priorContext.snapshot, source: expired, at: expiry,
+            completed: priorCompletion, isForegroundResolving: true
+        ) == .resolving)
+        #expect(HomeVisibleRevision.Fire.current(
+            oldProjection, point: priorContext.snapshot, source: expired, at: expiry, completed: priorCompletion
+        ) == .terminalUnavailable)
+        #expect(HomeVisibleRevision.Fire.rolloverRequest(
+            source: expired, point: priorContext.snapshot, isVisible: true, at: expiry - 1
+        ) == nil)
+        #expect(HomeVisibleRevision.Fire.rolloverRequest(
+            source: expired, point: priorContext.snapshot, isVisible: true, at: expiry
+        ) == .acquire(expired.id))
+        #expect(HomeVisibleRevision.Fire.rolloverRequest(
+            source: expired, point: nil, isVisible: true, at: expiry
+        ) == nil)
+        #expect(HomeVisibleRevision.Fire.rolloverRequest(
+            source: expired, point: priorContext.snapshot, isVisible: false, at: expiry
+        ) == nil)
+        let snapshot: HomeSnapshot
+        if scenario != .background {
+            let request = HomeVisibleRevision.Fire.RolloverRequest.acquire(expired.id)
+            let priorAttempt = HomeVisibleRevision.Fire.RolloverAttempt(request: request, startedAt: now)
+            let cadence = HomeRefreshPipeline.foregroundRefreshCadence
+            #expect(!priorAttempt.permits(request, at: now + 1, cadence: cadence))
+            #expect(priorAttempt.permits(request, at: now + cadence, cadence: cadence))
+            #expect(priorAttempt.permits(.acquire(UUID()), at: now + 1, cadence: cadence))
+            _ = try await coordinator.enqueueAndWait(.sessionTick, locationContext: context)
+            _ = try await coordinator.enqueueAndWait(
+                .init(trigger: .foregroundFireObservation, fireObservation: context.snapshot)
+            )
+            #expect(await client.explicitCount == 0)
+            #expect(try await store.currentFireProjection(for: context.snapshot) == nil)
+            if scenario == .deferred {
+                _ = try await coordinator.enqueueAndWait(.foregroundFireRollover)
+                let scheduled = try await feed.record(for: "spc.map.fire")
+                #expect(scheduled?.lastDeferredUntil == successorStart.asUTCDate())
+                _ = try await coordinator.enqueueAndWait(.foregroundFireRollover)
+                #expect(await client.explicitCount == 1)
+                #expect(await client.ordinaryProducts.isEmpty)
+                #expect(try await store.currentFireProjection(for: context.snapshot) == nil)
+                #expect(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container))?.id == expired.id)
+                return
+            } else if scenario == .interrupted {
+                let gate = AsyncGate()
+                let first = Task {
+                    try await HomeFireAssessmentDelivery.$observer.withValue({ _ in await gate.wait() }) {
+                        try await coordinator.enqueueAndWait(.foregroundFireRollover)
+                    }
+                }
+                let suspended = await waitUntil { await gate.isWaiting() }
+                let successor = try? SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container))
+                first.cancel()
+                _ = await first.result
+                await gate.open()
+                try #require(suspended)
+                let replacement = try #require(successor)
+                #expect(replacement.id != expired.id)
+                #expect(try await store.currentFireProjection(for: context.snapshot) == nil)
+                let repair = HomeVisibleRevision.Fire.rolloverRequest(
+                    source: replacement, point: context.snapshot, isVisible: true, at: .now,
+                    unfinishedOrigin: expired.id
+                )
+                try #require(repair == .assess(replacement.id, context.snapshot.withoutPlacemark))
+                snapshot = try await coordinator.enqueueAndWait(
+                    .init(trigger: .foregroundFireObservation, fireObservation: context.snapshot)
+                )
+            } else {
+                snapshot = try await coordinator.enqueueAndWait(.foregroundFireRollover)
+            }
+            #expect(snapshot.riskProfileChange == nil)
+            #expect(await client.explicitCount == 1)
+            #expect(await client.ordinaryProducts.isEmpty)
+        } else {
+            snapshot = try await coordinator.enqueueAndWait(.backgroundRefresh, locationContext: context)
+        }
         let accepted = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container)))
         let point = try #require(try await store.currentFireProjection(for: context.snapshot))
         #expect(accepted.id != prior.revision)
@@ -6092,9 +6181,14 @@ struct HomeRefreshPipelineTests {
         #expect(point.revision == accepted.id)
         #expect(point.observation.hasSameObservation(as: context.snapshot))
         #expect(point.risk == .clear)
-        #expect(snapshot.riskProfileChange?.changedDimensions == [.fire])
-        #expect(snapshot.riskProfileChange?.previous.fireRisk == .critical)
-        #expect(snapshot.riskProfileChange?.current.fireRisk == .clear)
+        let backgroundResult = if scenario == .background {
+            snapshot
+        } else {
+            try await coordinator.enqueueAndWait(.backgroundRefresh, locationContext: context)
+        }
+        #expect(backgroundResult.riskProfileChange?.changedDimensions == [.fire])
+        #expect(backgroundResult.riskProfileChange?.previous.fireRisk == .critical)
+        #expect(backgroundResult.riskProfileChange?.current.fireRisk == .clear)
         let today = HomeView.presentationSnapshot(
             now: .now, visibleRevision: nil, startupProjection: nil, currentContext: context,
             pipeline: HomeRefreshPipeline(), isUITestStaticMode: false, acceptedLocation: context.snapshot,
@@ -6111,6 +6205,104 @@ struct HomeRefreshPipelineTests {
         #expect(publishedWidget.fireSource?.observedAt == context.snapshot.timestamp)
         #expect(publishedAwareness.fireSource == publishedWidget.fireSource)
         #expect(publishedAwareness.risks.fire == .clear)
+    }
+
+    @Test("A suspended Today rollover cannot block Map or replace its winning revision", arguments: [false, true])
+    func suspendedRolloverDoesNotBlockOrReplaceMap(cancelled: Bool) async throws {
+        let container = try fireAssessmentContainer()
+        let now = Date.now
+        try await seedExpiredFire(in: container, at: now)
+        let issued = spcTimestamp(now - 60)
+        let expires = spcTimestamp(now + 3600)
+        let gate = AsyncGate()
+        let client = FireRolloverClient(
+            data: makeFireData(issue: issued, valid: issued, expire: expires),
+            explicitGate: gate,
+            explicitData: makeNoAreaData(issue: issued, valid: issued, expire: expires)
+        )
+        let provider = makeSpcProviderForMapSyncTests(container: container, client: client)
+        let rollover = Task { await provider.revalidateFireForRollover() }
+        let started = await waitUntil { await gate.isWaiting() }
+        if cancelled { rollover.cancel() }
+        let map = Task { await provider.syncMapProductsOutcome() }
+        let mapStarted = await waitUntil { await !client.ordinaryProducts.isEmpty }
+        if !mapStarted { await gate.open() }
+        let ordinary = await map.value
+        let winner = try? SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container))
+        if mapStarted { await gate.open() }
+        let superseded = await rollover.value
+        #expect(started)
+        #expect(mapStarted)
+        #expect(superseded.fire != .accepted)
+        #expect(ordinary.fire == .accepted)
+        #expect(await client.explicitCount == 1)
+        let final = try #require(try SpcMapBatchPersistenceRepo.acceptedFireRevision(in: ModelContext(container)))
+        #expect(final.id == winner?.id)
+        #expect(!final.geometryRowIDs.isEmpty)
+    }
+
+    @Test("A cancelled Today caller still records a Fire revision already saved")
+    func cancelledRolloverPublishesCommittedSourceGeneration() async throws {
+        let container = try fireAssessmentContainer()
+        let directory = try makeFeedStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let feed = FeedStateStore(directoryURL: directory)
+        let now = Date.now
+        try await seedExpiredFire(in: container, at: now)
+        let gate = AsyncGate()
+        let issued = spcTimestamp(now - 60)
+        let client = FireRolloverClient(data: makeNoAreaData(
+            issue: issued, valid: issued, expire: spcTimestamp(now + 3600)
+        ))
+        let provider = makeSpcProviderForMapSyncTests(
+            container: container, client: client, feedStateStore: feed,
+            onFireRevisionReplaced: { await gate.wait() }
+        )
+        let rollover = Task { await provider.revalidateFireForRollover() }
+        let saved = await waitUntil { await gate.isWaiting() }
+        rollover.cancel()
+        await gate.open()
+        #expect(await rollover.value.fire == .accepted)
+        #expect(saved)
+        #expect(try await feed.record(for: "spc.map.fire")?.generation == 1)
+    }
+
+    private func seedExpiredFire(in container: ModelContainer, at now: Date) async throws {
+        let predecessor = spcTimestamp(now - 3600)
+        _ = try await SpcMapBatchPersistenceRepo(modelContainer: container).commitAcceptedFireBatch(
+            data: makeNoAreaData(issue: predecessor, valid: predecessor, expire: spcTimestamp(now - 60)),
+            transport: .live, now: { now - 120 }
+        )
+    }
+
+    private actor FireRolloverClient: SpcClient {
+        let data: Data
+        let explicitGate: AsyncGate?
+        let explicitData: Data?
+        private(set) var explicitCount = 0
+        private(set) var ordinaryProducts: [GeoJSONProduct] = []
+
+        init(data: Data, explicitGate: AsyncGate? = nil, explicitData: Data? = nil) {
+            self.data = data
+            self.explicitGate = explicitGate
+            self.explicitData = explicitData
+        }
+
+        func fetchRssData(for product: RssProduct) async throws -> Data {
+            throw SpcError.missingRssData
+        }
+
+        func fetchGeoJsonData(for product: GeoJSONProduct) async throws -> Data {
+            ordinaryProducts.append(product)
+            guard product == .fireRH else { throw SpcError.missingGeoJsonData }
+            return data
+        }
+
+        func fetchRevalidatedFireResponse() async throws -> HTTPResponse {
+            explicitCount += 1
+            await explicitGate?.wait()
+            return .init(status: 200, headers: [:], data: explicitData ?? data)
+        }
     }
 
     enum FireComparisonScenario: CaseIterable {

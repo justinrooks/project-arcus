@@ -197,7 +197,7 @@ When meaningful accepted weather information exists, preserve it while newer inf
 
 Do not make the header appear completely unavailable because an unrelated supporting section is refreshing.
 
-A location-name replacement must remain legible throughout the transition. Prefer a direct replacement when overlapping or animated identity text would reduce readability. Unchanged place names remain settled; retain the existing rules for applicable or explicitly historical place names. This does not change motion for weather measurements.
+A location-name replacement must remain legible throughout the transition. Prefer a direct replacement when overlapping or animated identity text would reduce readability. Unchanged place names remain settled. During a nearby Today place-name refresh, an eligible last-resolved name stays in place and the inline Breathe dot indicates that the name is being checked. VoiceOver identifies it as last resolved and updating. The dot uses its existing delay, reserved space, and Reduce Motion treatment. This does not change motion for weather measurements.
 
 The authoritative state rules are defined in [States and Accessibility](states-accessibility.md).
 

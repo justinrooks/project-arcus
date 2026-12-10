@@ -77,6 +77,7 @@ enum SpcFireSourceRejection: Error {
     case futureValidity(Date)
     case olderForecast
     case unqualifiedTransport
+    case supersededRollover
 }
 
 @Model
@@ -329,9 +330,17 @@ actor SpcMapBatchPersistenceRepo {
         return revisions.first
     }
 
+    func expiredFireRevision(at now: Date) throws -> UUID? {
+        try Self.fireCommitLock.withLock {
+            guard let source = try Self.acceptedFireRevision(in: ModelContext(modelContainer)),
+                  let expires = source.expires, expires <= now else { return nil }
+            return source.id
+        }
+    }
+
     func commitAcceptedFireBatch(
         data: Data, transport: HTTPResponse.Source,
-        now: @Sendable () -> Date,
+        now: @Sendable () -> Date, replacingExpiredRevision: UUID? = nil,
         failureInjection: SpcMapBatchPersistenceFailureInjection = .none
     ) throws -> SpcFireAcceptance {
         guard transport != .cacheFallback else { throw SpcFireSourceRejection.unqualifiedTransport }
@@ -346,6 +355,14 @@ actor SpcMapBatchPersistenceRepo {
                 try Task.checkCancellation()
                 let acceptedAt = now()
                 let previous = try Self.acceptedFireRevision(in: modelContext)
+                if let replacingExpiredRevision {
+                    guard previous?.id == replacingExpiredRevision,
+                          let expires = previous?.expires, expires <= acceptedAt else {
+                        throw SpcFireSourceRejection.supersededRollover
+                    }
+                    // Scheduled rollover requires a dated successor, not a one-opportunity empty.
+                    guard window != nil else { throw SpcFireSourceRejection.invalidCandidate }
+                }
                 if let window, let previousIssue = previous?.latestDatedIssue,
                    let previousValid = previous?.latestDatedValidityStart,
                    window.issued < previousIssue || window.valid < previousValid {
