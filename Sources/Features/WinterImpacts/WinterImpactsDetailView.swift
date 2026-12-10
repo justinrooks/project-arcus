@@ -447,7 +447,7 @@ struct TodayWinterImpactsInputs {
     var historicalCutoffAt: (Date) -> Date? = { _ in nil }
 
     var assessmentRead: Binding<AssessmentRead?> = .constant(nil)
-    var failedAssessmentPoint: WSSIAcceptedAssessment.Location? = nil
+    var failedAssessmentPoint: Binding<WSSIAcceptedAssessment.Location?> = .constant(nil)
     var canReadAssessment = true
 
     @MainActor
@@ -457,6 +457,8 @@ struct TodayWinterImpactsInputs {
     ) async rethrows -> WSSIAcceptedAssessment? {
         let attempt = AssessmentRead(point: point)
         assessmentRead.wrappedValue = attempt
+        // A held retry does not inherit an earlier attempt's terminal outcome.
+        if failedAssessmentPoint.wrappedValue == point { failedAssessmentPoint.wrappedValue = nil }
         defer {
             if assessmentRead.wrappedValue?.id == attempt.id { assessmentRead.wrappedValue = nil }
         }
@@ -476,7 +478,7 @@ struct TodayWinterImpactsInputs {
     func isAssessmentPending(_ projection: WinterImpactsPresentation, at time: Date) -> Bool {
         guard isEnabled(), canReadAssessment, let point = locationAt(time),
               projection.location == nil || projection.isHistorical else { return false }
-        return assessmentRead.wrappedValue?.point == point || failedAssessmentPoint != point
+        return assessmentRead.wrappedValue?.point == point || failedAssessmentPoint.wrappedValue != point
     }
 
     private var applicableAssessment: WSSIAcceptedAssessment? {
@@ -543,7 +545,7 @@ struct TodayWinterImpactsScope: ViewModifier {
             },
             allowsAssessment: { dependencies.wssi?.allowsPresentation(of: $0) == true },
             historicalCutoffAt: { locationSession?.historicalContextCutoff(at: $0) },
-            assessmentRead: $assessmentRead, failedAssessmentPoint: failedAssessmentPoint,
+            assessmentRead: $assessmentRead, failedAssessmentPoint: $failedAssessmentPoint,
             canReadAssessment: dependencies.wssi != nil
         )
         content
