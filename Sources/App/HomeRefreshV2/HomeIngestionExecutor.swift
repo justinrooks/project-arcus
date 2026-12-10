@@ -443,7 +443,13 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
 
     func run(plan: HomeIngestionPlan, progress: HomeIngestionRunProgress = .none) async throws -> HomeSnapshot {
         if plan.lanes.isEmpty {
-            try await deliverRequestedFireAssessment(for: plan)
+            if plan.isForegroundFireObservationOnly && plan.independentlyOffersFireAcquisition {
+                try await HTTPExecutionMode.$current.withValue(.foreground) {
+                    try await deliverFireRollover(for: plan)
+                }
+            } else {
+                try await deliverRequestedFireAssessment(for: plan)
+            }
             return HomeSnapshot()
         }
         let executionMode = httpExecutionMode(for: plan)
@@ -912,6 +918,29 @@ actor HomeIngestionExecutor: HomeIngestionExecuting, HomeStormSetupManualExecuti
             await progress.publish(.init(runID: progress.runID, stage: .stormSetupFinished(context.refreshKey, decision)))
         }
         return decision
+    }
+
+    private func deliverFireRollover(for plan: HomeIngestionPlan) async throws {
+        guard let point = await environment.locationSession.fireObservation(
+            fallback: nil, allowsScheduledReuse: false, requiresAlwaysAuthorization: false
+        ) else { return }
+        // Another opportunity may already have accepted the successor while this work was queued.
+        if let assessment = try await assessFire(for: point) {
+            _ = try await deliverFireAssessment(assessment, for: plan, fallback: nil)
+            return
+        }
+        if let feed = environment.feedStateStore,
+           let deferred = (try? await feed.record(for: "spc.map.fire"))?.lastDeferredUntil,
+           deferred > .now { return }
+        try await checkFireAssessmentAdmission()
+        _ = await environment.spcSync.revalidateFireForRollover()
+        try await checkFireAssessmentAdmission()
+        guard let latest = await environment.locationSession.fireObservation(
+            fallback: nil, allowsScheduledReuse: false, requiresAlwaysAuthorization: false
+        ) else { return }
+
+        // Reassess only independently effective dated evidence from the canonical store.
+        _ = try await deliverFireAssessment(for: latest, plan: plan, fallback: nil)
     }
 
     private func deliverRequestedFireAssessment(for plan: HomeIngestionPlan) async throws {

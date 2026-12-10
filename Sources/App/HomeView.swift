@@ -55,6 +55,10 @@ struct HomeView: View {
     @State private var locationReliabilityRailLastEligibilityReason: LocationReliabilitySummaryRailEligibilityReason?
     @State private var showsLocationReliabilitySheet: Bool = false
     @State private var presentationExpiryTick: Date?
+    @State private var fireRolloverTask: Task<Void, Never>?
+    @State private var lastFireRolloverAttempt: HomeVisibleRevision.Fire.RolloverAttempt?
+    @State private var fireRolloverResult: HomeFireProjectionRecord?
+    @State private var fireRolloverOrigin: UUID?
     @State private var day1Evaluation: HomeVisibleRevision.Day1.Evaluation?
     private let fireReassessment: HomeVisibleRevision.Fire.ForegroundReassessment
     private var isUITestStaticMode: Bool {
@@ -87,12 +91,24 @@ struct HomeView: View {
             ? locationSession.historicalContextCutoff(at: now) : nil
         let isForeground = scenePhase == .active
         let expiredPoint = usesRiskFixtures ? nil : locationSession.expiredAssessmentPoint(at: now, foreground: isForeground)
+        let canOfferFireRollover = !usesRiskFixtures && isForeground && selectedTab == .today
+        let committedFire = fireProjections.count == 1 ? fireProjections.first?.record : nil
+        let rolloverReadback = fireRolloverResult.flatMap { $0.applies(to: point, source: fireSource, at: now) ? $0 : nil }
+        let exactFire = rolloverReadback ?? committedFire
+        let hasExactFire = exactFire?.applies(to: point, source: fireSource, at: now) == true
+        let rolloverRequest = HomeVisibleRevision.Fire.rolloverRequest(
+            source: fireSource, point: point, isVisible: canOfferFireRollover, at: now,
+            unfinishedOrigin: fireRolloverOrigin, hasExactFire: hasExactFire
+        )
         let fire = usesRiskFixtures ? .legacy : HomeVisibleRevision.Fire.current(
-            fireProjections.count == 1 ? fireProjections.first?.record : nil,
+            exactFire,
             point: point, source: fireSource, at: now,
             stationarySince: selectedTab == .today ? locationSession.stationaryEvidenceStart(for: point) : nil,
             historicalCutoff: historicalCutoff, completed: fireReassessment.completed,
-            isForegroundResolving: isForeground && point.map(fireReassessment.isResolving) == true
+            isForegroundResolving: isForeground && (
+                point.map(fireReassessment.isResolving) == true
+                    || (canOfferFireRollover && fireRolloverTask != nil)
+            )
         )
         let day1Source = !usesRiskFixtures && acceptedDay1Sources.count == 1 ? acceptedDay1Sources.first : nil
         let day1Request = point.flatMap { point in
@@ -168,6 +184,22 @@ struct HomeView: View {
             guard !Task.isCancelled else { return }
             day1Evaluation = .init(request: loadDay1, risk: risk)
         }
+        .onChange(of: rolloverRequest, initial: true) { _, request in
+            if let request { offerFireRollover(request) }
+        }
+        .onChange(of: refreshPipeline.foregroundRefreshGeneration) { _, _ in
+            if let rolloverRequest { offerFireRollover(rolloverRequest) }
+        }
+        .onChange(of: fireRolloverTask != nil) { _, isRunning in
+            if !isRunning, let rolloverRequest { offerFireRollover(rolloverRequest) }
+        }
+        .onChange(of: hasExactFire) { _, hasExact in
+            if hasExact { fireRolloverOrigin = nil }
+        }
+        .onChange(of: canOfferFireRollover) { _, canOffer in
+            if !canOffer { fireRolloverTask?.cancel() }
+        }
+        .onDisappear { fireRolloverTask?.cancel() }
         .task(id: presentationDeadline) {
             guard let presentationDeadline else { return }
             do {
@@ -178,6 +210,35 @@ struct HomeView: View {
         .onChange(of: refreshPipeline.manualRefreshAccessibilityEvent) { _, event in
             guard let event else { return }
             AccessibilityNotification.Announcement(event.message).post()
+        }
+    }
+
+    private func offerFireRollover(_ request: HomeVisibleRevision.Fire.RolloverRequest) {
+        let now = Date.now
+        guard fireRolloverTask == nil,
+              lastFireRolloverAttempt.map({
+                  $0.permits(request, at: now, cadence: HomeRefreshPipeline.foregroundRefreshCadence)
+              }) ?? true else { return }
+        lastFireRolloverAttempt = .init(request: request, startedAt: now)
+        fireRolloverResult = nil
+        let ingestion: HomeIngestionRequest = switch request {
+        case .acquire:
+            .init(trigger: .foregroundFireRollover)
+        case .assess(_, let point):
+            .init(trigger: .foregroundFireObservation, fireObservation: point)
+        }
+        if case .acquire(let revision) = request { fireRolloverOrigin = revision }
+        let coordinator = dependencies.homeIngestionCoordinator
+        let store = dependencies.homeProjectionStore
+        fireRolloverTask = Task { @MainActor in
+            defer { fireRolloverTask = nil }
+            do {
+                _ = try await coordinator.enqueueAndWait(ingestion)
+                guard !Task.isCancelled, let point = locationSession.acceptedCurrentPoint(at: .now),
+                      let projection = try await store.currentFireProjection(for: point),
+                      !Task.isCancelled else { return }
+                fireRolloverResult = projection
+            } catch { /* Normal readiness falls back when the attempt ends without proof. */ }
         }
     }
 

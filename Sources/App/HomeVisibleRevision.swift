@@ -78,6 +78,32 @@ struct HomeVisibleRevision: Sendable, Equatable {
             let projection: HomeFireProjectionRecord?
         }
 
+        @MainActor static func rolloverRequest(
+            source: SPCAcceptedFire?, point: LocationSnapshot?, isVisible: Bool, at now: Date,
+            unfinishedOrigin: UUID? = nil, hasExactFire: Bool = false
+        ) -> RolloverRequest? {
+            guard isVisible, let point, let source else { return nil }
+            if let expires = source.expires, expires <= now { return .acquire(source.id) }
+            // An interrupted opportunity can leave the successor accepted without a point commit.
+            guard let unfinishedOrigin, source.id != unfinishedOrigin, !hasExactFire,
+                  source.isEffective(at: now) else { return nil }
+            return .assess(source.id, point.withoutPlacemark)
+        }
+
+        enum RolloverRequest: Equatable {
+            case acquire(UUID)
+            case assess(UUID, LocationSnapshot)
+        }
+
+        struct RolloverAttempt {
+            let request: RolloverRequest
+            let startedAt: Date
+
+            func permits(_ candidate: RolloverRequest, at time: Date, cadence: TimeInterval) -> Bool {
+                candidate != request || time.timeIntervalSince(startedAt) >= cadence
+            }
+        }
+
         struct ForegroundReassessment {
             struct Offer {
                 let id = UUID()
