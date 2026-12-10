@@ -486,18 +486,29 @@ struct LocationProviderTests {
 
     private actor CoordinateGateGeocoder: LocationGeocoding {
         private var callCount = 0
-        private var firstContinuation: CheckedContinuation<String, Never>?
+        private var firstContinuation: CheckedContinuation<String, any Error>?
+        private var initialName: String?
+        private let laterName: String
+
+        init(initialName: String? = nil, laterName: String = "B City") {
+            self.initialName = initialName
+            self.laterName = laterName
+        }
 
         func reverseGeocode(_ coord: CLLocationCoordinate2D) async throws -> String {
+            if let initialName {
+                self.initialName = nil
+                return initialName
+            }
             callCount += 1
             firstCallContinuation?.resume()
             firstCallContinuation = nil
             if callCount == 1 {
-                return await withCheckedContinuation { continuation in
+                return try await withCheckedThrowingContinuation { continuation in
                     firstContinuation = continuation
                 }
             }
-            return "B City"
+            return laterName
         }
 
         func waitForFirstCall() async {
@@ -509,8 +520,9 @@ struct LocationProviderTests {
 
         private var firstCallContinuation: CheckedContinuation<Void, Never>?
 
-        func releaseFirst(with name: String = "B City") {
-            firstContinuation?.resume(returning: name)
+        func releaseFirst(with name: String? = "B City") {
+            if let name { firstContinuation?.resume(returning: name) }
+            else { firstContinuation?.resume(throwing: GeocodeError.noResults) }
             firstContinuation = nil
         }
 
@@ -4295,8 +4307,8 @@ struct LocationProviderTests {
         #expect(await geocoder.callCount() == 0)
     }
 
-    @Test("Same-cell placemark remains explicitly historical until geocoding finishes", arguments: ["A City", "B City", ""])
-    @MainActor func sameCellPlacemarkHandoff(replacement: String) async throws {
+    @Test("Nearby place-name handoff settles on matching geocode completion", arguments: ["A City", "B City", "", nil as String?])
+    @MainActor func sameCellPlacemarkHandoff(replacement: String?) async throws {
         let coordA = CLLocationCoordinate2D(latitude: 39.51, longitude: -104.9999)
         let coordB = CLLocationCoordinate2D(latitude: 39.51, longitude: -105.0001)
         let hasher = SwiftyH3Hasher()
@@ -4311,13 +4323,14 @@ struct LocationProviderTests {
             placemarkSummary: "A City",
             h3Cell: cell
         )
-        let geocoder = CoordinateGateGeocoder()
+        let geocoder = CoordinateGateGeocoder(initialName: "A City")
         let provider = LocationProvider(
             geocoder: geocoder,
             hasher: hasher,
             snapshotCache: MockSnapshotCache(storedSnapshot: cached)
         )
 
+        await provider.updatePlacemarkIfNeeded(for: cached)
         await provider.send(update: makeUpdate(
             lat: coordB.latitude,
             lon: coordB.longitude,
@@ -4338,20 +4351,121 @@ struct LocationProviderTests {
         #expect(accepted.coordinates.latitude == coordB.latitude)
         #expect(accepted.coordinates.longitude == coordB.longitude)
         #expect(accepted.placemarkSummary == nil)
-        func displayedName(_ observation: LocationSnapshot?, cutoff: Date?, at time: Date) -> String? {
+        func presentation(_ observation: LocationSnapshot?, cutoff: Date?, at time: Date)
+            -> HomeView.HomePresentationSnapshot {
             HomeView.presentationSnapshot(
                 now: time, visibleRevision: nil, startupProjection: nil, currentContext: nil,
                 pipeline: HomeRefreshPipeline(), isUITestStaticMode: false, acceptedLocation: observation,
                 historicalCutoff: cutoff
-            ).locationDisplayName
+            )
         }
-        #expect(displayedName(accepted, cutoff: accepted.reassessmentCellSince, at: .now) == "Last resolved · A City")
-        #expect(displayedName(accepted, cutoff: nil, at: .now) == "Current location")
-        #expect(displayedName(accepted, cutoff: timestamp, at: timestamp + LocationSession.foregroundMaximumAcceptedLocationAge)
-                == "Current location")
+        let refreshing = presentation(accepted, cutoff: accepted.reassessmentCellSince, at: .now)
+        #expect(refreshing.locationDisplayName == "A City")
+        #expect(refreshing.isLocationNameUpdating)
+        #expect(refreshing.locationSnapshot?.placemarkSummary == nil)
+
+        let invalidated = presentation(accepted, cutoff: nil, at: .now)
+        #expect(invalidated.locationDisplayName == "Current location")
+        #expect(!invalidated.isLocationNameUpdating)
+
+        let expired = presentation(
+            accepted, cutoff: timestamp, at: timestamp + LocationSession.foregroundMaximumAcceptedLocationAge
+        )
+        #expect(expired.locationDisplayName == "Current location")
+        #expect(!expired.isLocationNameUpdating)
+
         let resolved = try #require(await provider.snapshot())
-        #expect(displayedName(resolved, cutoff: timestamp, at: .now) == (replacement.isEmpty ? "Current location" : replacement))
+        let settled = presentation(resolved, cutoff: timestamp, at: .now)
+        #expect(settled.locationDisplayName == (replacement?.isEmpty == false ? replacement : "Current location"))
+        #expect(!settled.isLocationNameUpdating)
         #expect(await geocoder.callCountValue() == 1)
+    }
+
+    @Test("Cumulative same-cell movement retires place history relative to the named point")
+    func placeHistoryUsesOriginalNamedPoint() async throws {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let named = LocationSnapshot(
+            coordinates: .init(latitude: 39.51, longitude: -105),
+            timestamp: now - 3, accuracy: 25, placemarkSummary: "A City", h3Cell: sampleH3Cell
+        )
+        let geocoder = CoordinateGateGeocoder(initialName: "A City", laterName: "")
+        let provider = LocationProvider(
+            geocoder: geocoder, hasher: MockHasher(mode: .success(sampleH3Cell)),
+            snapshotCache: MockSnapshotCache(storedSnapshot: named), nowProvider: { now }
+        )
+        func accept(latitude: Double, at time: Date) async {
+            let result = await provider.send(update: makeUpdate(
+                lat: latitude, lon: -105, timestamp: time, accuracy: 25, forceAcceptance: true
+            ))
+            #expect(result == .accepted)
+        }
+
+        await provider.updatePlacemarkIfNeeded(for: named)
+        // Each step is about 111 m. The second is about 222 m from the named fix.
+        await accept(latitude: 39.511, at: now - 2)
+        await geocoder.waitForFirstCall()
+        let nearby = await provider.snapshot()
+        #expect(nearby?.previousPlacemarkWhileResolving?.observedAt == named.timestamp)
+        func acceptedEvent(latitude: Double, at time: Date) async -> LocationSnapshot? {
+            let updates = await provider.updates()
+            await accept(latitude: latitude, at: time)
+            return await updates.first { $0.timestamp == time }
+        }
+
+        // Read the first publication before geocoding can erase any invalid history.
+        let outside = await acceptedEvent(latitude: 39.512, at: now - 1)
+        #expect(outside?.placemarkSummary == nil)
+        #expect(outside?.previousPlacemarkWhileResolving == nil)
+        let returned = await acceptedEvent(latitude: 39.511, at: now)
+        await geocoder.releaseFirst(with: "Old City")
+        #expect(returned?.timestamp == now)
+        #expect(returned?.placemarkSummary == nil)
+        #expect(returned?.previousPlacemarkWhileResolving == nil)
+    }
+
+    @Test("Exact-coordinate reuse cannot restamp nearby historical name provenance",
+          arguments: [false, true], [299.0, 301.0])
+    @MainActor func exactPointReuseDoesNotRenewNameHistory(provesCachedName: Bool, sourceAge: TimeInterval) async throws {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let named = LocationSnapshot(
+            coordinates: .init(latitude: 39.51, longitude: -105), timestamp: now - sourceAge,
+            accuracy: 25, placemarkSummary: "A City", h3Cell: sampleH3Cell
+        )
+        let geocoder = CoordinateGateGeocoder(initialName: provesCachedName ? "A City" : nil)
+        let provider = LocationProvider(
+            geocoder: geocoder, hasher: MockHasher(mode: .success(sampleH3Cell)),
+            snapshotCache: MockSnapshotCache(storedSnapshot: named), nowProvider: { now }
+        )
+        if provesCachedName { await provider.updatePlacemarkIfNeeded(for: named) }
+        await provider.send(update: makeUpdate(
+            lat: 39.51, lon: -105, timestamp: now - 1, accuracy: 25, forceAcceptance: true
+        ))
+        #expect(await provider.snapshot()?.placemarkSummary == "A City")
+        await provider.send(update: makeUpdate(
+            lat: 39.5101, lon: -105, timestamp: now, accuracy: 25, forceAcceptance: true
+        ))
+        await geocoder.waitForFirstCall()
+        let pending = await provider.snapshot()
+        await geocoder.releaseFirst()
+        #expect(pending?.previousPlacemarkWhileResolving?.observedAt == (provesCachedName ? named.timestamp : nil))
+        func presentation(now: Date, cutoff: Date) -> HomeView.HomePresentationSnapshot {
+            HomeView.presentationSnapshot(
+                now: now, visibleRevision: nil, startupProjection: nil, currentContext: nil,
+                pipeline: HomeRefreshPipeline(), isUITestStaticMode: false, acceptedLocation: pending,
+                historicalCutoff: cutoff
+            )
+        }
+        let eligible = provesCachedName && sourceAge < LocationSession.foregroundMaximumAcceptedLocationAge
+        let pendingName = presentation(now: now, cutoff: named.timestamp)
+        #expect(pendingName.locationDisplayName == (eligible ? "A City" : "Current location"))
+        #expect(pendingName.isLocationNameUpdating == eligible)
+        let expiration = named.timestamp + LocationSession.foregroundMaximumAcceptedLocationAge
+        let expired = presentation(now: max(now, expiration), cutoff: named.timestamp)
+        #expect(expired.locationDisplayName == "Current location")
+        #expect(!expired.isLocationNameUpdating)
+        let invalidated = presentation(now: now, cutoff: now - 1)
+        #expect(invalidated.locationDisplayName == "Current location")
+        #expect(!invalidated.isLocationNameUpdating)
     }
 
     @Test("updatePlacemarkIfNeeded updates snapshot when summary changes")

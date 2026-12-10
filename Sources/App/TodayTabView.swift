@@ -11,6 +11,7 @@ struct TodayTabView: View {
 
     let snap: LocationSnapshot?
     var locationDisplayName: String? = nil
+    var isLocationNameUpdating = false
     let stormSetup: StormSetupDTO?
     let stormSetupProfileAnalysisResponse: AnvilAnalyzeProfileResponse?
     let stormSetupPreferences: StormSetupPreferences
@@ -100,6 +101,7 @@ struct TodayTabView: View {
                     SummaryView(
                         snap: snap,
                         locationDisplayName: locationDisplayName,
+                        isLocationNameUpdating: isLocationNameUpdating,
                         stormSetup: stormSetup,
                         stormSetupProfileAnalysisResponse: stormSetupProfileAnalysisResponse,
                         stormSetupPreferences: stormSetupPreferences,

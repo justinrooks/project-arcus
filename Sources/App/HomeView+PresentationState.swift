@@ -10,6 +10,7 @@ extension HomeView {
         let projection: HomeProjectionRecord?
         let locationSnapshot: LocationSnapshot?
         let locationDisplayName: String?
+        let isLocationNameUpdating: Bool
         let stormRisk: StormRiskLevel?
         let severeRisk: SevereWeatherThreat?
         let day1: SummaryResolutionState.Day1Readiness
@@ -99,6 +100,7 @@ extension HomeView {
                 if let matchingName { displaySnapshot?.placemarkSummary = matchingName }
             }
             self.locationSnapshot = displaySnapshot ?? (isUITestStaticMode ? pipelineSnap : nil)
+            var retainsPendingName = false
             if acceptedLocation != nil {
                 let name = displaySnapshot?.placemarkSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let name, !name.isEmpty {
@@ -107,7 +109,8 @@ extension HomeView {
                           let historicalCutoff, previous.observedAt >= historicalCutoff,
                           now < previous.observedAt + LocationSession.foregroundMaximumAcceptedLocationAge,
                           !previous.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    locationDisplayName = String(localized: "Last resolved · \(previous.name)")
+                    locationDisplayName = previous.name
+                    retainsPendingName = true
                 } else {
                     locationDisplayName = "Current location"
                 }
@@ -124,6 +127,7 @@ extension HomeView {
             } else {
                 locationDisplayName = acceptedName
             }
+            isLocationNameUpdating = retainsPendingName
             switch day1 {
             case .regional:
                 self.day1 = .untracked

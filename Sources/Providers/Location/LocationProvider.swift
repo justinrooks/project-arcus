@@ -65,6 +65,15 @@ struct LocationSnapshot: Sendable, Equatable {
     struct ResolvedPlacemark: Sendable, Equatable {
         let name: String
         let observedAt: Date
+        let latitude: Double
+        let longitude: Double
+
+        var coordinates: CLLocationCoordinate2D {
+            .init(latitude: latitude, longitude: longitude)
+        }
+
+        // 0.1 statute mile, for interim Today presentation only.
+        static let presentationRadiusMeters = 160.9344
     }
 
     let coordinates: CLLocationCoordinate2D
@@ -79,11 +88,14 @@ struct LocationSnapshot: Sendable, Equatable {
     /// Process-local bounds for display history. Cell continuity never establishes point applicability.
     fileprivate(set) var reassessmentCellSince: Date? = nil
     fileprivate(set) var previousPlacemarkWhileResolving: ResolvedPlacemark? = nil
+    /// Only a matching process-local resolution can establish the source capture for historical display.
+    fileprivate var placemarkSourceCapture: Date? = nil
 
     var withoutPlacemark: Self {
         var observation = self
         observation.placemarkSummary = nil
         observation.previousPlacemarkWhileResolving = nil
+        observation.placemarkSourceCapture = nil
         return observation
     }
 
@@ -273,10 +285,20 @@ actor LocationProvider {
             snap.stationarySince = stationarySince ?? snap.timestamp
             if let previous, previous.h3Cell == resolvedH3Cell {
                 snap.reassessmentCellSince = previous.reassessmentCellSince ?? previous.timestamp
-                if snap.placemarkSummary == nil {
-                    snap.previousPlacemarkWhileResolving = previous.placemarkSummary.map {
-                        .init(name: $0, observedAt: previous.timestamp)
-                    } ?? previous.previousPlacemarkWhileResolving
+                if snap.placemarkSummary != nil {
+                    snap.placemarkSourceCapture = previous.placemarkSourceCapture
+                } else {
+                    let history: LocationSnapshot.ResolvedPlacemark?
+                    if let name = previous.placemarkSummary, let sourceCapture = previous.placemarkSourceCapture {
+                        history = .init(name: name, observedAt: sourceCapture,
+                                        latitude: previous.coordinates.latitude, longitude: previous.coordinates.longitude)
+                    } else {
+                        history = previous.previousPlacemarkWhileResolving
+                    }
+                    if let history, haversine(history.coordinates, snap.coordinates)
+                        < LocationSnapshot.ResolvedPlacemark.presentationRadiusMeters {
+                        snap.previousPlacemarkWhileResolving = history
+                    }
                 }
             } else {
                 snap.reassessmentCellSince = snap.timestamp
@@ -351,12 +373,12 @@ actor LocationProvider {
         }
         // An empty response is not useful enrichment and must not erase a known display name.
         guard !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if current.placemarkSummary != summary {
-            current.placemarkSummary = summary
-            current.previousPlacemarkWhileResolving = nil
-            observationAuthority.accept(current)
-            persistAndYieldSnapshot(current, reason: "placemark-enriched")
-        }
+        let changed = current.placemarkSummary != summary
+        current.placemarkSummary = summary
+        current.placemarkSourceCapture = observation.timestamp
+        current.previousPlacemarkWhileResolving = nil
+        observationAuthority.accept(current)
+        if changed { persistAndYieldSnapshot(current, reason: "placemark-enriched") }
     }
 
     private func retirePreviousPlacemark(for observation: LocationSnapshot) {
@@ -397,6 +419,7 @@ actor LocationProvider {
 
         var restored = snapshot
         restored.stationarySince = nil
+        restored.placemarkSourceCapture = nil
         return restored
     }
     

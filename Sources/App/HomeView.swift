@@ -428,6 +428,7 @@ struct HomeView: View {
         return TodayTabView(
             snap: presentation.locationSnapshot,
             locationDisplayName: presentation.locationDisplayName,
+            isLocationNameUpdating: presentation.isLocationNameUpdating,
             stormSetup: presentation.stormSetup,
             stormSetupProfileAnalysisResponse: stormSetupProfileAnalysisResponse,
             stormSetupPreferences: stormSetupPreferences,

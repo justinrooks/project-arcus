@@ -131,6 +131,7 @@ struct SummaryView: View {
 
     let snap: LocationSnapshot?
     let locationDisplayName: String?
+    let isLocationNameUpdating: Bool
     let stormSetup: StormSetupDTO?
     let stormSetupProfileAnalysisResponse: AnvilAnalyzeProfileResponse?
     let stormSetupPreferences: StormSetupPreferences
@@ -171,6 +172,7 @@ struct SummaryView: View {
     init(
         snap: LocationSnapshot? = nil,
         locationDisplayName: String? = nil,
+        isLocationNameUpdating: Bool = false,
         stormSetup: StormSetupDTO? = nil,
         stormSetupProfileAnalysisResponse: AnvilAnalyzeProfileResponse? = nil,
         stormSetupPreferences: StormSetupPreferences = StormSetupPreferences(),
@@ -204,6 +206,7 @@ struct SummaryView: View {
     ) {
         self.snap = snap
         self.locationDisplayName = locationDisplayName
+        self.isLocationNameUpdating = isLocationNameUpdating
         self.stormSetup = stormSetup
         self.stormSetupProfileAnalysisResponse = stormSetupProfileAnalysisResponse
         self.stormSetupPreferences = stormSetupPreferences
@@ -418,6 +421,7 @@ struct SummaryView: View {
                 statusText: statusText,
                 weather: weather,
                 isWeatherActive: resolutionState.showsActivity(.conditions),
+                isLocationNameUpdating: isLocationNameUpdating,
                 todayContentState: todayContentState,
                 showsOfflineToken: showsOfflineToken,
                 isLocationUnavailable: isLocationUnavailable,
