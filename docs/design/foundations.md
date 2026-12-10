@@ -988,7 +988,7 @@ Preserve recognizable context and applicable accepted information while new evid
 
 Allow independently resolved weather information to advance according to its meaning, urgency, and validity. Do not unnecessarily synchronize unrelated domains or translate internal processing progress into visible content changes.
 
-Unchanged meaning remains settled. Meaningful changes flow purposefully into the next resolved state.
+Unchanged meaning remains settled. Meaningful changes flow purposefully into the next resolved state. Extend cache-forward behavior through presentation: stable layout and applicable accepted content are the default, and routine activity is independent of visible meaning. Prefer in-place value replacement, then coherent semantic replacement within recognizable structure. Structural change is rare and justified by meaningful resolved information or a real change in validity, applicability, or eligibility.
 
 Never sacrifice truthful presentation, geographic applicability, source validity, accessibility, or immediate authoritative warning delivery for visual continuity.
 
