@@ -1273,6 +1273,8 @@ Keep Today anchored during refresh. Breathe is the sole routine background activ
 
 Keep applicable Fire evidence visible during a stationary reassessment. Movement, source replacement, expiry, and authorization changes can retire that evidence. Follow the [Fire point-assessment contract](../architecture/ingestion-and-state.md#fire-point-assessment-pilot) for when the prior assessment remains applicable.
 
+After the assessment point expires, admitted foreground location preparation and pending exact-point risk assessments use the same Local Assessment hero. Supporting rows settle independently, and applicable alerts and elevated risk still take precedence. An enabled Winter Impacts read for the new eligible point can keep the synthesized quiet hero pending until the read settles, but routine refresh of an applicable forecast does not. The rail still requires its own resolved impact evidence. No rail during a pending read, or after an unavailable read, does not mean No Impact. A held or superseded read is not a settlement.
+
 ---
 
 # 21. Accessibility and Responsive Behavior

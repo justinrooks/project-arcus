@@ -24,6 +24,7 @@ enum LocationStartupState: Equatable {
 @Observable
 final class LocationSession: Sendable {
     nonisolated static let foregroundMaximumAcceptedLocationAge: TimeInterval = 5 * 60
+    enum ExpiredPoint: Equatable { case restoring, unavailable }
 
     private var isUITestStaticHome: Bool {
         ProcessInfo.processInfo.environment["UI_TESTS_STATIC_HOME"] == "1"
@@ -50,6 +51,7 @@ final class LocationSession: Sendable {
     private var contextRefreshTask: Task<Void, Never>?
     @ObservationIgnored
     private var locationResolutionGeneration: UInt64 = 0
+    private var foregroundPointPreparation: UInt64?
     @ObservationIgnored
     private var observationNotBefore: Date? {
         didSet {
@@ -167,6 +169,14 @@ final class LocationSession: Sendable {
         return acceptedPoint(currentSnapshot, at: time)
     }
 
+    /// Presentation can distinguish an admitted replacement of expired evidence from a missing fix.
+    func expiredAssessmentPoint(at time: Date, foreground: Bool) -> ExpiredPoint? {
+        guard acceptedLocationForPresentation != nil, let acceptedPointExpiresAt,
+              time >= acceptedPointExpiresAt else { return nil }
+        return foreground && foregroundPointPreparation != nil && startupState == .acquiringLocation
+            ? .restoring : .unavailable
+    }
+
     func stationaryEvidenceStart(for point: LocationSnapshot?) -> Date? {
         guard let start = point?.stationarySince else { return nil }
         return max(start, stationaryEvidenceNotBefore ?? .distantPast)
@@ -263,6 +273,12 @@ final class LocationSession: Sendable {
         startupState = showsAuthorizationPrompt && authorizationStatus == .notDetermined
             ? .requestingAuthorization
             : .acquiringLocation
+        if BackgroundRefreshExecutionContext.current == nil {
+            foregroundPointPreparation = generation
+        }
+        defer {
+            if foregroundPointPreparation == generation { foregroundPointPreparation = nil }
+        }
 
         do {
             let context = try await locationContextResolver.prepareCurrentContext(
@@ -667,6 +683,7 @@ final class LocationSession: Sendable {
 
     private func beginLocationResolutionAttempt() -> UInt64 {
         locationResolutionGeneration &+= 1
+        foregroundPointPreparation = nil
         contextRefreshTask?.cancel()
         contextRefreshTask = nil
         resolvingSnapshot = nil

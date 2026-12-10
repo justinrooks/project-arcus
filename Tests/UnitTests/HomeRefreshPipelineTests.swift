@@ -2,6 +2,7 @@ import CoreLocation
 import Foundation
 import OSLog
 import SwiftData
+import SwiftUI
 import Testing
 import ArcusCore
 @testable import SkyAware
@@ -192,6 +193,197 @@ struct HomeRefreshPipelineTests {
         #expect(try await wssi.assessment(at: time) == nil)
     }
 
+    enum OvernightRestoration: String, CaseIterable {
+        case fireFirst, day1First, acquisitionFailed
+    }
+
+    @Test("Today restores an expired assessment through independent foreground results",
+          arguments: OvernightRestoration.allCases)
+    func overnightAwarenessHandoff(order: OvernightRestoration) async throws {
+        typealias Day1 = HomeVisibleRevision.Day1
+        let clock = PresenceScenario()
+        let morning = clock.now
+        let old = makeContext(timestamp: (morning - 8 * 3_600).timeIntervalSince1970)
+        let fresh = makeContext(timestamp: morning.timeIntervalSince1970)
+        let succeeds = order != .acquisitionFailed
+        let acquisition = SyncGate()
+        var providerObservation = old.snapshot
+        let session = LocationSession(
+            locationClient: LocationClient(snapshot: { await MainActor.run { providerObservation } },
+                                           updates: { AsyncStream { $0.finish() } }),
+            locationManager: LocationManager(manager: PresenceAuthorization(), onUpdate: { _ in .accepted },
+                                             foregroundUpdates: { _ in }),
+            locationContextResolver: PresenceContextResolver(context: fresh, offline: !succeeds, preparation: acquisition),
+            locationUploadCoordinator: NoOpLocationUploadCoordinator(), presenceNow: { clock.now }
+        )
+        session.currentSnapshot = old.snapshot
+        session.currentContext = old
+        session.startupState = .ready
+        let day1Revision = UUID()
+        let source = SpcMapSourceIdentity.forecast(
+            issued: old.snapshot.timestamp, valid: old.snapshot.timestamp, expires: morning + 3_600
+        )
+        func day1(_ point: LocationSnapshot) -> Day1.Evaluation {
+            .init(
+                request: .init(observation: point.withoutPlacemark, revision: day1Revision),
+                risk: .init(revision: day1Revision, source: source, acceptedAt: old.snapshot.timestamp,
+                            storm: .allClear, severe: .allClear,
+                            latitude: point.coordinates.latitude, longitude: point.coordinates.longitude)
+            )
+        }
+        let fireSource = SPCAcceptedFire(
+            issued: old.snapshot.timestamp, valid: old.snapshot.timestamp, expires: morning + 3_600,
+            acceptedAt: old.snapshot.timestamp, transportSource: "fixture",
+            payloadDigest: Data(), geometryRowIDs: [UUID()], previous: nil
+        )
+        func fire(_ point: LocationSnapshot, _ risk: FireRiskLevel) -> HomeFireProjectionRecord {
+            .init(observation: point, revision: fireSource.id, risk: risk, acceptingProcess: nil)
+        }
+        let oldWinterPoint = try #require(WSSIAcceptedAssessment.Location(old.snapshot))
+        func winter(_ point: WSSIAcceptedAssessment.Location) -> WSSIAcceptedAssessment {
+            let revision = WSSIAcceptedRevision(
+                revision: UUID(), issuedAt: old.snapshot.timestamp, validFrom: old.snapshot.timestamp,
+                validTo: morning + 3_600, gisFileDate: nil, gisIngestDate: nil,
+                retrievedAt: old.snapshot.timestamp, geometryPath: "/geometry"
+            )
+            return .init(location: point, periods: [.init(assessment: .init(
+                product: .overallImpact, day: 1, point: point.point, revision: revision,
+                validity: .valid, sourceStatus: .available, pollHealth: .successful, impact: .match(.minor)
+            ), coverage: .unknown)], refreshStatus: .notAttempted)
+        }
+        var day1Evaluation = day1(old.snapshot)
+        var fireRecord = fire(old.snapshot, .clear)
+        var fireReassessment = HomeVisibleRevision.Fire.ForegroundReassessment()
+        var acceptedWinter: WSSIAcceptedAssessment? = winter(oldWinterPoint)
+        var winterRead: TodayWinterImpactsInputs.AssessmentRead?
+        let winterInputs = TodayWinterImpactsInputs(
+            accepted: .init(get: { acceptedWinter }, set: { acceptedWinter = $0 }),
+            refreshActive: .constant(true), locationAt: {
+                session.acceptedCurrentPoint(at: $0).flatMap(WSSIAcceptedAssessment.Location.init)
+            }, locationExpiry: { session.acceptedPointExpiresAt }, isEnabled: { true },
+            assessmentRead: .init(get: { winterRead }, set: { winterRead = $0 })
+        )
+        let pipeline = HomeRefreshPipeline()
+        let store = HomeProjectionStore(modelContainer: try TestStore.container(for: [HomeProjection.self]))
+        let cached = try await store.commitCore(.init(weather: .some(sampleWeather())), for: old, loadedAt: old.snapshot.timestamp)
+        var visible = HomeVisibleRevision(core: cached.record, alerts: nil, enrichment: nil)
+        var foreground = true
+        func panel() -> PrimaryAwarenessPanel {
+            let now = clock.now
+            let point = session.acceptedCurrentPoint(at: now)
+            let presentation = HomeView.presentationSnapshot(
+                now: now, visibleRevision: visible, startupProjection: nil, currentContext: session.currentContext,
+                pipeline: pipeline, isUITestStaticMode: false, acceptedLocation: session.acceptedLocationForPresentation,
+                fire: .current(fireRecord, point: point, source: fireSource, at: now,
+                               completed: fireReassessment.completed,
+                               isForegroundResolving: foreground && point.map(fireReassessment.isResolving) == true),
+                day1: .select(request: point.map { .init(observation: $0.withoutPlacemark, revision: day1Revision) },
+                              evaluation: day1Evaluation, canAssess: true, foreground: foreground),
+                expiredPoint: session.expiredAssessmentPoint(at: now, foreground: foreground)
+            )
+            let projection = winterInputs.projection(at: now)
+            return .init(
+                stormRisk: presentation.stormRisk, severeRisk: presentation.severeRisk, fireRisk: presentation.fireRisk,
+                alerts: presentation.alerts, todayContentState: .cachedRefreshing,
+                resolutionState: .init(localFireAssessment: presentation.localFireAssessment, day1: presentation.day1),
+                showsOfflineToken: false, onOpenMapLayer: { _ in }, onOpenAlerts: {},
+                winter: .init(projection: projection, refreshActive: true, time: now, timeZone: nil,
+                              openDetail: { _ in }, isAssessmentPending: winterInputs.isAssessmentPending(projection, at: now))
+            )
+        }
+        func record(_ step: String) {
+            let renderer = ImageRenderer(content: panel().frame(width: 360).padding().environment(\.colorScheme, .light))
+            renderer.scale = 2
+            if let png = renderer.uiImage?.pngData() {
+                Attachment.record(png, named: "overnight-\(order.rawValue)-\(step).png")
+            } else {
+                Issue.record("Could not render \(step)")
+            }
+        }
+
+        clock.now = old.snapshot.timestamp
+        #expect(panel().primaryState == .quietWithWinterForecast, "Routine activity does not displace applicable meaning")
+        clock.now = morning
+        session.handleScenePhaseChange(.active)
+        defer { session.handleScenePhaseChange(.inactive) }
+        #expect(session.acceptedCurrentPoint(at: clock.now) == nil)
+        #expect(panel().primaryState == .unavailable, "Expiry alone does not admit work")
+
+        let prepare = Task {
+            await session.prepareCurrentLocationContext(requiresFreshLocation: true, showsAuthorizationPrompt: false)
+        }
+        await acquisition.waitUntilSuspended()
+        #expect(session.acceptedCurrentPoint(at: clock.now) == nil)
+        #expect(panel().primaryState.title == "Local Assessment")
+        #expect(panel().stormCardValue == "Getting risk…" && panel().fireValue == "Getting risk…")
+        record("awaiting-fix")
+        session.handleScenePhaseChange(.inactive)
+        foreground = false
+        #expect(panel().primaryState == .unavailable)
+        session.handleScenePhaseChange(.active)
+        foreground = true
+        #expect(panel().primaryState.title == "Local Assessment", "Returning can join the still-admitted preparation")
+
+        if succeeds { providerObservation = fresh.snapshot }
+        await acquisition.release()
+        let context = await prepare.value
+        #expect((context != nil) == succeeds)
+        if !succeeds {
+            #expect(session.acceptedCurrentPoint(at: clock.now) == nil)
+            #expect(panel().primaryState == .unavailable)
+            record("unavailable")
+            return
+        }
+
+        let newPoint = try #require(session.acceptedCurrentPoint(at: morning))
+        let winterPoint = try #require(WSSIAcceptedAssessment.Location(newPoint))
+        let pendingFireOffer = fireReassessment.begin(newPoint)
+        let offer = try #require(pendingFireOffer)
+        #expect(panel().primaryState.title == "Local Assessment")
+        #expect(panel().winter?.projection.railDay(winterOwnsHero: false) == nil)
+
+        let winterGate = SyncGate()
+        let read = Task {
+            await winterInputs.whileAssessing(winterPoint) {
+                await winterGate.suspend()
+                return winter(winterPoint)
+            }
+        }
+        await winterGate.waitUntilSuspended()
+
+        if order == .fireFirst {
+            fireRecord = fire(newPoint, .critical)
+            fireReassessment.finish(offer, projection: fireRecord)
+            #expect(panel().primaryState == .fire(.critical))
+            fireRecord = fire(newPoint, .clear)
+            #expect(panel().fireValue == "None")
+        } else {
+            day1Evaluation = day1(newPoint)
+            #expect(panel().stormCardValue == StormRiskLevel.allClear.message)
+        }
+        #expect(panel().primaryState.title == "Local Assessment")
+        visible.presentedAlerts = [Self.fireOverlapWarning(at: clock.now)]
+        #expect(panel().primaryState.source == .alert)
+        record("urgent")
+        visible.presentedAlerts = []
+
+        if order == .fireFirst {
+            day1Evaluation = day1(newPoint)
+            #expect(panel().primaryState.title == "Local Assessment", "A missing winter rail is not a settled assessment")
+            record("awaiting-winter")
+        }
+        await winterGate.release()
+        acceptedWinter = await read.value
+        if order == .day1First {
+            #expect(panel().winter?.projection.railDay(winterOwnsHero: false) != nil)
+            #expect(panel().primaryState.title == "Local Assessment", "Fire is still pending")
+            fireRecord = fire(newPoint, .clear)
+            fireReassessment.finish(offer, projection: fireRecord)
+        }
+        #expect(panel().primaryState == .quietWithWinterForecast)
+        record("restored")
+    }
+
     private final class PresenceScenario {
         var now = Date()
     }
@@ -227,10 +419,12 @@ struct HomeRefreshPipelineTests {
     private struct PresenceContextResolver: LocationContextResolving {
         let context: LocationContext
         var offline = false
+        var preparation: SyncGate? = nil
 
         func prepareCurrentContext(requiresFreshLocation: Bool, showsAuthorizationPrompt: Bool,
                                    authorizationTimeout: Double, locationTimeout: Double,
                                    maximumAcceptedLocationAge: TimeInterval, placemarkTimeout: Double, minimumObservationTimestamp: Date?) async throws -> LocationContext {
+            await preparation?.suspend()
             if offline { throw URLError(.notConnectedToInternet) }
             return context
         }
@@ -1145,7 +1339,9 @@ struct HomeRefreshPipelineTests {
             )
         }
 
-        let mappedSectionsResolving = await waitUntil(timeout: .seconds(5)) {
+        // The slow-products lane maps the Fire row before the distinct Fire progress event arrives.
+        let allProgressObserved = await waitUntil(timeout: .seconds(5)) {
+            pipeline.resolutionState.isFireProductResolving &&
             pipeline.resolutionState.isResolving(.conditions) &&
             pipeline.resolutionState.isResolving(.atmosphere) &&
             pipeline.resolutionState.isResolving(.stormRisk) &&
@@ -1153,7 +1349,7 @@ struct HomeRefreshPipelineTests {
             pipeline.resolutionState.isResolving(.fireRisk) &&
             pipeline.resolutionState.isResolving(.outlook)
         }
-        #expect(mappedSectionsResolving)
+        #expect(allProgressObserved)
         #expect(pipeline.resolutionState.isFireProductResolving)
         #expect(pipeline.resolutionState.isResolving(.alerts) == false)
         #expect(pipeline.resolutionState.activeSections == [.conditions, .stormRisk])

@@ -22,17 +22,22 @@ struct WinterImpactsPresentationTests {
         var accepted: WSSIAcceptedAssessment?
         var read: TodayWinterImpactsInputs.AssessmentRead?
         var enabled = true
-        let inputs = TodayWinterImpactsInputs(
-            accepted: .init(get: { accepted }, set: { accepted = $0 }),
-            refreshActive: .constant(false), locationAt: { _ in current },
-            locationExpiry: { nil }, isEnabled: { enabled },
-            assessmentRead: .init(get: { read }, set: { read = $0 })
-        )
+        var failedPoint: WSSIAcceptedAssessment.Location?
+        var inputs: TodayWinterImpactsInputs {
+            .init(
+                accepted: .init(get: { accepted }, set: { accepted = $0 }),
+                refreshActive: .constant(false), locationAt: { _ in current },
+                locationExpiry: { nil }, isEnabled: { enabled },
+                assessmentRead: .init(get: { read }, set: { read = $0 }), failedAssessmentPoint: failedPoint
+            )
+        }
         let now = start + 1
         func title() -> String {
             String(localized: inputs.emptyOutlookTitle(inputs.projection(at: now), at: now))
         }
+        func isPending() -> Bool { inputs.isAssessmentPending(inputs.projection(at: now), at: now) }
         #expect(title() == "Forecast unavailable")
+        #expect(isPending())
         let firstGate = SyncGate()
         let first = Task {
             await inputs.whileAssessing(point) {
@@ -46,6 +51,7 @@ struct WinterImpactsPresentationTests {
         #expect(inputs.projection(at: now).heroDay == nil)
         current = nil
         #expect(title() == "Unavailable for this location")
+        #expect(!isPending())
         current = moved
         #expect(title() == "Forecast unavailable")
 
@@ -62,14 +68,21 @@ struct WinterImpactsPresentationTests {
         #expect(title() == "Assessing winter impacts…")
         enabled = false
         #expect(title() == "Winter Impacts is off")
+        #expect(!isPending())
         enabled = true
         await nextGate.release()
         accepted = await replacement.value
         #expect(inputs.projection(at: now).railDay(winterOwnsHero: false) != nil)
         #expect(title() != "Assessing winter impacts…")
+        #expect(!isPending())
         accepted = nil
         _ = await inputs.whileAssessing(moved) { nil }
         #expect(title() == "Forecast unavailable")
+        #expect(isPending(), "A held read is not a terminal result or a forecast of no impact.")
+        failedPoint = moved
+        #expect(!isPending())
+        current = point
+        #expect(isPending(), "A different observation does not inherit the old read failure.")
     }
 
     @Test(arguments: [1, 2, 3], WSSISeverity.allCases)

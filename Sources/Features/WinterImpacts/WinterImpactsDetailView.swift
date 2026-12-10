@@ -447,6 +447,8 @@ struct TodayWinterImpactsInputs {
     var historicalCutoffAt: (Date) -> Date? = { _ in nil }
 
     var assessmentRead: Binding<AssessmentRead?> = .constant(nil)
+    var failedAssessmentPoint: WSSIAcceptedAssessment.Location? = nil
+    var canReadAssessment = true
 
     @MainActor
     func whileAssessing(
@@ -467,6 +469,14 @@ struct TodayWinterImpactsInputs {
             return "Assessing winter impacts…"
         }
         return projection.outlookUnavailableTitle
+    }
+
+    /// Initial exact-point reconciliation counts before the task starts. Routine refresh with
+    /// applicable evidence does not. Rail absence alone cannot tell these cases apart.
+    func isAssessmentPending(_ projection: WinterImpactsPresentation, at time: Date) -> Bool {
+        guard isEnabled(), canReadAssessment, let point = locationAt(time),
+              projection.location == nil || projection.isHistorical else { return false }
+        return assessmentRead.wrappedValue?.point == point || failedAssessmentPoint != point
     }
 
     private var applicableAssessment: WSSIAcceptedAssessment? {
@@ -520,6 +530,7 @@ struct TodayWinterImpactsScope: ViewModifier {
     @State private var accepted: WSSIAcceptedAssessment?
     @State private var refreshActive = false
     @State private var assessmentRead: TodayWinterImpactsInputs.AssessmentRead?
+    @State private var failedAssessmentPoint: WSSIAcceptedAssessment.Location?
 
     func body(content: Content) -> some View {
         let point = currentLocation(at: .now)
@@ -532,7 +543,8 @@ struct TodayWinterImpactsScope: ViewModifier {
             },
             allowsAssessment: { dependencies.wssi?.allowsPresentation(of: $0) == true },
             historicalCutoffAt: { locationSession?.historicalContextCutoff(at: $0) },
-            assessmentRead: $assessmentRead
+            assessmentRead: $assessmentRead, failedAssessmentPoint: failedAssessmentPoint,
+            canReadAssessment: dependencies.wssi != nil
         )
         content
             .environment(\.todayWinterImpacts, inputs)
@@ -548,6 +560,7 @@ struct TodayWinterImpactsScope: ViewModifier {
                 guard !Task.isCancelled else { return }
                 guard let point, let service = dependencies.wssi else {
                     accepted = nil
+                    failedAssessmentPoint = nil
                     return
                 }
                 for await _ in await service.assessmentUpdates() {
@@ -559,9 +572,11 @@ struct TodayWinterImpactsScope: ViewModifier {
                         guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
                         // A held or invalidated read leaves the current presentation in place.
                         guard let update, update.location == point, service.allowsPresentation(of: update) else { continue }
+                        failedAssessmentPoint = nil
                         inputs.presentAccepted(update, reduceMotion: reduceMotion)
                     } catch {
                         guard !Task.isCancelled, currentLocation(at: .now) == point else { return }
+                        failedAssessmentPoint = point
                         if accepted?.location != point { accepted = nil }
                     }
                 }
@@ -580,6 +595,7 @@ struct TodayWinterImpactsDisplay {
     let time: Date
     let timeZone: TimeZone?
     let openDetail: (Int) -> Void
+    var isAssessmentPending = false
 
     func timing(for interval: DateInterval?) -> String? {
         interval.flatMap {
@@ -612,7 +628,8 @@ struct TodayWinterImpactsSection<Awareness: View>: View {
                 let projection = inputs.projection(at: time)
                 awareness(.init(
                     projection: projection, refreshActive: inputs.refreshActive.wrappedValue,
-                    time: time, timeZone: timeZone, openDetail: { selectedDay = $0 }
+                    time: time, timeZone: timeZone, openDetail: { selectedDay = $0 },
+                    isAssessmentPending: inputs.isAssessmentPending(projection, at: time)
                 ))
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
