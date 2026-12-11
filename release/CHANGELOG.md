@@ -2,7 +2,7 @@
 
 ## v1.6.0
 
-<!-- Prepared TestFlight candidate. Public baseline: v1.5.0 (ee78d8a528e440277b90e27b3f213dcceb610645). Evidence through: d61f8f0cfe49b1bb96180c09703a2c19a953993d. -->
+<!-- Prepared TestFlight candidate. Public baseline: v1.5.1 (c151345a6fe82c80c5f28cf408125dab87be0729). Evidence through: 7c20672ab899af65f2cceb74695b40748d32cfc9. -->
 
 ### Features
 
@@ -14,18 +14,20 @@
 ### UI / UX
 
 - Today keeps accepted content visible during routine refreshes and shows small, inline activity dots next to the sections still updating. The dots remain static with Reduce Motion, and pull to refresh remains available.
-<!-- evidence: 96155e5, e7210c9, 35c1c80 -->
-- Refined Today transitions as weather, alerts, and winter forecasts change, improved Winter Impacts contrast in light and dark appearance, and expanded visual distinctions among official weather alerts.
+<!-- evidence: 96155e5, e7210c9, 35c1c80, 4e77e02 -->
+- Refined transitions for weather, alerts, and winter forecasts on Today. Improved Winter Impacts contrast in light and dark appearance and made different kinds of official weather alerts easier to distinguish.
 <!-- evidence: ae97efe, e157d50, 157c1fc, dd20662, 5031078, dad2bf3 -->
+- Nearby place-name checks can keep the last resolved name steady on Today and show an inline activity dot instead of briefly replacing it. Atmospheric Conditions keep applicable readings in view during refresh and distinguish cached readings from missing data when offline.
+<!-- evidence: c44f1a9, 6b2b497, 7c20672 -->
 
 ### Reliability
 
-- After you move, Today, widgets, and the weather-awareness summary can show Storm and Severe Risk for the new area using the last accepted Day 1 outlook while it remains valid, even if a replacement is temporarily unavailable.
-<!-- evidence: dd462ef -->
-- When the Storm Prediction Center publishes the next Day 1 outlook early, SkyAware keeps using the effective outlook while it remains valid and the replacement has yet to take effect. An eligible refresh can accept the replacement once it takes effect. Older dated forecasts, incomplete sets, and inconsistent updates cannot replace the accepted outlook.
-<!-- evidence: dd462ef, c151345 -->
-- Fire Risk can reassess still-valid outlooks at the new location, including moves within the same display area, without waiting for an unrelated alert refresh. Today can retain eligible previous-location context while Fire Risk and Winter Impacts reassess, and current warnings can take precedence immediately.
-<!-- evidence: 073d9be, a491437, 3753fc2, 4665757, 9b63aa8, 5b7e625 -->
+- Today reassesses Storm and Severe Risk for the latest accepted location using still-valid Day 1 outlooks, including movement within the same local display area. When applicable, it can use downloaded forecasts while location details are still resolving or the app is offline.
+<!-- evidence: 2d01378 -->
+- When you return to Today, SkyAware can refresh your location even if you have not moved far. During reassessment, Today separates forecasts still being assessed from genuinely unavailable results. When a Winter Impacts assessment is pending, its section can remain visible without implying that old impact details apply.
+<!-- evidence: 9e6620a, e6518cb, c9f67a0, abf1f70 -->
+- Fire Risk reassesses still-valid outlooks at the accepted point without waiting for unrelated Today updates. If the outlook expires while Today is visible and your location is eligible, SkyAware checks for a replacement without treating the expired forecast as current.
+<!-- evidence: 073d9be, a491437, 3753fc2, 4665757, 9b63aa8, 5b7e625, 7c20672 -->
 - Active National Weather Service warnings and watches remain eligible to lead Today when a separate outlook read fails.
 <!-- evidence: a0d4ed1, c65d0cf -->
 

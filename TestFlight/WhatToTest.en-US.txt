@@ -1,9 +1,9 @@
 SkyAware 1.6.0 — What to test
 
-- Enable Winter Impacts in Settings or during onboarding. When a forecast is available, open it from Today and check that the ongoing period opens first. Browse later periods and compare the timing and severity of individual impacts. Turn the feature off and check that winter content disappears.
-- If Winter Outlook shows No Impact or Impact unknown, check the explanation in Source details. If you receive a Morning Summary during a qualifying winter forecast, compare its winter conditions with Today.
-- Pull to refresh on Today in light and dark appearance. Check that the activity dots sit beside the relevant labels and the content stays in place. Repeat with larger text and Reduce Motion. Check that visible dots stay static with Reduce Motion and that the cards still open.
-- After moving, check Today for the new location. Watch how previous-location context gives way to the new Fire Risk and Winter Impacts assessments. Where available, compare the new Storm and Severe Risk with a risk widget and the weather-awareness Shortcut.
-- If a new Day 1 outlook is published early, check Today before it takes effect and refresh again after its valid time begins. Confirm the early outlook did not appear as current.
+- Enable Winter Impacts in Settings or onboarding. Open Winter Outlook from Today and check that the ongoing period opens first when available. Browse later periods, compare individual impacts, and check Source details for No Impact versus Impact unknown. If you receive a qualifying Morning Summary, compare it with Today. Turn Winter Impacts off and confirm winter content disappears.
+- Pull to refresh on Today in light and dark appearance. Check that activity dots sit beside the information they describe without shifting nearby content. Try larger text, Reduce Motion, and VoiceOver. Briefly go offline and check that retained atmospheric readings are distinguishable from unavailable readings.
+- Return to Today after leaving the app idle for several minutes or overnight. Watch the location name, local assessment, and Winter Impacts if enabled. Check that the name does not bounce unnecessarily and that an assessment still in progress does not look settled or quiet. Note what changes before and after your location is resolved.
+- After moving, check that Today updates Storm, Severe, and Fire Risk for the new location when valid outlooks are available. Watch how any previous-location context gives way to the new assessment.
+- If you can leave Today open across the published end of a Fire outlook, watch whether Fire Risk refreshes without a pull to refresh. Check that the expired result does not remain current and note whether, and when, the replacement appears.
 
-In feedback, include your device, iOS version, local time and time zone, and which screen or widget differed from what you expected.
+In feedback, include your device, iOS version, local time and time zone, and what you did before the behavior appeared or recovered.

@@ -3,14 +3,14 @@
 ## v1.6.0
 
 ## Overview
-SkyAware 1.6.0 adds optional Winter Impacts forecasts and keeps Today steadier as you move or conditions update.
+SkyAware 1.6.0 adds optional Winter Impacts forecasts and keeps Today steadier when you return to the app, move, or conditions update.
 
 ## Highlights
-- Enable Winter Impacts to see relevant winter hazards on Today. Open Winter Outlook for the ongoing forecast, upcoming periods, and details on individual impacts like snow and ice.
+- Enable Winter Impacts to see relevant winter hazards on Today. Open Winter Outlook for the ongoing forecast, upcoming periods, and individual impacts like snow and ice.
 - Winter Outlook distinguishes a forecast of No Impact from unknown impact where coverage is uncertain. Qualifying winter impacts can also appear in Morning Summaries when enabled.
-- Today shows quiet refresh dots beside the sections still updating. The dots stay static with Reduce Motion, and your weather information stays visible during routine refreshes.
-- Storm, Severe, and Fire Risk can reassess your new location using still-valid outlooks. Today can show eligible previous-location context while local assessments finish. A Day 1 outlook published early becomes eligible once its forecast window starts.
-- Local warnings and watches retain priority when a separate outlook read fails, and updated alert styling helps distinguish different kinds of official alerts.
+- Today shows small activity dots beside the information still updating. The dots stay static with Reduce Motion. Nearby place-name checks can keep the last resolved name steady, and atmospheric readings stay visible during routine refreshes when they still apply.
+- Today reassesses Storm, Severe, and Fire Risk for your latest accepted location using still-valid outlooks. When you return to the app, Today distinguishes local assessments still in progress from unavailable results.
+- Today checks for a replacement when the Fire Risk outlook expires while you’re viewing Today and your location is eligible. Local warnings and watches retain priority even when a separate outlook is unavailable.
 
 ## v1.5.0
 
