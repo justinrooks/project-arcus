@@ -1,5 +1,6 @@
 SkyAware 1.6.0 — What to test
 
+- After updating, open SkyAware and let Today load for your location. On a fresh install, allow location access during onboarding and continue to Today. If the app closes unexpectedly, report whether it happened on launch, at the location prompt, or after granting access, and whether reopening worked.
 - Enable Winter Impacts in Settings or onboarding. Open Winter Outlook from Today and check that the ongoing period opens first when available. Browse later periods, compare individual impacts, and check Source details for No Impact versus Impact unknown. If you receive a qualifying Morning Summary, compare it with Today. Turn Winter Impacts off and confirm winter content disappears.
 - Pull to refresh on Today in light and dark appearance. Check that activity dots sit beside the information they describe without shifting nearby content. Try larger text, Reduce Motion, and VoiceOver. Briefly go offline and check that retained atmospheric readings are distinguishable from unavailable readings.
 - Return to Today after leaving the app idle for several minutes or overnight. Watch the location name, local assessment, and Winter Impacts if enabled. Check that the name does not bounce unnecessarily and that an assessment still in progress does not look settled or quiet. Note what changes before and after your location is resolved.

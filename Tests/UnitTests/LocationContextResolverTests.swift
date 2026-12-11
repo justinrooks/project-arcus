@@ -342,6 +342,67 @@ struct LocationContextResolverTests {
         #expect(await client.starts == 2)
     }
 
+    enum PointsCompletionScenario: CaseIterable {
+        case unchanged, newerSameRequest, newerDifferentRequest
+    }
+
+    @Test("points completion retains metadata only for an applicable fix", arguments: PointsCompletionScenario.allCases)
+    func pointsCompletionUsesLatestApplicableFix(scenario: PointsCompletionScenario) async throws {
+        let initialPoint = CLLocationCoordinate2D(latitude: 35.22261, longitude: -97.43951)
+        let capturedAt = Date()
+        let newerCapture = capturedAt.addingTimeInterval(1)
+        let locations = LocationProvider(
+            geocoder: TestGeocoder(result: .failure(.geocodeFailed)),
+            hasher: TestHasher(h3Cell: sampleH3Cell),
+            nowProvider: { newerCapture }
+        )
+        let initialAcceptance = await locations.send(update: .init(
+            coordinates: initialPoint, timestamp: capturedAt, accuracy: 15
+        ))
+        try #require(initialAcceptance == .accepted)
+        let initial = try #require(await locations.snapshot())
+        let client = PointGateClient(payload: makePointPayload(includeCounty: true, includeFireZone: true))
+        let points = GridPointProvider(
+            client: client, repo: NwsMetadataRepo(), observationAuthority: locations.observationAuthority
+        )
+        let request = Task { await points.resolveGridPoint(for: initialPoint, capturedAt: capturedAt) }
+        var latest = initial
+        do {
+            let started = await waitUntil(timeout: .seconds(3)) { await client.starts == 1 }
+            try #require(started)
+            if scenario != .unchanged {
+                let nextPoint = CLLocationCoordinate2D(
+                    latitude: scenario == .newerSameRequest ? 35.22262 : 36, longitude: initialPoint.longitude
+                )
+                let acceptance = await locations.send(update: .init(
+                    coordinates: nextPoint, timestamp: newerCapture, accuracy: 15, forceAcceptance: true
+                ))
+                try #require(acceptance == .accepted)
+                latest = try #require(await locations.snapshot())
+            }
+        } catch {
+            request.cancel()
+            await client.release()
+            _ = await request.value
+            throw error
+        }
+        await client.release()
+
+        let originalResult = try #require(await request.value)
+        #expect(originalResult.latitude == initialPoint.latitude)
+        let accepted = await points.acceptedGrid(for: latest)
+        if scenario == .newerDifferentRequest {
+            #expect(accepted == nil)
+        } else {
+            #expect(accepted?.latitude == latest.coordinates.latitude)
+            #expect(accepted?.hasCompleteTargetingSignature == true)
+        }
+        if scenario != .unchanged {
+            #expect(await points.acceptedGrid(for: initial) == nil)
+        }
+        #expect(await client.starts == 1)
+    }
+
     @Test("one active request and one latest pending request preserve observation provenance")
     func pointsWorkIsBounded() async throws {
         let payload = makePointPayload(includeCounty: true, includeFireZone: true)
