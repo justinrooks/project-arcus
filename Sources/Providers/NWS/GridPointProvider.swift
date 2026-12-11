@@ -23,6 +23,10 @@ actor GridPointProvider {
         func sharesRequest(with other: Self) -> Bool {
             revision == other.revision && key == other.key
         }
+
+        func isAtLeastAsRecent(as other: Self) -> Bool {
+            (capturedAt ?? .distantPast) >= (other.capturedAt ?? .distantPast)
+        }
     }
 
     private struct Job {
@@ -89,13 +93,13 @@ actor GridPointProvider {
     private func submit(_ observation: Observation, id: UUID, continuation: CheckedContinuation<NWSGridPoint?, Never>) {
         if active?.waiters.isEmpty == false, active?.observation.sharesRequest(with: observation) == true {
             coalescedRequestCount += 1
-            if let prior = active?.observation, isAtLeastAsRecent(observation, as: prior) {
+            if let prior = active?.observation, observation.isAtLeastAsRecent(as: prior) {
                 active?.observation = observation
             }
             active?.waiters[id] = continuation
         } else if pending?.observation.sharesRequest(with: observation) == true {
             coalescedRequestCount += 1
-            if let prior = pending?.observation, isAtLeastAsRecent(observation, as: prior) {
+            if let prior = pending?.observation, observation.isAtLeastAsRecent(as: prior) {
                 pending?.observation = observation
                 pending?.mode = HTTPExecutionMode.current
             }
@@ -104,7 +108,7 @@ actor GridPointProvider {
             let job = Job(observation: observation, mode: HTTPExecutionMode.current, waiters: [id: continuation])
             if active == nil {
                 start(job)
-            } else if pending.map({ isAtLeastAsRecent(observation, as: $0.observation) }) ?? true {
+            } else if pending.map({ observation.isAtLeastAsRecent(as: $0.observation) }) ?? true {
                 pending?.waiters.values.forEach { $0.resume(returning: nil) }
                 pending = job
             } else {
@@ -133,30 +137,45 @@ actor GridPointProvider {
                 })
             }
             try Task.checkCancellation()
-            let grid = GridPointSnapshot(from: metadata, with: request.coordinate)
-            LocationEnrichmentDiagnostics.record("codes_ready", token: trace,
-                shape: LocationEnrichmentDiagnostics.shape(county: grid.countyCode,
-                    forecast: grid.forecastZone, fire: grid.fireZone))
-            if let resolved = active?.observation, resolved.capturedAt != nil, resolved.revision == revision {
-                let latest = observationAuthority?.withLatest { $0 }.map {
-                    Observation(coordinate: Coordinate2D($0.coordinates), capturedAt: $0.timestamp, revision: resolved.revision)
-                }
-                // A response can satisfy the fix that arrived during its transport, but only for this
-                // same request. Never seed a future capture from this completed in-memory response.
-                let candidate = latest.flatMap { isAtLeastAsRecent($0, as: resolved) && $0.sharesRequest(with: resolved) ? $0 : nil }
-                    ?? resolved
-                if (latest == nil || latest == candidate),
-                   completed.map({ isAtLeastAsRecent(candidate, as: $0.observation) }) ?? true {
-                    completed = (candidate, metadata, grid.hasCompleteTargetingSignature)
-                }
-            }
             response = metadata
         } catch {
             LocationEnrichmentDiagnostics.record(error is CancellationError ? "points_cancelled" : "points_failed", token: trace)
             Logger.providersNwsGrid.error("Failed to fetch gridpoint metadata")
             response = nil
         }
-        finish(response)
+        completeLookup(response, for: request, trace: trace)
+    }
+
+    private func completeLookup(_ response: NWSGridPoint?, for request: Observation, trace: UUID?) {
+        // Retain a Release check at the return from transport, before accessing actor state.
+        preconditionIsolated("Completing a /points lookup requires the GridPointProvider executor")
+        defer { finish(response) }
+        guard let response else { return }
+
+        let grid = GridPointSnapshot(from: response, with: request.coordinate)
+        LocationEnrichmentDiagnostics.record("codes_ready", token: trace,
+            shape: LocationEnrichmentDiagnostics.shape(county: grid.countyCode,
+                forecast: grid.forecastZone, fire: grid.fireZone))
+        guard let resolved = active?.observation, resolved.capturedAt != nil, resolved.revision == revision else {
+            return
+        }
+
+        // A fix accepted during transport can use this response only for the same request.
+        let candidate: Observation
+        if let latest = observationAuthority?.withLatest({ $0 }) {
+            let observation = Observation(
+                coordinate: Coordinate2D(latest.coordinates), capturedAt: latest.timestamp, revision: resolved.revision
+            )
+            guard observation.isAtLeastAsRecent(as: resolved), observation.sharesRequest(with: resolved) else {
+                return
+            }
+            candidate = observation
+        } else {
+            candidate = resolved
+        }
+
+        if let completed, !candidate.isAtLeastAsRecent(as: completed.observation) { return }
+        completed = (candidate, response, grid.hasCompleteTargetingSignature)
     }
 
     private func permitsTransport(for observation: Observation) -> Bool {
@@ -188,10 +207,6 @@ actor GridPointProvider {
         }
         pending?.waiters.removeValue(forKey: id)?.resume(returning: nil)
         if pending?.waiters.isEmpty == true { pending = nil }
-    }
-
-    private func isAtLeastAsRecent(_ observation: Observation, as prior: Observation) -> Bool {
-        (observation.capturedAt ?? .distantPast) >= (prior.capturedAt ?? .distantPast)
     }
 }
 extension GridPointSnapshot {
